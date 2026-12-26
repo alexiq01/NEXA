@@ -1,0 +1,111 @@
+# NEXA Grammar v1 (Draft)
+
+EBNF for the surface syntax. Terminals in quotes are keywords/punctuation;
+`IDENT`, `INT`, `FLOAT`, `STRING`, `CHAR`, `LIFETIME` are lexical tokens
+produced by `nexa-lexer`. The parser (Milestone 3) implements this grammar;
+where the grammar and the parser disagree, one of them is a bug.
+
+```ebnf
+program        = module_decl { item } ;
+module_decl    = "module" IDENT ";" ;
+
+item           = [ "pub" ] ( fn_decl | task_fn_decl | struct_decl
+                           | enum_decl | trait_decl | impl_decl
+                           | const_decl | use_decl | resource_decl ) ;
+
+use_decl       = "use" path [ "as" IDENT ] ";" ;
+path           = IDENT { "::" IDENT } ;
+
+const_decl     = "const" IDENT ":" type "=" expr ";" ;
+
+fn_decl        = "fn" IDENT [ generics ] "(" [ params ] ")"
+                 [ "->" type ] block ;
+task_fn_decl   = "task" fn_decl ;
+params         = param { "," param } [ "," ] ;
+param          = [ "var" ] IDENT ":" type ;
+generics       = "<" generic { "," generic } ">" ;
+generic        = LIFETIME | IDENT [ ":" path { "+" path } ] ;
+
+struct_decl    = "struct" IDENT [ generics ] "{" [ fields ] "}" ;
+fields         = field { "," field } [ "," ] ;
+field          = [ "pub" ] IDENT ":" type ;
+
+enum_decl      = "enum" IDENT [ generics ] "{" variants "}" ;
+variants       = variant { "," variant } [ "," ] ;
+variant        = IDENT [ "(" type { "," type } ")" ]
+               | IDENT "{" fields "}" ;
+
+trait_decl     = "trait" IDENT [ generics ] "{" { fn_signature } "}" ;
+fn_signature   = "fn" IDENT "(" [ params ] ")" [ "->" type ] ";" ;
+impl_decl      = "impl" [ generics ] [ path "for" ] type "{" { fn_decl } "}" ;
+
+resource_decl  = "resource" IDENT "{" { resource_entry } "}" ;
+resource_entry = IDENT ":" INT IDENT ";" ;   (* e.g. memory: 256 MiB; *)
+
+type           = path [ "<" type { "," type } ">" ]
+               | "&" [ LIFETIME ] [ "mut" ] type
+               | "[" type ";" INT "]"
+               | "(" [ type { "," type } ] ")"
+               | "Unit" ;
+
+block          = "{" { statement } [ expr ] "}" ;
+
+statement      = let_stmt | var_stmt | return_stmt
+               | break_stmt | continue_stmt
+               | if_stmt | while_stmt | for_stmt | loop_stmt
+               | match_stmt | expr ";" ;
+
+let_stmt       = "let" IDENT [ ":" type ] "=" expr ";" ;
+var_stmt       = "var" IDENT [ ":" type ] "=" expr ";" ;
+return_stmt    = "return" [ expr ] ";" ;
+break_stmt     = "break" ";" ;
+continue_stmt  = "continue" ";" ;
+if_stmt        = "if" expr block [ "else" ( if_stmt | block ) ] ;
+while_stmt     = "while" expr block ;
+for_stmt       = "for" IDENT "in" expr block ;
+loop_stmt      = "loop" block ;
+match_stmt     = "match" expr "{" { match_arm } "}" ;
+match_arm      = pattern "=>" ( expr "," | block ) ;
+pattern        = "_" | IDENT [ "(" pattern { "," pattern } ")" ]
+               | INT | STRING | CHAR | "true" | "false" ;
+
+expr           = assignment ;
+assignment     = logic_or [ assign_op expr ] ;
+assign_op      = "=" | "+=" | "-=" | "*=" | "/=" | "%=" ;
+logic_or       = logic_and { "||" logic_and } ;
+logic_and      = equality { "&&" equality } ;
+equality       = comparison { ( "==" | "!=" ) comparison } ;
+comparison     = range { ( "<" | "<=" | ">" | ">=" ) range } ;
+range          = bitwise { ( ".." | "..=" ) bitwise } ;
+bitwise        = shift { ( "&" | "|" | "^" ) shift } ;
+shift          = term { ( "<<" | ">>" ) term } ;
+term           = factor { ( "+" | "-" ) factor } ;
+factor         = unary { ( "*" | "/" | "%" ) unary } ;
+unary          = ( "-" | "!" | "~" | "&" [ "mut" ] | "*" ) unary
+               | "spawn" unary
+               | "await" unary
+               | postfix ;
+postfix        = primary { call | index | field_access | "?" } ;
+call           = "(" [ expr { "," expr } [ "," ] ] ")" ;
+index          = "[" expr "]" ;
+field_access   = "." IDENT ;
+primary        = INT | FLOAT | STRING | CHAR | "true" | "false"
+               | path
+               | "(" expr ")"
+               | "[" [ expr { "," expr } ] "]"
+               | struct_literal
+               | "if" expr block [ "else" block ]
+               | "match" expr "{" { match_arm } "}"
+               | "unsafe" block ;
+struct_literal = path "{" IDENT ":" expr { "," IDENT ":" expr } [ "," ] "}" ;
+```
+
+Notes:
+
+- `spawn` and `await` are prefix operators with unary precedence.
+- `&` is both reference-type syntax and the borrow operator; the parser
+  decides from context (type position vs expression position).
+- Struct literals are not allowed directly as an `if`/`while` condition
+  (the `{` would be ambiguous with the block); parenthesize them.
+- Semicolons terminate statements. A block's final expression without a
+  semicolon is its value.

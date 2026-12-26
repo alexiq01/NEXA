@@ -1,0 +1,12 @@
+module main;
+
+fn main() -> i32 {
+    let a: i64 = 100;
+    let b: i64 = 200;
+    let result = a + b;
+
+    print("NEXA is running!");
+    print(result);
+
+    return 0;
+}
