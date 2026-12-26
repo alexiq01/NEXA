@@ -1,0 +1,14 @@
+module time;
+
+// Time. `now_ms` is wall-clock Unix epoch milliseconds on both
+// targets. `sleep_ms` suspends the current task: on the VM it runs
+// on the deterministic virtual clock, natively it sleeps in real
+// time.
+
+pub fn now_ms() -> i64 {
+    return __nexa_now_ms();
+}
+
+pub fn sleep_ms(milliseconds: i64) {
+    __nexa_sleep_ms(milliseconds);
+}

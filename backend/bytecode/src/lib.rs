@@ -1,6 +1,8 @@
 //! Bytecode format, compiler and verifier for the NEXA VM
-//! (Milestones 7–8; format v2 adds task/channel instructions, a
-//! per-function `is_task` flag and the module resource contract).
+//! (Milestones 7–9; format v2 adds task/channel instructions, a
+//! per-function `is_task` flag and the module resource contract;
+//! format v3 adds the `Intrinsic` instruction backing the standard
+//! library and a `Vector` aggregate kind).
 //!
 //! Layout choice: the format and the MIR-to-bytecode compiler live in
 //! `backend/bytecode` (next to `backend/llvm`, the other backend), and
@@ -19,7 +21,7 @@
 
 mod compile;
 
-pub use compile::compile_mir;
+pub use compile::{compile_mir, compile_mir_mapped};
 
 use nexa_runtime::ResourceContract;
 use nexa_semantic::{FloatTy, IntTy};
@@ -28,7 +30,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 pub const MAGIC: &[u8; 4] = b"NXBC";
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 /// Operand type tag carried by arithmetic/print/cast instructions so the
 /// VM applies the exact width, signedness and formatting of the source
@@ -235,6 +237,9 @@ pub enum AggregateKind {
     Tuple,
     Range,
     RangeInclusive,
+    /// `Vector<T>` literal; distinct from `Array` so the VM value is a
+    /// growable vector the stdlib intrinsics can push to.
+    Vector,
 }
 
 impl AggregateKind {
@@ -247,6 +252,7 @@ impl AggregateKind {
             Self::Tuple => 3,
             Self::Range => 4,
             Self::RangeInclusive => 5,
+            Self::Vector => 6,
         }
     }
 
@@ -259,6 +265,7 @@ impl AggregateKind {
             3 => Self::Tuple,
             4 => Self::Range,
             5 => Self::RangeInclusive,
+            6 => Self::Vector,
             _ => return None,
         })
     }
@@ -362,6 +369,11 @@ pub enum Instruction {
     TaskCancel,
     /// Pop task-handle reference, push whether the task finished.
     TaskIsDone,
+    /// Call a compiler intrinsic by its index in
+    /// `nexa_semantic::intrinsics::INTRINSICS` with `argc` stack
+    /// arguments; push its result. These back the standard library
+    /// (strings, vectors, IO, filesystem, math, networking).
+    Intrinsic(u16, u8),
 }
 
 impl Instruction {
@@ -408,7 +420,9 @@ impl Instruction {
             | Self::ChannelSend => (2, 1),
             Self::StoreRef => (2, 0),
             Self::Jump(_) | Self::Trap => (0, 0),
-            Self::Call(_, argc) | Self::Spawn(_, argc) => (argc as usize, 1),
+            Self::Call(_, argc) | Self::Spawn(_, argc) | Self::Intrinsic(_, argc) => {
+                (argc as usize, 1)
+            }
             Self::CallIndirect(argc) => (argc as usize + 1, 1),
             Self::MakeAggregate { count, .. } => (count as usize, 1),
         }
@@ -508,6 +522,11 @@ impl Instruction {
             Self::ChannelClone => out.push(0x2A),
             Self::TaskCancel => out.push(0x2B),
             Self::TaskIsDone => out.push(0x2C),
+            Self::Intrinsic(id, argc) => {
+                out.push(0x2D);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.push(argc);
+            }
         }
     }
 
@@ -581,6 +600,7 @@ impl Instruction {
             0x2A => Self::ChannelClone,
             0x2B => Self::TaskCancel,
             0x2C => Self::TaskIsDone,
+            0x2D => Self::Intrinsic(reader.u16()?, reader.u8()?),
             other => return Err(bad(offset, &format!("unknown opcode 0x{other:02X}"))),
         };
         Ok((instr, reader.pos - offset))
@@ -1229,6 +1249,17 @@ fn check_indices(
                 }
             }
         },
+        Instruction::Intrinsic(id, argc) => {
+            match nexa_semantic::intrinsics::INTRINSICS.get(usize::from(id)) {
+                None => push(format!("intrinsic id {id} is out of range")),
+                Some(intrinsic) if intrinsic.params.len() != usize::from(argc) => push(format!(
+                    "intrinsic `{}` takes {} argument(s), got {argc}",
+                    intrinsic.name,
+                    intrinsic.params.len()
+                )),
+                Some(_) => {}
+            }
+        }
         Instruction::MakeAggregate { name_const, .. } => {
             match module.constants.get(name_const as usize) {
                 Some(Constant::Str(_)) => {}

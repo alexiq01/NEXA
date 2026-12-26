@@ -1,0 +1,24 @@
+module main;
+
+// Standard library collections: Vector<i64> and Vector<String>.
+
+use std::collections;
+use std::core;
+
+fn main() -> i32 {
+    var values = collections::new_i64();
+    collections::push_i64(&mut values, 5);
+    collections::push_i64(&mut values, 3);
+    collections::push_i64(&mut values, 9);
+    collections::sort_i64(&mut values);
+    print(collections::sum_i64(&values));
+    print(values[0] + values[2]);
+    print(core::unwrap_or_i64(collections::pop_i64(&mut values), -1));
+
+    var names = collections::new_str();
+    collections::push_str(&mut names, "ana");
+    collections::push_str(&mut names, "bob");
+    print(collections::contains_str(&names, &"ana"));
+    print(core::unwrap_or_str(collections::get_str(&names, 1), "?"));
+    return 0;
+}

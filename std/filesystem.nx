@@ -1,0 +1,18 @@
+module filesystem;
+
+// Whole-file IO. Error strings are OS error messages; their exact
+// text may differ between targets and platforms, so programs should
+// not match on it.
+
+pub fn read_file(path: &String) -> Result<String, String> {
+    return __nexa_fs_read_file(path);
+}
+
+// Create or truncate `path` and write `content` to it.
+pub fn write_file(path: &String, content: &String) -> Result<Unit, String> {
+    return __nexa_fs_write_file(path, content);
+}
+
+pub fn exists(path: &String) -> bool {
+    return __nexa_fs_exists(path);
+}

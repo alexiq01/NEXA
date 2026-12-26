@@ -5,7 +5,9 @@
 //! miscompilation. Tasks, channels and resource contracts are
 //! supported since Milestone 8: `spawn`/`await` compile to scheduler
 //! instructions and the merged resource contract is stored in the
-//! module for the VM to enforce.
+//! module for the VM to enforce. Milestone 9 intrinsics
+//! (`__nexa_*`, backing the standard library) compile to
+//! `Instruction::Intrinsic`.
 
 use crate::{
     compute_max_stack, AggregateKind as BcAggregateKind, BinOp, Constant, Function, Instruction,
@@ -27,9 +29,24 @@ use std::collections::HashMap;
 /// Returns `NX0601` diagnostics for constructs the VM target does not
 /// support yet.
 pub fn compile_mir(mir: &Program, file: &SourceFile) -> Result<Module, Vec<Diagnostic>> {
+    compile_mir_mapped(mir, &|span| file.line_col(span.start))
+}
+
+/// Like [`compile_mir`], but source positions for the line table come
+/// from `line_of`. The driver uses this for multi-module programs,
+/// whose spans are offset per file, so each instruction still maps to
+/// the right line in its own file.
+///
+/// # Errors
+/// Returns `NX0601` diagnostics for constructs the VM target does not
+/// support yet.
+pub fn compile_mir_mapped(
+    mir: &Program,
+    line_of: &dyn Fn(Span) -> (u32, u32),
+) -> Result<Module, Vec<Diagnostic>> {
     let mut compiler = Compiler {
         mir,
-        file,
+        line_of,
         constants: Vec::new(),
         constant_ids: HashMap::new(),
         function_ids: mir
@@ -68,7 +85,7 @@ pub fn compile_mir(mir: &Program, file: &SourceFile) -> Result<Module, Vec<Diagn
 
 struct Compiler<'a> {
     mir: &'a Program,
-    file: &'a SourceFile,
+    line_of: &'a dyn Fn(Span) -> (u32, u32),
     constants: Vec<Constant>,
     constant_ids: HashMap<String, u32>,
     function_ids: HashMap<String, u32>,
@@ -246,7 +263,7 @@ fn is_aggregate_like(ty: &Ty) -> bool {
 impl BodyCompiler<'_, '_> {
     fn emit(&mut self, instr: Instruction, span: Span) {
         let offset = u32::try_from(self.code.len()).unwrap_or(u32::MAX);
-        let (line, column) = self.compiler.file.line_col(span.start);
+        let (line, column) = (self.compiler.line_of)(span);
         if self.lines.last().map(|e| (e.line, e.column)) != Some((line, column)) {
             self.lines.push(LineEntry {
                 offset,
@@ -267,14 +284,14 @@ impl BodyCompiler<'_, '_> {
         match &statement.kind {
             StatementKind::Assign { place, rvalue } => {
                 if place.projections.is_empty() {
-                    self.rvalue(rvalue, statement.span);
+                    self.rvalue(rvalue, statement.span, Some(&place.ty));
                     self.emit(
                         Instruction::StoreLocal(u16::try_from(place.local.0).unwrap_or(u16::MAX)),
                         statement.span,
                     );
                 } else {
                     self.place_address(place);
-                    self.rvalue(rvalue, statement.span);
+                    self.rvalue(rvalue, statement.span, Some(&place.ty));
                     self.emit(Instruction::StoreRef, statement.span);
                 }
             }
@@ -385,6 +402,7 @@ impl BodyCompiler<'_, '_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn call(
         &mut self,
         func: &Operand,
@@ -449,6 +467,41 @@ impl BodyCompiler<'_, '_> {
                     self.jump_target(target, span);
                     return;
                 }
+                "__nexa_sleep_ms" | "__nexa_yield_now" => {
+                    if !destination.projections.is_empty() {
+                        self.place_address(destination);
+                    }
+                    for arg in args {
+                        self.operand(arg);
+                    }
+                    self.emit(
+                        if name == "__nexa_sleep_ms" {
+                            Instruction::SleepMs
+                        } else {
+                            Instruction::YieldNow
+                        },
+                        span,
+                    );
+                    self.store_destination(destination, span);
+                    self.jump_target(target, span);
+                    return;
+                }
+                _ if nexa_semantic::intrinsics::lookup(name).is_some() => {
+                    if !destination.projections.is_empty() {
+                        self.place_address(destination);
+                    }
+                    for arg in args {
+                        self.operand(arg);
+                    }
+                    let id = nexa_semantic::intrinsics::index_of(name).unwrap_or(u16::MAX);
+                    self.emit(
+                        Instruction::Intrinsic(id, u8::try_from(args.len()).unwrap_or(u8::MAX)),
+                        span,
+                    );
+                    self.store_destination(destination, span);
+                    self.jump_target(target, span);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -505,7 +558,7 @@ impl BodyCompiler<'_, '_> {
         }
     }
 
-    fn rvalue(&mut self, rvalue: &Rvalue, span: Span) {
+    fn rvalue(&mut self, rvalue: &Rvalue, span: Span, expected: Option<&Ty>) {
         match rvalue {
             Rvalue::Use(operand) => self.operand(operand),
             Rvalue::Binary(op, lhs, rhs) => {
@@ -541,6 +594,8 @@ impl BodyCompiler<'_, '_> {
                 for field in fields {
                     self.operand(field);
                 }
+                let is_vector_literal = matches!(kind, AggregateKind::Array)
+                    && matches!(expected, Some(Ty::Named { name, .. }) if name == "Vector");
                 let (bc_kind, name, variant) = match kind {
                     AggregateKind::Struct { name } => (BcAggregateKind::Struct, name.clone(), -1),
                     AggregateKind::Variant {
@@ -550,6 +605,9 @@ impl BodyCompiler<'_, '_> {
                         enum_name.clone(),
                         i32::try_from(*index).unwrap_or(-1),
                     ),
+                    AggregateKind::Array if is_vector_literal => {
+                        (BcAggregateKind::Vector, String::new(), -1)
+                    }
                     AggregateKind::Array => (BcAggregateKind::Array, String::new(), -1),
                     AggregateKind::Tuple => (BcAggregateKind::Tuple, String::new(), -1),
                     AggregateKind::Range { inclusive } => (

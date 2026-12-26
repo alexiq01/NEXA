@@ -8,10 +8,13 @@ members = [
     "compiler/hir",
     "compiler/mir",
     "compiler/ffi",
+    "compiler/driver",
     "backend/llvm",
     "backend/bytecode",
     "vm/engine",
     "runtime",
+    "package-manager",
+    "cli",
 ]
 
 [workspace.package]

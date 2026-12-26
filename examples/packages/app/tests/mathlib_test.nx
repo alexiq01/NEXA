@@ -1,0 +1,11 @@
+module mathlib_test;
+
+use mathlib::add;
+use mathlib::extra::mul;
+use std::core;
+
+#[test]
+fn mathlib_works() {
+    core::assert(add(1, 2) == 3, &"add");
+    core::assert(mul(3, 4) == 12, &"mul");
+}

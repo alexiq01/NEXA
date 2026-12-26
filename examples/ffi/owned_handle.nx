@@ -17,6 +17,6 @@ fn main() -> i32 {
         return 1;
     }
     print(unsafe { buf_len(b) });
-    unsafe { buf_free(b) };
+    unsafe { buf_free(b) }
     return 0;
 }

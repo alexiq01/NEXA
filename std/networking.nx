@@ -1,0 +1,62 @@
+module networking;
+
+// Blocking TCP networking. Every operation blocks the calling task
+// (on the VM it blocks the whole VM; the cooperative scheduler cannot
+// preempt host IO). `recv` returns Ok("") when the peer closes the
+// connection. Received bytes are decoded as UTF-8 lossily. Error
+// strings are OS messages and may differ between targets.
+
+pub struct TcpStream {
+    pub handle: i64,
+}
+
+pub struct TcpListener {
+    pub handle: i64,
+}
+
+pub fn connect(host: &String, port: i64) -> Result<TcpStream, String> {
+    match __nexa_tcp_connect(host, port) {
+        Ok(handle) => Ok(TcpStream { handle: handle }),
+        Err(message) => Err(message),
+    }
+}
+
+pub fn send(stream: &TcpStream, data: &String) -> Result<Unit, String> {
+    return __nexa_tcp_send(stream.handle, data);
+}
+
+// Read up to `max_bytes` bytes. Blocks until data arrives, the peer
+// closes (Ok("")), or an error occurs.
+pub fn recv(stream: &TcpStream, max_bytes: i64) -> Result<String, String> {
+    return __nexa_tcp_recv(stream.handle, max_bytes);
+}
+
+// Close a stream. Returns false when it was already closed.
+pub fn close(stream: &TcpStream) -> bool {
+    return __nexa_tcp_close(stream.handle);
+}
+
+// Listen on all interfaces. Port 0 picks an ephemeral port; read it
+// back with `local_port`.
+pub fn listen(port: i64) -> Result<TcpListener, String> {
+    match __nexa_tcp_listen(port) {
+        Ok(handle) => Ok(TcpListener { handle: handle }),
+        Err(message) => Err(message),
+    }
+}
+
+// Block until a client connects.
+pub fn accept(listener: &TcpListener) -> Result<TcpStream, String> {
+    match __nexa_tcp_accept(listener.handle) {
+        Ok(handle) => Ok(TcpStream { handle: handle }),
+        Err(message) => Err(message),
+    }
+}
+
+pub fn local_port(listener: &TcpListener) -> i64 {
+    return __nexa_tcp_local_port(listener.handle);
+}
+
+pub fn close_listener(listener: &TcpListener) -> bool {
+    return __nexa_tcp_close(listener.handle);
+}

@@ -39,8 +39,22 @@ nexa-runtime       resource-contract model + declared-vs-enforced
                    clock, deadlock diagnostic NX0704).
 ```
 
-Supporting crates arrive with their milestones: the standard library
-(Milestone 9), `nexac` CLI and NPMX (Milestone 9).
+Milestone 9 Stage 1 adds `compiler/driver` (`nexa-driver`) above the
+pipeline: it loads an entry file plus modules reached through `use`
+(standard library modules embedded from `std/*.nx`, sibling files,
+and programmatic package roots), merges the ASTs with name mangling
+and per-file span offsets, and exposes check/bytecode/native/VM
+entry points. The standard library is written in NEXA on reserved
+`__nexa_` intrinsics implemented on both targets (bytecode v3
+`Intrinsic` instruction; native C runtime functions). Stage 2 adds
+the `nexac` CLI and `nexa` REPL (`cli/`) on the driver API. Stage 3
+adds NPMX (`package-manager/`, `nexa-npmx`): path-dependency
+resolution (transitive, diamond-deduplicated, cycle/conflict
+diagnostics `NX09xx`), semver constraints, and a `nexa.lock`
+lockfile with SHA-256 integrity checksums, wired into the CLI as
+driver module roots plus `nexac update`/`nexac tree`. Registry
+dependencies are an explicit not-yet (`NX0905`). See ADR 0006,
+ADR 0007, `docs/stdlib.md`, `docs/cli.md` and `docs/npmx.md`.
 
 Milestone 6 was reordered (ADR 0003): polyglot native interoperability
 needed a native backend first, so `backend/llvm` (MIR → LLVM IR text →
@@ -65,6 +79,8 @@ validation, VM-target rejection) landed before the bytecode VM.
 ## Repository layout
 
 ```
+package-manager/ nexa-npmx: manifests, semver, resolution, lockfiles [Milestone 9 Stage 3]
+cli/          nexa-cli: nexac command + nexa REPL [Milestone 9 Stage 2]
 compiler/
   source/     nexa-source
   lexer/      nexa-lexer
@@ -73,6 +89,8 @@ compiler/
   hir/        nexa-hir
   mir/        nexa-mir (includes ownership analysis)
   ffi/        nexa-ffi (FFI ownership validation, target checks)
+  driver/     nexa-driver (multi-module loading, stdlib, pipeline driver)
+std/          standard library sources (.nx, embedded in nexa-driver)
 backend/
   llvm/       nexa-llvm (LLVM IR backend and clang driver)
   bytecode/   nexa-bytecode (format, MIR compiler, verifier)

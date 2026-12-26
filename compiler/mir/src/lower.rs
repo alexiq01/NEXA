@@ -626,9 +626,20 @@ impl Builder<'_> {
             }
             Callee::Indirect(inner) => self.lower_expr(inner, Mode::Read),
         };
+        // Reference arguments are reborrows: passing `&mut T` (or
+        // `&T`) to a call does not move it, so the caller can keep
+        // using it after the call returns. This is what lets stdlib
+        // wrappers forward their `&mut Vector` parameters to
+        // intrinsics and other wrappers.
         let operands: Vec<Operand> = args
             .iter()
-            .map(|a| self.lower_expr(a, Mode::Consume))
+            .map(|a| {
+                if matches!(a.ty, Ty::Reference { .. }) {
+                    self.lower_expr(a, Mode::Read)
+                } else {
+                    self.lower_expr(a, Mode::Consume)
+                }
+            })
             .collect();
         let destination = self.temp(expr.ty.clone(), span);
         let target = self.new_block();
@@ -926,6 +937,11 @@ impl Builder<'_> {
         self.temp_operand(result, span, mode)
     }
 
+    /// Emit the test chain for one match arm: discriminant/constant
+    /// tests for the pattern and, recursively, its nested field
+    /// patterns (`Some(Err(message))` tests both variants). Control
+    /// reaches `arm_bb` only when every test passes; any failure goes
+    /// to `next_test`.
     fn lower_pattern_test(
         &mut self,
         pattern: &HirPattern,
@@ -937,7 +953,12 @@ impl Builder<'_> {
             HirPatternKind::Wildcard | HirPatternKind::Binding { .. } => {
                 self.goto(arm_bb);
             }
-            HirPatternKind::Variant { index, .. } => {
+            HirPatternKind::Variant {
+                variant,
+                index,
+                fields,
+                ..
+            } => {
                 let discr = self.temp_rvalue(
                     Rvalue::Discriminant(scrut_place.clone()),
                     Ty::Int(IntTy::Usize),
@@ -960,11 +981,53 @@ impl Builder<'_> {
                     pattern.span,
                     Mode::Read,
                 );
+                let fields_bb = self.new_block();
                 self.terminate(Terminator::SwitchInt {
                     discr: cond,
-                    targets: vec![(1, arm_bb)],
+                    targets: vec![(1, fields_bb)],
                     otherwise: next_test,
                 });
+                self.switch_to(fields_bb);
+                // Test nested field patterns in order, chaining
+                // through fresh blocks; the last one lands in arm_bb.
+                let testable: Vec<(usize, &HirPattern)> = fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, field)| {
+                        !matches!(
+                            field.kind,
+                            HirPatternKind::Wildcard | HirPatternKind::Binding { .. }
+                        )
+                    })
+                    .collect();
+                if testable.is_empty() {
+                    self.goto(arm_bb);
+                    return;
+                }
+                let last = testable.len() - 1;
+                for (position, (field_index, field)) in testable.into_iter().enumerate() {
+                    let mut field_place = scrut_place.clone();
+                    field_place.projections.push(Projection::Downcast {
+                        variant: variant.clone(),
+                        index: *index,
+                    });
+                    field_place.projections.push(Projection::Field {
+                        name: field_index.to_string(),
+                        index: field_index,
+                        ty: field.ty.clone(),
+                    });
+                    field_place.ty = field.ty.clone();
+                    field_place.span = field.span;
+                    let target = if position == last {
+                        arm_bb
+                    } else {
+                        self.new_block()
+                    };
+                    self.lower_pattern_test(field, &field_place, target, next_test);
+                    if position != last {
+                        self.switch_to(target);
+                    }
+                }
             }
             HirPatternKind::Const(constant) => {
                 let cond = self.temp_rvalue(

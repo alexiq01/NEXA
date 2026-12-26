@@ -1,0 +1,24 @@
+module concurrency;
+
+// Cooperative concurrency helpers. Tasks and channels are language
+// builtins, not library functions:
+//
+//   task fn worker(id: i64) -> i64 { return id * 14; }
+//   let handle = spawn worker(1);
+//   print(await handle);
+//
+//   let ch: Channel<i64> = channel();            // unbounded
+//   let bounded: Channel<i64> = channel_bounded(4);
+//   ch.send(1);        // -> bool, false when closed
+//   let value = ch.recv();
+//   ch.close();
+//   let shared = ch.clone(); // same queue, explicitly shared
+//
+// `sleep_ms` lives in std::time. See the language specification,
+// section 10, for scheduling and cancellation semantics.
+
+// Yield the current task to the scheduler (a cancellation
+// checkpoint).
+pub fn yield_now() {
+    __nexa_yield_now();
+}

@@ -11,9 +11,11 @@
 //! last-use (non-lexical) liveness, reinitialization, loop fixpoints
 //! and dangling-reference checks. Diagnostics are `NX0301`–`NX0308`.
 //!
-//! [`check_source`] is the full front-end pipeline: lex, parse, semantic
-//! analysis, HIR, MIR and ownership, short-circuiting later stages when
-//! an earlier stage reports errors.
+//! [`check_source`] is the full front-end pipeline for one file: lex,
+//! parse, semantic analysis, HIR, MIR and ownership, short-circuiting
+//! later stages when an earlier stage reports errors. [`check_program`]
+//! is the same pipeline from an already-parsed (possibly merged,
+//! multi-module) program, for the driver crate.
 
 mod lower;
 pub mod ownership;
@@ -347,10 +349,23 @@ pub fn check_source(file: &SourceFile) -> PipelineResult {
             mir: None,
         };
     }
-    let semantic = nexa_semantic::analyze(&parsed.program);
+    let mut result = check_program(&parsed.program);
+    let mut diagnostics = parsed.diagnostics;
+    diagnostics.append(&mut result.diagnostics);
+    diagnostics.sort_by_key(|d| d.span.start);
+    result.diagnostics = diagnostics;
+    result
+}
+
+/// Run semantic analysis, FFI validation, HIR, MIR and ownership over an
+/// already-parsed program. This is the entry point the driver crate
+/// (`nexa-driver`) uses after merging modules into one program; spans
+/// are whatever the caller assigned (the driver offsets them per file).
+#[must_use]
+pub fn check_program(program: &nexa_parser::ast::Program) -> PipelineResult {
+    let semantic = nexa_semantic::analyze(program);
     if semantic.has_errors() {
-        let mut diagnostics = parsed.diagnostics;
-        diagnostics.extend(semantic.diagnostics);
+        let mut diagnostics = semantic.diagnostics;
         diagnostics.sort_by_key(|d| d.span.start);
         return PipelineResult {
             diagnostics,
@@ -358,13 +373,12 @@ pub fn check_source(file: &SourceFile) -> PipelineResult {
             mir: None,
         };
     }
-    let ffi_diagnostics = nexa_ffi::validate(&parsed.program, &semantic);
+    let ffi_diagnostics = nexa_ffi::validate(program, &semantic);
     if ffi_diagnostics
         .iter()
         .any(|d| d.severity == nexa_source::Severity::Error)
     {
-        let mut diagnostics = parsed.diagnostics;
-        diagnostics.extend(ffi_diagnostics);
+        let mut diagnostics = ffi_diagnostics;
         diagnostics.sort_by_key(|d| d.span.start);
         return PipelineResult {
             diagnostics,
@@ -372,7 +386,7 @@ pub fn check_source(file: &SourceFile) -> PipelineResult {
             mir: None,
         };
     }
-    let hir = nexa_hir::lower(&parsed.program, &semantic);
+    let hir = nexa_hir::lower(program, &semantic);
     let mir = lower(&hir);
     let mut diagnostics = ownership::analyze(&mir);
     diagnostics.sort_by_key(|d| d.span.start);

@@ -2,7 +2,10 @@ module main;
 
 // Rust through the C ABI (see docs/ffi-rust.md for the Rust side).
 #[repr(C)]
-struct RPoint { x: i32, y: i32 }
+struct RPoint {
+    x: i32,
+    y: i32,
+}
 
 #[link(name = "rustx")]
 extern "C" {

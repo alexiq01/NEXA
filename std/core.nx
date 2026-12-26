@@ -1,0 +1,112 @@
+module core;
+
+// Core helpers: comparisons, assertions and Option/Result utilities
+// for the concrete types the standard library uses. NEXA has no
+// monomorphization yet, so these are intentionally concrete
+// (i64/f64/String) rather than generic.
+
+pub fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+pub fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+pub fn clamp_i64(value: i64, low: i64, high: i64) -> i64 {
+    return min_i64(max_i64(value, low), high);
+}
+
+// NaN propagates from the second argument: min_f64(NaN, b) is b and
+// min_f64(a, NaN) is NaN.
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+pub fn clamp_f64(value: f64, low: f64, high: f64) -> f64 {
+    return min_f64(max_f64(value, low), high);
+}
+
+// Abort the current task (or program) with a message.
+pub fn panic(message: &String) {
+    __nexa_panic_str(message);
+}
+
+// Abort with `message` when `condition` is false.
+pub fn assert(condition: bool, message: &String) {
+    if !condition {
+        __nexa_panic_str(message);
+    }
+}
+
+pub fn is_some_i64(value: &Option<i64>) -> bool {
+    match *value {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pub fn is_none_i64(value: &Option<i64>) -> bool {
+    match *value {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+pub fn unwrap_or_i64(value: Option<i64>, default_value: i64) -> i64 {
+    match value {
+        Some(inner) => inner,
+        None => default_value,
+    }
+}
+
+pub fn is_some_str(value: &Option<String>) -> bool {
+    match *value {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pub fn is_none_str(value: &Option<String>) -> bool {
+    match *value {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+pub fn unwrap_or_str(value: Option<String>, default_value: String) -> String {
+    match value {
+        Some(inner) => inner,
+        None => default_value,
+    }
+}
+
+pub fn is_ok_str(value: &Result<String, String>) -> bool {
+    match *value {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn is_err_str(value: &Result<String, String>) -> bool {
+    match *value {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}

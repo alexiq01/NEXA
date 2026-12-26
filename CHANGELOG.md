@@ -102,3 +102,68 @@ uses [Semantic Versioning](https://semver.org/).
   rustfmt check and Clippy on Linux, Windows and macOS. Note: pushing it
   needs the GitHub App `workflows` permission, which is not yet granted,
   so it is not live on GitHub yet.
+- Multi-module compilation and standard library (Milestone 9 Stage 1):
+  `nexa-driver` crate loads an entry file plus modules reached through
+  `use` (`std::` modules, sibling files, programmatic package roots for
+  the future NPMX), merges ASTs with name mangling and per-file span
+  offsets, enforces `pub` visibility, and reports module errors as
+  `NX0801`–`NX0807` rendered against the originating file. Standard
+  library in `std/*.nx` (embedded in the driver): `core`, `strings`,
+  `collections`, `io`, `filesystem`, `math`, `time`, `concurrency`,
+  `networking` (blocking TCP), built on 51 reserved `__nexa_`
+  intrinsics (`NX0225` for user definitions) implemented on both
+  targets — bytecode format v3 (`Intrinsic` instruction, vector
+  aggregates, verifier arity checks) and native C runtime functions
+  (POSIX sockets, stdin/argv). Native backend now supports
+  enums/`Option`/`Result` (tag + payload layout), `Vector<i64>` /
+  `Vector<String>`, and string operations; `NX0501` remains for
+  generics and aggregate equality. Also: reference call arguments are
+  reborrows, nested match patterns test recursively, qualified
+  unit-variant and positional struct-variant patterns, string
+  indexing `s[i]`, `String + String` / `+=`. See ADR 0006,
+  `docs/stdlib.md`, `examples/stdlib/*.nx`. The `nexac` CLI and NPMX
+  are later Milestone 9 stages.
+- `nexac` CLI and `nexa` REPL (Milestone 9 Stage 2): new `cli/`
+  crate (`nexa-cli`, zero external dependencies) with `nexac` and
+  `nexa` binaries on the driver API. Commands: `init` (scaffold
+  `nexa.toml` + `src/main.nx`, refuse non-empty dirs), `check`,
+  `build`/`run` (`--target vm|native`, default vm; args after `--`
+  and stdin forwarded, exit code propagated), `compile`
+  (`--emit bytecode|ir`), `test` (discover `tests/*.nx`, `#[test]`
+  functions or `main`, per-test results on the VM), `fmt`/`fmt
+  --check` (AST pretty-printer with comment preservation,
+  idempotent and parse-preserving over `examples/` + `std/`, which
+  are now fmt-clean), `bench` (VM timings, output suppressed),
+  `doc` (Markdown from `///` comments and `pub` signatures),
+  `target`, `version` and per-command `--help`. Exit codes
+  0/1/2 (ok / compile-or-runtime / usage). Project detection
+  (`.nx` file, project dir, or current project) and a minimal
+  reusable `nexa.toml` parser: `[dependencies]` are parsed and
+  warned about but not resolved until NPMX (Stage 3). The `nexa`
+  REPL accumulates declarations/statements and evaluates
+  expressions on the VM, with errors shown without exiting; it
+  re-runs session history per evaluation (output diffed, external
+  side effects repeat — documented). See `docs/cli.md`.
+- NPMX package manager (Milestone 9 Stage 3, completing
+  Milestone 9): new `package-manager/` crate (`nexa-npmx`, zero
+  external dependencies — TOML-subset manifest parser moved from
+  the CLI, semver and SHA-256 implemented in-crate with
+  known-answer tests). Path dependencies
+  (`mathlib = { path = "../mathlib", version = "^1.2" }`) resolve
+  transitively into driver module roots; diamonds deduplicate,
+  conflicting packages for one name error listing every
+  requirement, cycles error with the full chain, and constraints
+  (`^ ~ >= <= > < =`, bare = caret, wildcards, comma ranges) are
+  checked against actual versions. Registry dependencies fail
+  with `NX0905` (not available yet; use a path dependency) —
+  nothing is downloaded or faked. `nexa.lock` is generated on the
+  first check/build/run/compile/bench/test with dependencies and
+  verified exactly afterwards (name, version, relative source,
+  SHA-256 over `nexa.toml` + `src/**/*.nx`, dependency list);
+  drift stops the command with `NX0906` until `nexac update`
+  re-locks. New `nexac update` and `nexac tree` commands;
+  `[link] libs` from the project and its dependencies reach the
+  native linker; `nexac test` can import dependency and project
+  modules; library projects (`src/lib.nx`) check/test/tree
+  directly. Package diagnostics are `NX0901`–`NX0908`. See
+  ADR 0007, `docs/npmx.md`, `examples/packages/`.

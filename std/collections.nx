@@ -1,0 +1,130 @@
+module collections;
+
+// Vector operations for the concrete element types supported
+// natively: i64 and String. Mutating operations take `&mut Vector`,
+// reads take `&Vector`, so vectors are never moved by these calls.
+// `get`/`pop` return Option instead of panicking; `set` reports
+// whether the index was in bounds.
+
+pub fn new_i64() -> Vector<i64> {
+    return __nexa_vec_new_i64();
+}
+
+pub fn push_i64(values: &mut Vector<i64>, value: i64) {
+    __nexa_vec_push_i64(values, value);
+}
+
+pub fn pop_i64(values: &mut Vector<i64>) -> Option<i64> {
+    if __nexa_vec_len_i64(values) == 0 {
+        return None;
+    }
+    return Some(__nexa_vec_pop_i64(values));
+}
+
+pub fn len_i64(values: &Vector<i64>) -> i64 {
+    return __nexa_vec_len_i64(values);
+}
+
+pub fn get_i64(values: &Vector<i64>, index: i64) -> Option<i64> {
+    if index < 0 || index >= __nexa_vec_len_i64(values) {
+        return None;
+    }
+    return Some(__nexa_vec_get_i64(values, index));
+}
+
+pub fn set_i64(values: &mut Vector<i64>, index: i64, value: i64) -> bool {
+    if index < 0 || index >= __nexa_vec_len_i64(values) {
+        return false;
+    }
+    __nexa_vec_set_i64(values, index, value);
+    return true;
+}
+
+pub fn sort_i64(values: &mut Vector<i64>) {
+    __nexa_vec_sort_i64(values);
+}
+
+pub fn reverse_i64(values: &mut Vector<i64>) {
+    var left: i64 = 0;
+    var right: i64 = __nexa_vec_len_i64(values) - 1;
+    while left < right {
+        let a = __nexa_vec_get_i64(values, left);
+        let b = __nexa_vec_get_i64(values, right);
+        __nexa_vec_set_i64(values, left, b);
+        __nexa_vec_set_i64(values, right, a);
+        left += 1;
+        right -= 1;
+    }
+}
+
+pub fn contains_i64(values: &Vector<i64>, needle: i64) -> bool {
+    var i: i64 = 0;
+    let count = __nexa_vec_len_i64(values);
+    while i < count {
+        if __nexa_vec_get_i64(values, i) == needle {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Sum with checked arithmetic: overflow panics on the VM. (The native
+// backend still wraps integer overflow; see the language spec.)
+pub fn sum_i64(values: &Vector<i64>) -> i64 {
+    var total: i64 = 0;
+    var i: i64 = 0;
+    let count = __nexa_vec_len_i64(values);
+    while i < count {
+        total += __nexa_vec_get_i64(values, i);
+        i += 1;
+    }
+    return total;
+}
+
+pub fn new_str() -> Vector<String> {
+    return __nexa_vec_new_str();
+}
+
+pub fn push_str(values: &mut Vector<String>, value: String) {
+    __nexa_vec_push_str(values, value);
+}
+
+pub fn pop_str(values: &mut Vector<String>) -> Option<String> {
+    if __nexa_vec_len_str(values) == 0 {
+        return None;
+    }
+    return Some(__nexa_vec_pop_str(values));
+}
+
+pub fn len_str(values: &Vector<String>) -> i64 {
+    return __nexa_vec_len_str(values);
+}
+
+pub fn get_str(values: &Vector<String>, index: i64) -> Option<String> {
+    if index < 0 || index >= __nexa_vec_len_str(values) {
+        return None;
+    }
+    return Some(__nexa_vec_get_str(values, index));
+}
+
+pub fn set_str(values: &mut Vector<String>, index: i64, value: String) -> bool {
+    if index < 0 || index >= __nexa_vec_len_str(values) {
+        return false;
+    }
+    __nexa_vec_set_str(values, index, value);
+    return true;
+}
+
+pub fn contains_str(values: &Vector<String>, needle: &String) -> bool {
+    var i: i64 = 0;
+    let count = __nexa_vec_len_str(values);
+    while i < count {
+        let item = __nexa_vec_get_str(values, i);
+        if __nexa_str_eq(&item, needle) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}

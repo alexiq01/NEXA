@@ -1,7 +1,8 @@
-# NEXA Bytecode Format and VM Semantics (v2)
+# NEXA Bytecode Format and VM Semantics (v3)
 
 Status: implemented in Milestone 7, extended in Milestone 8 (format v2:
-tasks, channels, resource contract) in `backend/bytecode` =
+tasks, channels, resource contract) and Milestone 9 Stage 1 (format
+v3: intrinsics, vector aggregates) in `backend/bytecode` =
 `nexa-bytecode`, `vm/engine` = `nexa-vm`, `runtime` = `nexa-runtime`. This document is the contract both crates and
 future tooling (`nexac`) build against.
 
@@ -12,7 +13,7 @@ All integers are little-endian. Strings are `u32` byte length + UTF-8.
 | Field | Encoding |
 |---|---|
 | Magic | `NXBC` (4 bytes) |
-| Version | `u16`, currently `2` |
+| Version | `u16`, currently `3` |
 | Flags | `u16`, currently `0` (reserved) |
 | Module name | string |
 | Constant pool | `u32` count, then entries (below) |
@@ -52,6 +53,7 @@ signedness and formatting match the source type exactly.
 | Control | `Jump`, `JumpIfTrue`, `JumpIfFalse`, `Call`, `CallIndirect`, `Return` |
 | Builtins/traps | `Print` (value + newline, native-identical formatting incl. `%g` floats), `Panic` (message), `Trap` (unreachable) |
 | Runtime (v2) | `Spawn` (function index + argc; spawner yields), `Await`, `SleepMs` (virtual clock), `YieldNow`, `ChannelNew`, `ChannelBounded`, `ChannelSend`, `ChannelRecv`, `ChannelClose`, `ChannelClone`, `TaskCancel`, `TaskIsDone` |
+| Intrinsics (v3) | `Intrinsic(id u16, argc u8)` (opcode `0x2D`): reserved `__nexa_` standard-library intrinsics; `id` is the index into the registry in `compiler/semantic/src/intrinsics.rs` (append-only within a bytecode version). `MakeAggregate` also gains the vector aggregate kind. The VM implements strings, vectors, IO (host args/stdin, captured stderr), filesystem, math/time and blocking TCP (`std::net`) intrinsics. |
 
 Short-circuit `&&`/`||`, `match`, `?`, `for` and compound assignment
 are already control flow in MIR, so they need no dedicated opcodes.
@@ -67,6 +69,8 @@ Every module is verified before execution (`NX0603` on failure):
   constants;
 - jump targets land on instruction boundaries;
 - `Spawn` targets exist, are `task fn`s, and match the argument count;
+- `Intrinsic` ids exist in the registry and argument counts match the
+  intrinsic signature;
 - operand-stack depth is consistent at every control-flow join
   (abstract interpretation), never underflows, `Return` has exactly
   one value, control never falls off the end, and the declared
