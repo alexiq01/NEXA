@@ -30,6 +30,35 @@ NEXA is running!
 300
 ```
 
+## Download & Install
+
+Linux / macOS (one line):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alexiq01/NEXA/main/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/alexiq01/NEXA/main/install.ps1 | iex
+```
+
+Prebuilt binaries for Linux (x86_64/ARM64), Windows x86_64, and macOS
+(Intel/Apple Silicon) are attached to each
+[GitHub Release](https://github.com/alexiq01/NEXA/releases) with SHA-256
+checksums. Or build from source on any platform:
+
+```sh
+git clone https://github.com/alexiq01/NEXA.git
+cd NEXA
+cargo install --path cli
+nexac init hello && cd hello && nexac run
+```
+
+Full guide — per-OS prerequisites, checksum verification, PATH setup,
+update/uninstall: [docs/install.md](docs/install.md).
+
 ## Status
 
 NEXA **v0.1.0** is the first release: all ten milestones below are

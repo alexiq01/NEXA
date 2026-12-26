@@ -101,3 +101,24 @@ allocation overflow, NPMX symlink-cycle hang):
 ## License
 
 Apache-2.0.
+
+
+## Downloads
+
+| System | Asset |
+|---|---|
+| Linux x86_64 | `nexa-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 | `nexa-v0.1.0-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows x86_64 | `nexa-v0.1.0-x86_64-pc-windows-msvc.zip` |
+| macOS Intel | `nexa-v0.1.0-x86_64-apple-darwin.tar.gz` |
+| macOS Apple Silicon | `nexa-v0.1.0-aarch64-apple-darwin.tar.gz` |
+| Checksums | `SHA256SUMS` |
+
+One-line install (Linux/macOS):
+`curl -fsSL https://raw.githubusercontent.com/alexiq01/NEXA/main/install.sh | sh`
+
+One-line install (Windows PowerShell):
+`irm https://raw.githubusercontent.com/alexiq01/NEXA/main/install.ps1 | iex`
+
+Assets are built and smoke-tested by the release workflow; verify with
+`SHA256SUMS` as described in [docs/install.md](install.md).
