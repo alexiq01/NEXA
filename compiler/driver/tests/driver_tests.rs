@@ -24,6 +24,45 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
+/// Escape a filesystem path for interpolation into a NEXA string
+/// literal in generated source. Windows temp paths contain
+/// backslashes (`C:\Users\...\Temp\...`), which the lexer would
+/// otherwise reject as invalid escape sequences (NX0004).
+fn escape_path_for_nexa_string(path: &std::path::Path) -> String {
+    let mut escaped = String::new();
+    for ch in path.to_string_lossy().chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+#[test]
+fn escape_path_for_nexa_string_escapes_windows_paths() {
+    assert_eq!(
+        escape_path_for_nexa_string(std::path::Path::new(
+            r"C:\Users\runneradmin\AppData\Local\Temp\data.txt"
+        )),
+        r"C:\\Users\\runneradmin\\AppData\\Local\\Temp\\data.txt"
+    );
+    assert_eq!(
+        escape_path_for_nexa_string(std::path::Path::new("/tmp/a\"b\\c")),
+        "/tmp/a\\\"b\\\\c"
+    );
+    // The escaped form must lex and evaluate back to the raw path.
+    let source = format!(
+        "module main;\nfn main() -> i32 {{\n    print(\"{}\");\n    return 0;\n}}\n",
+        escape_path_for_nexa_string(std::path::Path::new(r"C:\Temp\data.txt"))
+    );
+    assert_eq!(run_vm(&source), "C:\\Temp\\data.txt\n");
+}
+
 fn load(source: &str) -> LoadedProgram {
     nexa_driver::load_program_str("main.nx", source, &temp_dir("entry"), &[])
 }
@@ -592,8 +631,8 @@ fn main() -> i32 {{
     return 0;
 }}
 "#,
-        path.display(),
-        dir.display()
+        escape_path_for_nexa_string(&path),
+        escape_path_for_nexa_string(&dir)
     );
     assert_eq!(
         run_vm(&source),
