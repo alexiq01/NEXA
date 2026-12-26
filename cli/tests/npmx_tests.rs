@@ -108,7 +108,9 @@ fn two_package_build_run_vm_and_native() {
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     assert_eq!(out.stdout, "42\n42\n");
 
-    if clang_available() {
+    // The native target is NX0501 on Windows (POSIX/pthread runtime);
+    // the VM half above still runs there.
+    if cfg!(not(windows)) && clang_available() {
         let out = nexac(&app, &["run", "--target", "native"]);
         assert_eq!(out.code, 0, "stderr: {}", out.stderr);
         assert_eq!(out.stdout, "42\n42\n");
@@ -326,13 +328,11 @@ fn tests_can_import_project_and_dependency_modules() {
 
 #[test]
 fn link_libs_reach_native_linker() {
-    if !clang_available() {
-        eprintln!("skipping native link test: clang unavailable");
-        return;
-    }
     let (root, app) = two_package_project("link");
     // A bogus library must fail the native link (proving [link]
     // libs are really passed), while the VM build ignores them.
+    // The VM half runs everywhere; the native half is skipped on
+    // Windows, where the native target is NX0501.
     write(
         &root.join("mathlib/nexa.toml"),
         "[package]\nname = \"mathlib\"\nversion = \"1.2.0\"\nedition = \"1\"\n\n\
@@ -340,25 +340,33 @@ fn link_libs_reach_native_linker() {
     );
     let out = nexac(&app, &["build"]);
     assert_eq!(out.code, 0, "vm ignores link libs: {}", out.stderr);
-    let out = nexac(&app, &["build", "--target", "native"]);
-    assert_eq!(out.code, 1, "native link must fail: {}", out.stdout);
-    assert!(
-        out.stderr.contains("nexa_no_such_lib_xyz"),
-        "{}",
-        out.stderr
-    );
 
-    // A real library links fine after update.
-    write(
-        &root.join("mathlib/nexa.toml"),
-        "[package]\nname = \"mathlib\"\nversion = \"1.2.0\"\nedition = \"1\"\n\n\
-         [link]\nlibs = [\"m\"]\n",
-    );
-    let out = nexac(&app, &["update"]);
-    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
-    let out = nexac(&app, &["run", "--target", "native"]);
-    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
-    assert_eq!(out.stdout, "42\n42\n");
+    #[cfg(not(windows))]
+    {
+        if !clang_available() {
+            eprintln!("skipping native link test: clang unavailable");
+            return;
+        }
+        let out = nexac(&app, &["build", "--target", "native"]);
+        assert_eq!(out.code, 1, "native link must fail: {}", out.stdout);
+        assert!(
+            out.stderr.contains("nexa_no_such_lib_xyz"),
+            "{}",
+            out.stderr
+        );
+
+        // A real library links fine after update.
+        write(
+            &root.join("mathlib/nexa.toml"),
+            "[package]\nname = \"mathlib\"\nversion = \"1.2.0\"\nedition = \"1\"\n\n\
+             [link]\nlibs = [\"m\"]\n",
+        );
+        let out = nexac(&app, &["update"]);
+        assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+        let out = nexac(&app, &["run", "--target", "native"]);
+        assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+        assert_eq!(out.stdout, "42\n42\n");
+    }
 }
 
 #[test]

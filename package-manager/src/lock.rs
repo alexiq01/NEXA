@@ -28,7 +28,11 @@
 //! under `src/` recursively, sorted by relative path (`/`-
 //! separated). Each file contributes
 //! `relative-path bytes, 0x00, file bytes, 0x00` to the hash, so
-//! renames and content changes both change the checksum. (Packages
+//! renames and content changes both change the checksum. Line
+//! endings are normalized (CRLF -> LF) before hashing, so a lockfile
+//! generated on Linux still verifies after a Windows checkout with
+//! `core.autocrlf` rewrote the sources; LF files hash exactly as
+//! before. (Packages
 //! using the fallback layout with `lib.nx` at the package root hash
 //! their top-level `.nx` files instead of `src/**`.)
 //!
@@ -456,10 +460,28 @@ pub fn package_checksum(package_dir: &Path) -> Result<String, PackageError> {
         })?;
         hasher.update(relative.as_bytes());
         hasher.update(&[0]);
-        hasher.update(&bytes);
+        hasher.update(&normalize_line_endings(&bytes));
         hasher.update(&[0]);
     }
     Ok(format!("sha256:{}", to_hex(&hasher.finalize())))
+}
+
+/// CRLF -> LF, so checksums are stable across platforms whose git
+/// checkout rewrites line endings. Identity for LF-only input, so
+/// lockfiles generated before this normalization still verify.
+fn normalize_line_endings(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !bytes.windows(2).any(|pair| pair == b"\r\n") {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut iter = bytes.iter().peekable();
+    while let Some(&byte) = iter.next() {
+        if byte == b'\r' && iter.peek() == Some(&&b'\n') {
+            continue;
+        }
+        out.push(byte);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 fn collect_nx(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
@@ -547,6 +569,29 @@ mod tests {
             assert_eq!(error.code, "NX0908", "{bad:?}: {error}");
         }
     }
+    #[test]
+    fn checksum_normalizes_crlf_line_endings() {
+        // Regression (Windows CI): a checkout with core.autocrlf
+        // rewrote .nx/.toml to CRLF, so the shipped example's
+        // Linux-generated lockfile failed NX0906 on Windows.
+        let base = std::env::temp_dir().join(format!("nexa-lock-crlf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut checksums = Vec::new();
+        for (label, eol) in [("lf", "\n"), ("crlf", "\r\n")] {
+            let dir = base.join(label);
+            std::fs::create_dir_all(dir.join("src")).expect("mkdir");
+            std::fs::write(
+                dir.join("nexa.toml"),
+                format!("[package]{eol}name = \"x\"{eol}"),
+            )
+            .expect("toml");
+            std::fs::write(dir.join("src/lib.nx"), format!("module x;{eol}")).expect("lib");
+            checksums.push(package_checksum(&dir).expect("checksum"));
+        }
+        assert_eq!(checksums[0], checksums[1], "CRLF and LF must hash equal");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[cfg(unix)]
     #[test]
     fn checksum_ignores_symlink_cycles() {
