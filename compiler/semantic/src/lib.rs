@@ -42,8 +42,14 @@
 //!   there is no whole-program inference or trait-bound checking yet.
 //! - Match exhaustiveness is checked for enums, `Option`, `Result` and
 //!   `bool`; other scrutinee types require a wildcard or binding arm.
-//! - Ownership, moves and lifetimes are Milestone 5; borrowing here only
-//!   checks reference types and mutability of the borrowed place.
+//! - Ownership, moves and lifetimes are checked later over MIR
+//!   (Milestone 5); borrowing here only checks reference types and
+//!   mutability of the borrowed place.
+//!
+//! Later stages consume [`SemanticResult::expr_types`] (resolved type of
+//! every checked expression, keyed by `(span.start, span.end)`),
+//! [`SemanticResult::type_types`] (resolved type annotations) and
+//! [`SemanticResult::definitions`] / [`SemanticResult::methods`].
 
 mod types;
 
@@ -66,10 +72,89 @@ pub struct SymbolInfo {
     pub ty: Option<Ty>,
 }
 
+/// One function/method parameter as resolved by semantic analysis.
+#[derive(Debug, Clone)]
+pub struct ParamInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub mutable: bool,
+}
+
+/// A resolved function or method signature.
+#[derive(Debug, Clone)]
+pub struct FunctionInfo {
+    pub name: String,
+    pub params: Vec<ParamInfo>,
+    pub ret: Ty,
+    pub is_task: bool,
+    pub generics: Vec<String>,
+    pub span: Span,
+}
+
+/// A resolved enum variant definition.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VariantInfo {
+    Unit,
+    Tuple(Vec<Ty>),
+    Struct(Vec<(String, Ty)>),
+}
+
+/// A resolved top-level definition, for HIR lowering and layout.
+#[derive(Debug, Clone)]
+pub enum DefinitionInfo {
+    Function(FunctionInfo),
+    Struct {
+        fields: Vec<(String, Ty)>,
+        generics: Vec<String>,
+        span: Span,
+    },
+    Enum {
+        variants: Vec<(String, VariantInfo)>,
+        generics: Vec<String>,
+        span: Span,
+    },
+    Trait {
+        methods: Vec<FunctionInfo>,
+        span: Span,
+    },
+    Const {
+        ty: Ty,
+        span: Span,
+    },
+    Resource {
+        span: Span,
+    },
+    Import {
+        span: Span,
+    },
+}
+
 #[derive(Debug, Default)]
 pub struct SemanticResult {
     pub diagnostics: Vec<Diagnostic>,
     pub symbols: HashMap<String, SymbolInfo>,
+    /// Resolved type of every checked expression, keyed by span bounds.
+    pub expr_types: HashMap<(u32, u32), Ty>,
+    /// Resolved type of every type annotation, keyed by span bounds.
+    pub type_types: HashMap<(u32, u32), Ty>,
+    /// Resolved top-level definitions by name.
+    pub definitions: HashMap<String, DefinitionInfo>,
+    /// Inherent + trait-implementation methods by receiver type name.
+    pub methods: HashMap<String, Vec<FunctionInfo>>,
+}
+
+impl SemanticResult {
+    /// Resolved type of the expression at `span`, if it was checked.
+    #[must_use]
+    pub fn expr_type(&self, span: Span) -> Option<&Ty> {
+        self.expr_types.get(&(span.start, span.end))
+    }
+
+    /// Resolved type of the type annotation at `span`, if recorded.
+    #[must_use]
+    pub fn annotation_type(&self, span: Span) -> Option<&Ty> {
+        self.type_types.get(&(span.start, span.end))
+    }
 }
 
 impl SemanticResult {
@@ -88,9 +173,24 @@ pub fn analyze(program: &Program) -> SemanticResult {
     analyzer.collect(program);
     analyzer.check_items(program);
     let symbols = analyzer.symbol_infos();
+    let definitions = analyzer.definition_infos();
+    let methods = analyzer
+        .methods
+        .iter()
+        .map(|(name, sigs)| {
+            (
+                name.clone(),
+                sigs.iter().map(FunctionInfo::from_sig).collect(),
+            )
+        })
+        .collect();
     SemanticResult {
         diagnostics: analyzer.diagnostics,
         symbols,
+        expr_types: analyzer.expr_types,
+        type_types: analyzer.type_types,
+        definitions,
+        methods,
     }
 }
 
@@ -127,6 +227,27 @@ impl FnSig {
             params: self.params.iter().map(|(_, t, _)| t.clone()).collect(),
             ret: Box::new(self.ret.clone()),
             is_task: self.is_task,
+        }
+    }
+}
+
+impl FunctionInfo {
+    fn from_sig(sig: &FnSig) -> Self {
+        Self {
+            name: sig.name.clone(),
+            params: sig
+                .params
+                .iter()
+                .map(|(name, ty, mutable)| ParamInfo {
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    mutable: *mutable,
+                })
+                .collect(),
+            ret: sig.ret.clone(),
+            is_task: sig.is_task,
+            generics: sig.generics.clone(),
+            span: sig.span,
         }
     }
 }
@@ -211,6 +332,8 @@ struct Analyzer {
     self_type: Option<Ty>,
     current_return: Option<Ty>,
     loop_depth: usize,
+    expr_types: HashMap<(u32, u32), Ty>,
+    type_types: HashMap<(u32, u32), Ty>,
 }
 
 impl Analyzer {
@@ -247,6 +370,58 @@ impl Analyzer {
                         ty,
                     },
                 )
+            })
+            .collect()
+    }
+
+    fn definition_infos(&self) -> HashMap<String, DefinitionInfo> {
+        self.symbols
+            .iter()
+            .map(|(name, sym)| {
+                let def = match sym {
+                    Symbol::Fn(sig) => DefinitionInfo::Function(FunctionInfo::from_sig(sig)),
+                    Symbol::Struct {
+                        fields,
+                        generics,
+                        span,
+                    } => DefinitionInfo::Struct {
+                        fields: fields.clone(),
+                        generics: generics.clone(),
+                        span: *span,
+                    },
+                    Symbol::Enum {
+                        variants,
+                        generics,
+                        span,
+                    } => DefinitionInfo::Enum {
+                        variants: variants
+                            .iter()
+                            .map(|(n, d)| {
+                                let info = match d {
+                                    VariantDef::Unit => VariantInfo::Unit,
+                                    VariantDef::Tuple(tys) => VariantInfo::Tuple(tys.clone()),
+                                    VariantDef::Struct(fields) => {
+                                        VariantInfo::Struct(fields.clone())
+                                    }
+                                };
+                                (n.clone(), info)
+                            })
+                            .collect(),
+                        generics: generics.clone(),
+                        span: *span,
+                    },
+                    Symbol::Trait { methods, span } => DefinitionInfo::Trait {
+                        methods: methods.iter().map(FunctionInfo::from_sig).collect(),
+                        span: *span,
+                    },
+                    Symbol::Const { ty, span } => DefinitionInfo::Const {
+                        ty: ty.clone(),
+                        span: *span,
+                    },
+                    Symbol::Resource { span } => DefinitionInfo::Resource { span: *span },
+                    Symbol::Import { span } => DefinitionInfo::Import { span: *span },
+                };
+                (name.clone(), def)
             })
             .collect()
     }
@@ -530,6 +705,13 @@ impl Analyzer {
     // -- type resolution ---------------------------------------------------
 
     fn resolve_type(&mut self, ty: &Type) -> Ty {
+        let resolved = self.resolve_type_inner(ty);
+        self.type_types
+            .insert((ty.span.start, ty.span.end), resolved.clone());
+        resolved
+    }
+
+    fn resolve_type_inner(&mut self, ty: &Type) -> Ty {
         match &ty.kind {
             TypeKind::Unit => Ty::Unit,
             TypeKind::Tuple(items) => {
@@ -1064,8 +1246,15 @@ impl Analyzer {
     /// Check an expression, returning its type. `expected` enables
     /// literal adoption and constructor inference; it never causes an
     /// error by itself (callers compare).
-    #[allow(clippy::too_many_lines)]
     fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
+        let ty = self.check_expr_inner(expr, expected);
+        self.expr_types
+            .insert((expr.span.start, expr.span.end), ty.clone());
+        ty
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn check_expr_inner(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
         match &expr.kind {
             ExprKind::IntLiteral(raw) => self.check_int_literal(raw, expected, false, expr.span),
             ExprKind::FloatLiteral(raw) => self.check_float_literal(raw, expected, expr.span),
@@ -2149,6 +2338,13 @@ impl Analyzer {
 
     /// Type and mutability of an assignable/borrowable place.
     fn check_place(&mut self, expr: &Expr) -> (Ty, bool) {
+        let (ty, mutable) = self.check_place_inner(expr);
+        self.expr_types
+            .insert((expr.span.start, expr.span.end), ty.clone());
+        (ty, mutable)
+    }
+
+    fn check_place_inner(&mut self, expr: &Expr) -> (Ty, bool) {
         match &expr.kind {
             ExprKind::Path(path) if path.segments.len() == 1 => {
                 if let Some(binding) = self.lookup(path.last()) {

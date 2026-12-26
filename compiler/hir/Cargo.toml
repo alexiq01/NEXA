@@ -1,0 +1,16 @@
+[package]
+name = "nexa-hir"
+description = "Typed, desugared high-level IR for the NEXA compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nexa-source = { path = "../source" }
+nexa-parser = { path = "../parser" }
+nexa-semantic = { path = "../semantic" }
+
+[lints]
+workspace = true

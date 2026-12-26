@@ -1,0 +1,17 @@
+[package]
+name = "nexa-mir"
+description = "Control-flow-graph MIR and ownership analysis for the NEXA compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nexa-source = { path = "../source" }
+nexa-parser = { path = "../parser" }
+nexa-semantic = { path = "../semantic" }
+nexa-hir = { path = "../hir" }
+
+[lints]
+workspace = true

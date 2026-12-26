@@ -41,8 +41,8 @@ is marked honestly; nothing is advertised before it works and is tested.
 | 2 | Lexer (`nexa-lexer`) + source/diagnostics (`nexa-source`) | ✅ Done |
 | 3 | Parser + AST (`nexa-parser`) | ✅ Done |
 | 4 | Semantic analysis + type checker (`nexa-semantic`) | ✅ Done |
-| 5 | HIR, MIR, ownership analysis | ⏳ Next |
-| 6 | Bytecode + NEXA VM | Planned |
+| 5 | HIR, MIR, ownership analysis (`nexa-hir`, `nexa-mir`) | ✅ Done |
+| 6 | Bytecode + NEXA VM | ⏳ Next |
 | 7 | LLVM native backend | Planned |
 | 8 | Runtime, tasks, resource enforcement | Planned |
 | 9 | Standard library, `nexac` CLI, NPMX package manager | Planned |
@@ -81,6 +81,8 @@ compiler/source/   SourceFile, Span, Diagnostic
 compiler/lexer/    Tokenizer for .nx files
 compiler/parser/   Recursive-descent parser and AST
 compiler/semantic/ Name resolution and type checking
+compiler/hir/      Typed, desugared high-level IR
+compiler/mir/      Control-flow-graph MIR and ownership analysis
 specs/             Language specification and grammar
 docs/              Architecture and decision records (ADRs)
 examples/          Example .nx programs

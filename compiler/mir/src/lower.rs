@@ -1,0 +1,1276 @@
+//! HIR -> MIR lowering: expressions become basic blocks, statements and
+//! terminators. Evaluation order is left-to-right; places (including
+//! indices) are evaluated once.
+
+use crate::ownership::is_copy;
+use crate::{
+    AggregateKind, BasicBlock, BlockId, Body, Constant, LocalDecl, LocalId, LocalKind, Operand,
+    Place, Program, Projection, Rvalue, Statement, StatementKind, Terminator, TypeDef,
+};
+use nexa_hir::{
+    AggregateKind as HirAggregate, Block as HirBlock, Callee, Expr as HirExpr,
+    ExprKind as HirExprKind, Function as HirFunction, ItemKind as HirItemKind, IterProtocol,
+    LocalId as HirLocalId, Pattern as HirPattern, PatternKind as HirPatternKind, Place as HirPlace,
+    PlaceKind as HirPlaceKind, Program as HirProgram, StmtKind as HirStmtKind,
+};
+use nexa_parser::ast::{BinaryOp, UnaryOp};
+use nexa_semantic::{IntTy, Ty};
+use nexa_source::Span;
+use std::collections::HashMap;
+
+/// Lower a HIR program to MIR.
+#[must_use]
+pub fn lower(hir: &HirProgram) -> Program {
+    let mut type_defs = HashMap::new();
+    let mut constants = Vec::new();
+    let mut resources = Vec::new();
+    for item in &hir.items {
+        match &item.kind {
+            HirItemKind::Struct {
+                name,
+                fields,
+                generics,
+            } => {
+                type_defs.insert(
+                    name.clone(),
+                    TypeDef::Struct {
+                        fields: fields.clone(),
+                        generics: generics.clone(),
+                    },
+                );
+            }
+            HirItemKind::Enum {
+                name,
+                variants,
+                generics,
+            } => {
+                type_defs.insert(
+                    name.clone(),
+                    TypeDef::Enum {
+                        variants: variants.clone(),
+                        generics: generics.clone(),
+                    },
+                );
+            }
+            HirItemKind::Const { name, ty, value } => constants.push(crate::ConstantDef {
+                name: name.clone(),
+                ty: ty.clone(),
+                value: value.clone(),
+            }),
+            HirItemKind::Resource(resource) => resources.push(resource.clone()),
+            HirItemKind::Function(_)
+            | HirItemKind::Impl { .. }
+            | HirItemKind::Trait { .. }
+            | HirItemKind::Use { .. } => {}
+        }
+    }
+    // Bodies are lowered after every type definition is collected, so
+    // declaration order does not matter.
+    let functions = hir
+        .items
+        .iter()
+        .flat_map(|item| match &item.kind {
+            HirItemKind::Function(function) => vec![lower_function(function, &type_defs)],
+            HirItemKind::Impl { methods, .. } => methods
+                .iter()
+                .map(|method| lower_function(method, &type_defs))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    Program {
+        module: hir.module.clone(),
+        functions,
+        type_defs,
+        constants,
+        resources,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Consume,
+    Read,
+}
+
+struct BlockBuilder {
+    statements: Vec<Statement>,
+    terminator: Option<Terminator>,
+}
+
+struct Builder<'a> {
+    locals: Vec<LocalDecl>,
+    blocks: Vec<BlockBuilder>,
+    current: usize,
+    local_map: HashMap<HirLocalId, LocalId>,
+    loop_stack: Vec<(BlockId, BlockId)>, // (break, continue)
+    scopes: Vec<Vec<LocalId>>,
+    borrow_next: u32,
+    type_defs: &'a HashMap<String, TypeDef>,
+}
+
+fn lower_function(function: &HirFunction, type_defs: &HashMap<String, TypeDef>) -> Body {
+    let mut builder = Builder {
+        locals: vec![LocalDecl {
+            name: Some("$return".to_owned()),
+            ty: function.ret.clone(),
+            mutable: true,
+            kind: LocalKind::Return,
+            span: function.span,
+        }],
+        blocks: vec![BlockBuilder {
+            statements: Vec::new(),
+            terminator: None,
+        }],
+        current: 0,
+        local_map: HashMap::new(),
+        loop_stack: Vec::new(),
+        scopes: Vec::new(),
+        borrow_next: 0,
+        type_defs,
+    };
+    for decl in &function.locals {
+        let id = LocalId(u32::try_from(builder.locals.len()).unwrap_or(u32::MAX));
+        builder.local_map.insert(decl.id, id);
+        builder.locals.push(LocalDecl {
+            name: Some(decl.name.clone()),
+            ty: decl.ty.clone(),
+            mutable: decl.mutable,
+            kind: match decl.kind {
+                nexa_hir::LocalKind::Param => LocalKind::Param,
+                _ => LocalKind::User,
+            },
+            span: decl.span,
+        });
+    }
+    let params: Vec<LocalId> = function
+        .params
+        .iter()
+        .map(|p| builder.local_map[p])
+        .collect();
+    for param in &params {
+        builder.push_stmt(StatementKind::StorageLive(*param), function.span);
+    }
+    let result = builder.lower_block(&function.body, Mode::Consume, true);
+    builder.assign(
+        Place::local(LocalId(0), function.ret.clone(), function.span),
+        Rvalue::Use(result),
+        function.span,
+    );
+    builder.terminate(Terminator::Return);
+    let blocks = builder
+        .blocks
+        .into_iter()
+        .map(|block| BasicBlock {
+            statements: block.statements,
+            terminator: block.terminator.unwrap_or(Terminator::Unreachable),
+        })
+        .collect();
+    Body {
+        name: function.qualified_name.clone(),
+        is_task: function.is_task,
+        params,
+        locals: builder.locals,
+        blocks,
+        ret_ty: function.ret.clone(),
+        span: function.span,
+    }
+}
+
+impl Builder<'_> {
+    fn new_block(&mut self) -> BlockId {
+        let id = BlockId(u32::try_from(self.blocks.len()).unwrap_or(u32::MAX));
+        self.blocks.push(BlockBuilder {
+            statements: Vec::new(),
+            terminator: None,
+        });
+        id
+    }
+
+    fn switch_to(&mut self, block: BlockId) {
+        self.current = block.0 as usize;
+    }
+
+    fn current_terminated(&self) -> bool {
+        self.blocks[self.current].terminator.is_some()
+    }
+
+    fn ensure_open(&mut self) {
+        if self.current_terminated() {
+            let block = self.new_block();
+            self.switch_to(block);
+        }
+    }
+
+    fn push_stmt(&mut self, kind: StatementKind, span: Span) {
+        self.ensure_open();
+        self.blocks[self.current]
+            .statements
+            .push(Statement { kind, span });
+    }
+
+    fn terminate(&mut self, terminator: Terminator) {
+        self.ensure_open();
+        self.blocks[self.current].terminator = Some(terminator);
+    }
+
+    fn goto(&mut self, target: BlockId) {
+        if !self.current_terminated() {
+            self.terminate(Terminator::Goto(target));
+        }
+    }
+
+    fn temp(&mut self, ty: Ty, span: Span) -> LocalId {
+        let id = LocalId(u32::try_from(self.locals.len()).unwrap_or(u32::MAX));
+        self.locals.push(LocalDecl {
+            name: None,
+            ty,
+            mutable: true,
+            kind: LocalKind::Temp,
+            span,
+        });
+        id
+    }
+
+    fn assign(&mut self, place: Place, rvalue: Rvalue, span: Span) {
+        self.push_stmt(
+            StatementKind::Assign {
+                place,
+                rvalue: Box::new(rvalue),
+            },
+            span,
+        );
+    }
+
+    fn assign_operand(&mut self, place: Place, operand: Operand, span: Span) {
+        self.assign(place, Rvalue::Use(operand), span);
+    }
+
+    /// Assign an rvalue to a fresh temp and return it as an operand.
+    fn temp_rvalue(&mut self, rvalue: Rvalue, ty: Ty, span: Span, mode: Mode) -> Operand {
+        let temp = self.temp(ty.clone(), span);
+        self.assign(Place::local(temp, ty, span), rvalue, span);
+        self.temp_operand(temp, span, mode)
+    }
+
+    fn temp_operand(&self, temp: LocalId, span: Span, mode: Mode) -> Operand {
+        let ty = self.locals[temp.0 as usize].ty.clone();
+        let place = Place::local(temp, ty.clone(), span);
+        if mode == Mode::Consume && !is_copy(&ty, self.type_defs) {
+            Operand::Move(place)
+        } else {
+            Operand::Copy(place)
+        }
+    }
+
+    fn place_operand(&self, place: Place, mode: Mode) -> Operand {
+        if mode == Mode::Consume && !is_copy(&place.ty, self.type_defs) {
+            Operand::Move(place)
+        } else {
+            Operand::Copy(place)
+        }
+    }
+
+    fn register_scope_local(&mut self, local: LocalId) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push(local);
+        }
+    }
+
+    fn exit_scope(&mut self, span: Span) {
+        if let Some(scope) = self.scopes.pop() {
+            for local in scope.into_iter().rev() {
+                let ty = self.locals[local.0 as usize].ty.clone();
+                if !is_copy(&ty, self.type_defs) {
+                    self.push_stmt(StatementKind::Drop(Place::local(local, ty, span)), span);
+                }
+                self.push_stmt(StatementKind::StorageDead(local), span);
+            }
+        }
+    }
+}
+
+impl Builder<'_> {
+    fn lower_block(&mut self, block: &HirBlock, mode: Mode, outermost: bool) -> Operand {
+        self.lower_block_inner(block, mode, outermost, Vec::new())
+    }
+
+    fn lower_block_inner(
+        &mut self,
+        block: &HirBlock,
+        mode: Mode,
+        outermost: bool,
+        pre_locals: Vec<LocalId>,
+    ) -> Operand {
+        self.scopes.push(pre_locals);
+        for stmt in &block.statements {
+            self.lower_stmt(stmt);
+        }
+        let result = match &block.tail {
+            Some(tail) => self.lower_expr(tail, mode),
+            None => Operand::Constant(Constant::Unit, Ty::Unit),
+        };
+        if outermost {
+            self.scopes.pop();
+        } else {
+            self.exit_scope(block.span);
+        }
+        result
+    }
+
+    fn lower_stmt(&mut self, stmt: &nexa_hir::Stmt) {
+        match &stmt.kind {
+            HirStmtKind::Let { local, value, .. } => {
+                let mir_local = self.local_map[local];
+                self.push_stmt(StatementKind::StorageLive(mir_local), stmt.span);
+                let operand = self.lower_expr(value, Mode::Consume);
+                let ty = self.locals[mir_local.0 as usize].ty.clone();
+                self.assign_operand(Place::local(mir_local, ty, stmt.span), operand, stmt.span);
+                self.register_scope_local(mir_local);
+            }
+            HirStmtKind::Return(value) => {
+                let operand = match value {
+                    Some(value) => self.lower_expr(value, Mode::Consume),
+                    None => Operand::Constant(Constant::Unit, Ty::Unit),
+                };
+                let ret_ty = self.locals[0].ty.clone();
+                self.assign_operand(
+                    Place::local(LocalId(0), ret_ty, stmt.span),
+                    operand,
+                    stmt.span,
+                );
+                self.terminate(Terminator::Return);
+            }
+            HirStmtKind::Break => {
+                if let Some((target, _)) = self.loop_stack.last().copied() {
+                    self.terminate(Terminator::Goto(target));
+                }
+            }
+            HirStmtKind::Continue => {
+                if let Some((_, target)) = self.loop_stack.last().copied() {
+                    self.terminate(Terminator::Goto(target));
+                }
+            }
+            HirStmtKind::Expr(expr) => {
+                self.lower_expr(expr, Mode::Read);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_expr(&mut self, expr: &HirExpr, mode: Mode) -> Operand {
+        let span = expr.span;
+        match &expr.kind {
+            HirExprKind::Const(constant) => Operand::Constant(constant.clone(), expr.ty.clone()),
+            HirExprKind::PlaceRead(place) => {
+                let place = self.lower_place(place);
+                self.place_operand(place, mode)
+            }
+            HirExprKind::FunctionRef(name) => Operand::Function(name.clone(), expr.ty.clone()),
+            HirExprKind::ConstRef(name) | HirExprKind::NamedValue(name) => {
+                Operand::ConstRef(name.clone(), expr.ty.clone())
+            }
+            HirExprKind::Aggregate { kind, fields } => {
+                let operands: Vec<Operand> = fields
+                    .iter()
+                    .map(|f| self.lower_expr(f, Mode::Consume))
+                    .collect();
+                let kind = match kind {
+                    HirAggregate::Struct { name } => AggregateKind::Struct { name: name.clone() },
+                    HirAggregate::Variant {
+                        enum_name,
+                        variant,
+                        index,
+                    } => AggregateKind::Variant {
+                        enum_name: enum_name.clone(),
+                        variant: variant.clone(),
+                        index: *index,
+                    },
+                    HirAggregate::Array => AggregateKind::Array,
+                    HirAggregate::Tuple => AggregateKind::Tuple,
+                };
+                self.temp_rvalue(
+                    Rvalue::Aggregate(kind, operands),
+                    expr.ty.clone(),
+                    span,
+                    mode,
+                )
+            }
+            HirExprKind::Call { callee, args } => self.lower_call(callee, args, expr, mode),
+            HirExprKind::Index { .. } | HirExprKind::Field { .. } => {
+                match self.lower_place_expr(expr) {
+                    Some(place) => self.place_operand(place, mode),
+                    None => Operand::Constant(Constant::Unit, Ty::Unit),
+                }
+            }
+            HirExprKind::Unary { op, operand } => {
+                if *op == UnaryOp::Deref {
+                    if let Some(place) = self.lower_place_expr(expr) {
+                        return self.place_operand(place, mode);
+                    }
+                }
+                let operand = self.lower_expr(operand, Mode::Read);
+                self.temp_rvalue(Rvalue::Unary(*op, operand), expr.ty.clone(), span, mode)
+            }
+            HirExprKind::Borrow { mutable, place } => {
+                let place = self.lower_place(place);
+                let id = self.borrow_next;
+                self.borrow_next += 1;
+                self.temp_rvalue(
+                    Rvalue::Borrow {
+                        id,
+                        mutable: *mutable,
+                        place,
+                    },
+                    expr.ty.clone(),
+                    span,
+                    mode,
+                )
+            }
+            HirExprKind::BorrowTemp { mutable, value } => {
+                let operand = self.lower_expr(value, Mode::Consume);
+                let temp = self.temp(value.ty.clone(), span);
+                self.assign_operand(Place::local(temp, value.ty.clone(), span), operand, span);
+                let id = self.borrow_next;
+                self.borrow_next += 1;
+                self.temp_rvalue(
+                    Rvalue::Borrow {
+                        id,
+                        mutable: *mutable,
+                        place: Place::local(temp, value.ty.clone(), span),
+                    },
+                    expr.ty.clone(),
+                    span,
+                    mode,
+                )
+            }
+            HirExprKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, expr, mode),
+            HirExprKind::Assign { target, value } => {
+                let place = self.lower_place(target);
+                let operand = self.lower_expr(value, Mode::Consume);
+                self.assign_operand(place, operand, span);
+                Operand::Constant(Constant::Unit, Ty::Unit)
+            }
+            HirExprKind::If {
+                condition,
+                then_block,
+                else_block,
+            } => self.lower_if(condition, then_block, else_block.as_deref(), expr, mode),
+            HirExprKind::While { condition, body } => {
+                let header = self.new_block();
+                let body_block = self.new_block();
+                let exit = self.new_block();
+                self.goto(header);
+                self.switch_to(header);
+                let cond = self.lower_expr(condition, Mode::Read);
+                self.terminate(Terminator::SwitchInt {
+                    discr: cond,
+                    targets: vec![(1, body_block)],
+                    otherwise: exit,
+                });
+                self.switch_to(body_block);
+                self.loop_stack.push((exit, header));
+                self.lower_block(body, Mode::Read, false);
+                self.loop_stack.pop();
+                self.goto(header);
+                self.switch_to(exit);
+                Operand::Constant(Constant::Unit, Ty::Unit)
+            }
+            HirExprKind::Loop(body) => {
+                let header = self.new_block();
+                let exit = self.new_block();
+                self.goto(header);
+                self.switch_to(header);
+                self.loop_stack.push((exit, header));
+                self.lower_block(body, Mode::Read, false);
+                self.loop_stack.pop();
+                self.goto(header);
+                self.switch_to(exit);
+                Operand::Constant(Constant::Unit, Ty::Unit)
+            }
+            HirExprKind::ForEach {
+                binding,
+                protocol,
+                iterable,
+                body,
+            } => self.lower_for_each(*binding, *protocol, iterable, body, span),
+            HirExprKind::Match { scrutinee, arms } => self.lower_match(scrutinee, arms, expr, mode),
+            HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
+                self.lower_block(block, mode, false)
+            }
+            HirExprKind::Spawn { function, args } => {
+                let operands: Vec<Operand> = args
+                    .iter()
+                    .map(|a| self.lower_expr(a, Mode::Consume))
+                    .collect();
+                let destination = self.temp(expr.ty.clone(), span);
+                let target = self.new_block();
+                self.terminate(Terminator::Spawn {
+                    function: function.clone(),
+                    args: operands,
+                    destination: Place::local(destination, expr.ty.clone(), span),
+                    target,
+                    span,
+                });
+                self.switch_to(target);
+                self.temp_operand(destination, span, mode)
+            }
+            HirExprKind::SpawnExpr(inner) => {
+                self.lower_expr(inner, Mode::Consume);
+                Operand::Constant(Constant::Unit, Ty::Unit)
+            }
+            HirExprKind::Await(inner) => {
+                let handle = self.lower_expr(inner, Mode::Consume);
+                let destination = self.temp(expr.ty.clone(), span);
+                let target = self.new_block();
+                self.terminate(Terminator::Await {
+                    handle,
+                    destination: Place::local(destination, expr.ty.clone(), span),
+                    target,
+                    span,
+                });
+                self.switch_to(target);
+                self.temp_operand(destination, span, mode)
+            }
+            HirExprKind::Return(value) => {
+                let operand = self.lower_expr(value, Mode::Consume);
+                let ret_ty = self.locals[0].ty.clone();
+                self.assign_operand(Place::local(LocalId(0), ret_ty, span), operand, span);
+                self.terminate(Terminator::Return);
+                let next = self.new_block();
+                self.switch_to(next);
+                Operand::Constant(Constant::Unit, Ty::Unit)
+            }
+        }
+    }
+
+    fn lower_call(
+        &mut self,
+        callee: &Callee,
+        args: &[HirExpr],
+        expr: &HirExpr,
+        mode: Mode,
+    ) -> Operand {
+        let span = expr.span;
+        if let Callee::Builtin(name) = callee {
+            if name == "panic" {
+                let message = args.first().map_or_else(
+                    || Operand::Constant(Constant::String(String::new()), Ty::Str),
+                    |a| self.lower_expr(a, Mode::Consume),
+                );
+                self.terminate(Terminator::Panic { message, span });
+                let next = self.new_block();
+                self.switch_to(next);
+                return Operand::Constant(Constant::Unit, Ty::Unit);
+            }
+        }
+        let func = match callee {
+            Callee::Named(name) | Callee::Builtin(name) => {
+                Operand::Function(name.clone(), Ty::Unknown)
+            }
+            Callee::Indirect(inner) => self.lower_expr(inner, Mode::Read),
+        };
+        let operands: Vec<Operand> = args
+            .iter()
+            .map(|a| self.lower_expr(a, Mode::Consume))
+            .collect();
+        let destination = self.temp(expr.ty.clone(), span);
+        let target = self.new_block();
+        self.terminate(Terminator::Call {
+            func,
+            args: operands,
+            destination: Place::local(destination, expr.ty.clone(), span),
+            target: Some(target),
+            span,
+        });
+        self.switch_to(target);
+        self.temp_operand(destination, span, mode)
+    }
+
+    fn lower_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: &HirExpr,
+        rhs: &HirExpr,
+        expr: &HirExpr,
+        mode: Mode,
+    ) -> Operand {
+        let span = expr.span;
+        match op {
+            BinaryOp::And | BinaryOp::Or => {
+                let result = self.temp(Ty::Bool, span);
+                let rhs_block = self.new_block();
+                let join = self.new_block();
+                let lhs_operand = self.lower_expr(lhs, Mode::Read);
+                // And: lhs true -> evaluate rhs, else false.
+                // Or: lhs true -> true, else evaluate rhs.
+                let (short_value, short_target) = if op == BinaryOp::And {
+                    (0, join)
+                } else {
+                    (1, join)
+                };
+                self.assign_operand(
+                    Place::local(result, Ty::Bool, span),
+                    Operand::Constant(Constant::Bool(short_value == 1), Ty::Bool),
+                    span,
+                );
+                self.terminate(Terminator::SwitchInt {
+                    discr: lhs_operand,
+                    targets: vec![(u128::from(op == BinaryOp::And), rhs_block)],
+                    otherwise: short_target,
+                });
+                self.switch_to(rhs_block);
+                let rhs_operand = self.lower_expr(rhs, Mode::Read);
+                self.assign_operand(Place::local(result, Ty::Bool, span), rhs_operand, span);
+                self.goto(join);
+                self.switch_to(join);
+                self.temp_operand(result, span, mode)
+            }
+            BinaryOp::Range | BinaryOp::RangeInclusive => {
+                let start = self.lower_expr(lhs, Mode::Read);
+                let end = self.lower_expr(rhs, Mode::Read);
+                self.temp_rvalue(
+                    Rvalue::Aggregate(
+                        AggregateKind::Range {
+                            inclusive: op == BinaryOp::RangeInclusive,
+                        },
+                        vec![start, end],
+                    ),
+                    expr.ty.clone(),
+                    span,
+                    mode,
+                )
+            }
+            _ => {
+                let lhs_operand = self.lower_expr(lhs, Mode::Read);
+                let rhs_operand = self.lower_expr(rhs, Mode::Read);
+                self.temp_rvalue(
+                    Rvalue::Binary(op, lhs_operand, rhs_operand),
+                    expr.ty.clone(),
+                    span,
+                    mode,
+                )
+            }
+        }
+    }
+
+    fn lower_if(
+        &mut self,
+        condition: &HirExpr,
+        then_block: &HirBlock,
+        else_block: Option<&HirExpr>,
+        expr: &HirExpr,
+        mode: Mode,
+    ) -> Operand {
+        let span = expr.span;
+        let result = self.temp(expr.ty.clone(), span);
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        let join = self.new_block();
+        let cond = self.lower_expr(condition, Mode::Read);
+        self.terminate(Terminator::SwitchInt {
+            discr: cond,
+            targets: vec![(1, then_bb)],
+            otherwise: else_bb,
+        });
+        self.switch_to(then_bb);
+        let then_operand = self.lower_block(then_block, Mode::Consume, false);
+        if !self.current_terminated() {
+            self.assign_operand(
+                Place::local(result, expr.ty.clone(), span),
+                then_operand,
+                span,
+            );
+            self.goto(join);
+        }
+        self.switch_to(else_bb);
+        let else_operand = match else_block {
+            Some(else_expr) => self.lower_expr(else_expr, Mode::Consume),
+            None => Operand::Constant(Constant::Unit, Ty::Unit),
+        };
+        if !self.current_terminated() {
+            self.assign_operand(
+                Place::local(result, expr.ty.clone(), span),
+                else_operand,
+                span,
+            );
+            self.goto(join);
+        }
+        self.switch_to(join);
+        self.temp_operand(result, span, mode)
+    }
+}
+
+impl Builder<'_> {
+    fn lower_place(&mut self, place: &HirPlace) -> Place {
+        match &place.kind {
+            HirPlaceKind::Local(id) => {
+                Place::local(self.local_map[id], place.ty.clone(), place.span)
+            }
+            HirPlaceKind::Field { base, name, index } => {
+                let mut base = self.lower_place(base);
+                base.projections.push(Projection::Field {
+                    name: name.clone(),
+                    index: *index,
+                    ty: place.ty.clone(),
+                });
+                base.ty = place.ty.clone();
+                base.span = place.span;
+                base
+            }
+            HirPlaceKind::Index { base, index } => {
+                let mut base = self.lower_place(base);
+                let index_operand = self.lower_expr(index, Mode::Read);
+                base.projections.push(Projection::Index(index_operand));
+                base.ty = place.ty.clone();
+                base.span = place.span;
+                base
+            }
+            HirPlaceKind::Deref(inner) => self
+                .lower_place_expr(&HirExpr {
+                    kind: HirExprKind::Unary {
+                        op: UnaryOp::Deref,
+                        operand: Box::new(inner.as_ref().clone()),
+                    },
+                    ty: place.ty.clone(),
+                    span: place.span,
+                })
+                .unwrap_or_else(|| {
+                    let temp = self.temp(place.ty.clone(), place.span);
+                    Place::local(temp, place.ty.clone(), place.span)
+                }),
+        }
+    }
+
+    /// Lower an expression that denotes a place, if it does.
+    fn lower_place_expr(&mut self, expr: &HirExpr) -> Option<Place> {
+        match &expr.kind {
+            HirExprKind::PlaceRead(place) => Some(self.lower_place(place)),
+            HirExprKind::Field { base, name, index } => {
+                let mut place = self.base_place(base);
+                place.projections.push(Projection::Field {
+                    name: name.clone(),
+                    index: *index,
+                    ty: expr.ty.clone(),
+                });
+                place.ty = expr.ty.clone();
+                place.span = expr.span;
+                Some(place)
+            }
+            HirExprKind::Index { base, index } => {
+                let mut place = self.base_place(base);
+                let index_operand = self.lower_expr(index, Mode::Read);
+                place.projections.push(Projection::Index(index_operand));
+                place.ty = expr.ty.clone();
+                place.span = expr.span;
+                Some(place)
+            }
+            HirExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => {
+                if let HirExprKind::Borrow { place, .. } = &operand.kind {
+                    return Some(self.lower_place(place));
+                }
+                let reference = self.lower_expr(operand, Mode::Read);
+                let mut place = match reference {
+                    Operand::Copy(place) | Operand::Move(place) => place,
+                    other => {
+                        let ty = other.ty().clone();
+                        let temp = self.temp(ty.clone(), expr.span);
+                        self.assign_operand(
+                            Place::local(temp, ty.clone(), expr.span),
+                            other,
+                            expr.span,
+                        );
+                        Place::local(temp, ty, expr.span)
+                    }
+                };
+                place.projections.push(Projection::Deref);
+                place.ty = expr.ty.clone();
+                place.span = expr.span;
+                Some(place)
+            }
+            _ => None,
+        }
+    }
+
+    /// Place for a field/index base: the place itself if it is one,
+    /// otherwise a temp holding the evaluated base value.
+    fn base_place(&mut self, base: &HirExpr) -> Place {
+        if let Some(place) = self.lower_place_expr(base) {
+            return place;
+        }
+        let operand = self.lower_expr(base, Mode::Consume);
+        let temp = self.temp(base.ty.clone(), base.span);
+        self.assign_operand(
+            Place::local(temp, base.ty.clone(), base.span),
+            operand,
+            base.span,
+        );
+        Place::local(temp, base.ty.clone(), base.span)
+    }
+
+    fn lower_match(
+        &mut self,
+        scrutinee: &HirExpr,
+        arms: &[nexa_hir::MatchArm],
+        expr: &HirExpr,
+        mode: Mode,
+    ) -> Operand {
+        let span = expr.span;
+        // Scrutinee place: reuse a place scrutinee, else own it in a temp.
+        let (scrut_place, scrut_temp) = if let Some(place) = self.lower_place_expr(scrutinee) {
+            (place, None)
+        } else {
+            let operand = self.lower_expr(scrutinee, Mode::Consume);
+            let temp = self.temp(scrutinee.ty.clone(), span);
+            self.push_stmt(StatementKind::StorageLive(temp), span);
+            self.assign_operand(
+                Place::local(temp, scrutinee.ty.clone(), span),
+                operand,
+                span,
+            );
+            (Place::local(temp, scrutinee.ty.clone(), span), Some(temp))
+        };
+        self.scopes.push(scrut_temp.into_iter().collect());
+        let result = self.temp(expr.ty.clone(), span);
+        let join = self.new_block();
+        for arm in arms {
+            let arm_bb = self.new_block();
+            let next_test = self.new_block();
+            self.lower_pattern_test(&arm.pattern, &scrut_place, arm_bb, next_test);
+            self.switch_to(arm_bb);
+            self.scopes.push(Vec::new());
+            self.bind_pattern(&arm.pattern, &scrut_place);
+            let body_operand = self.lower_expr(&arm.body, Mode::Consume);
+            self.exit_scope(arm.span);
+            if !self.current_terminated() {
+                self.assign_operand(
+                    Place::local(result, expr.ty.clone(), span),
+                    body_operand,
+                    span,
+                );
+                self.goto(join);
+            }
+            self.switch_to(next_test);
+        }
+        self.terminate(Terminator::Unreachable);
+        self.switch_to(join);
+        // A place scrutinee of move type is consumed by the match.
+        if scrut_temp.is_none() && !is_copy(&scrut_place.ty, self.type_defs) {
+            self.push_stmt(StatementKind::Drop(scrut_place), span);
+        }
+        self.exit_scope(span);
+        self.temp_operand(result, span, mode)
+    }
+
+    fn lower_pattern_test(
+        &mut self,
+        pattern: &HirPattern,
+        scrut_place: &Place,
+        arm_bb: BlockId,
+        next_test: BlockId,
+    ) {
+        match &pattern.kind {
+            HirPatternKind::Wildcard | HirPatternKind::Binding { .. } => {
+                self.goto(arm_bb);
+            }
+            HirPatternKind::Variant { index, .. } => {
+                let discr = self.temp_rvalue(
+                    Rvalue::Discriminant(scrut_place.clone()),
+                    Ty::Int(IntTy::Usize),
+                    pattern.span,
+                    Mode::Read,
+                );
+                let cond = self.temp_rvalue(
+                    Rvalue::Binary(
+                        BinaryOp::Eq,
+                        discr,
+                        Operand::Constant(
+                            Constant::Int {
+                                magnitude: *index as u128,
+                                negative: false,
+                            },
+                            Ty::Int(IntTy::Usize),
+                        ),
+                    ),
+                    Ty::Bool,
+                    pattern.span,
+                    Mode::Read,
+                );
+                self.terminate(Terminator::SwitchInt {
+                    discr: cond,
+                    targets: vec![(1, arm_bb)],
+                    otherwise: next_test,
+                });
+            }
+            HirPatternKind::Const(constant) => {
+                let cond = self.temp_rvalue(
+                    Rvalue::Binary(
+                        BinaryOp::Eq,
+                        Operand::Copy(scrut_place.clone()),
+                        Operand::Constant(constant.clone(), pattern.ty.clone()),
+                    ),
+                    Ty::Bool,
+                    pattern.span,
+                    Mode::Read,
+                );
+                self.terminate(Terminator::SwitchInt {
+                    discr: cond,
+                    targets: vec![(1, arm_bb)],
+                    otherwise: next_test,
+                });
+            }
+        }
+    }
+
+    fn bind_pattern(&mut self, pattern: &HirPattern, place: &Place) {
+        match &pattern.kind {
+            HirPatternKind::Wildcard | HirPatternKind::Const(_) => {}
+            HirPatternKind::Binding { local, .. } => {
+                let mir_local = self.local_map[local];
+                self.push_stmt(StatementKind::StorageLive(mir_local), pattern.span);
+                let operand = self.place_operand(place.clone(), Mode::Consume);
+                let ty = self.locals[mir_local.0 as usize].ty.clone();
+                self.assign_operand(
+                    Place::local(mir_local, ty, pattern.span),
+                    operand,
+                    pattern.span,
+                );
+                self.register_scope_local(mir_local);
+            }
+            HirPatternKind::Variant {
+                variant,
+                index,
+                fields,
+                ..
+            } => {
+                for (field_index, field) in fields.iter().enumerate() {
+                    let mut field_place = place.clone();
+                    field_place.projections.push(Projection::Downcast {
+                        variant: variant.clone(),
+                        index: *index,
+                    });
+                    field_place.projections.push(Projection::Field {
+                        name: field_index.to_string(),
+                        index: field_index,
+                        ty: field.ty.clone(),
+                    });
+                    field_place.ty = field.ty.clone();
+                    field_place.span = field.span;
+                    self.bind_pattern(field, &field_place);
+                }
+            }
+        }
+    }
+}
+
+impl Builder<'_> {
+    fn lower_for_each(
+        &mut self,
+        binding: HirLocalId,
+        protocol: IterProtocol,
+        iterable: &HirExpr,
+        body: &HirBlock,
+        span: Span,
+    ) -> Operand {
+        let mir_binding = self.local_map[&binding];
+        let binding_ty = self.locals[mir_binding.0 as usize].ty.clone();
+        match protocol {
+            IterProtocol::Range { .. } => {
+                self.lower_for_range(mir_binding, binding_ty, iterable, body, span)
+            }
+            IterProtocol::Array | IterProtocol::Vector | IterProtocol::Str => {
+                self.lower_for_indexed(mir_binding, &binding_ty, protocol, iterable, body, span)
+            }
+            IterProtocol::Unknown => {
+                self.lower_expr(iterable, Mode::Read);
+                self.lower_block(body, Mode::Read, false);
+                Operand::Constant(Constant::Unit, Ty::Unit)
+            }
+        }
+    }
+
+    fn lower_for_range(
+        &mut self,
+        binding: LocalId,
+        binding_ty: Ty,
+        iterable: &HirExpr,
+        body: &HirBlock,
+        span: Span,
+    ) -> Operand {
+        let (start_expr, end_expr, inclusive) = match &iterable.kind {
+            HirExprKind::Binary { op, lhs, rhs }
+                if matches!(op, BinaryOp::Range | BinaryOp::RangeInclusive) =>
+            {
+                (
+                    lhs.as_ref().clone(),
+                    rhs.as_ref().clone(),
+                    *op == BinaryOp::RangeInclusive,
+                )
+            }
+            _ => {
+                // Range value in a variable: read its bounds.
+                let place = if let Some(place) = self.lower_place_expr(iterable) {
+                    place
+                } else {
+                    let operand = self.lower_expr(iterable, Mode::Consume);
+                    let temp = self.temp(iterable.ty.clone(), span);
+                    self.assign_operand(
+                        Place::local(temp, iterable.ty.clone(), span),
+                        operand,
+                        span,
+                    );
+                    Place::local(temp, iterable.ty.clone(), span)
+                };
+                let mut start_place = place.clone();
+                start_place.projections.push(Projection::Field {
+                    name: "start".to_owned(),
+                    index: 0,
+                    ty: binding_ty.clone(),
+                });
+                start_place.ty = binding_ty.clone();
+                let mut end_place = place;
+                end_place.projections.push(Projection::Field {
+                    name: "end".to_owned(),
+                    index: 1,
+                    ty: binding_ty.clone(),
+                });
+                end_place.ty = binding_ty.clone();
+                let start = self.temp(binding_ty.clone(), span);
+                self.assign_operand(
+                    Place::local(start, binding_ty.clone(), span),
+                    Operand::Copy(start_place),
+                    span,
+                );
+                let end = self.temp(binding_ty.clone(), span);
+                self.assign_operand(
+                    Place::local(end, binding_ty.clone(), span),
+                    Operand::Copy(end_place),
+                    span,
+                );
+                return self.range_loop(binding, binding_ty, start, end, false, body, span);
+            }
+        };
+        let start_operand = self.lower_expr(&start_expr, Mode::Read);
+        let current = self.temp(binding_ty.clone(), span);
+        self.assign_operand(
+            Place::local(current, binding_ty.clone(), span),
+            start_operand,
+            span,
+        );
+        let end_operand = self.lower_expr(&end_expr, Mode::Read);
+        let end = self.temp(binding_ty.clone(), span);
+        self.assign_operand(
+            Place::local(end, binding_ty.clone(), span),
+            end_operand,
+            span,
+        );
+        self.range_loop(binding, binding_ty, current, end, inclusive, body, span)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn range_loop(
+        &mut self,
+        binding: LocalId,
+        binding_ty: Ty,
+        current: LocalId,
+        end: LocalId,
+        inclusive: bool,
+        body: &HirBlock,
+        span: Span,
+    ) -> Operand {
+        let header = self.new_block();
+        let body_bb = self.new_block();
+        let increment = self.new_block();
+        let exit = self.new_block();
+        self.goto(header);
+        self.switch_to(header);
+        let cond = self.temp_rvalue(
+            Rvalue::Binary(
+                if inclusive {
+                    BinaryOp::LtEq
+                } else {
+                    BinaryOp::Lt
+                },
+                Operand::Copy(Place::local(current, binding_ty.clone(), span)),
+                Operand::Copy(Place::local(end, binding_ty.clone(), span)),
+            ),
+            Ty::Bool,
+            span,
+            Mode::Read,
+        );
+        self.terminate(Terminator::SwitchInt {
+            discr: cond,
+            targets: vec![(1, body_bb)],
+            otherwise: exit,
+        });
+        self.switch_to(body_bb);
+        self.push_stmt(StatementKind::StorageLive(binding), span);
+        self.assign_operand(
+            Place::local(binding, binding_ty.clone(), span),
+            Operand::Copy(Place::local(current, binding_ty.clone(), span)),
+            span,
+        );
+        self.loop_stack.push((exit, increment));
+        self.lower_block_inner(body, Mode::Read, false, vec![binding]);
+        self.loop_stack.pop();
+        self.goto(increment);
+        self.switch_to(increment);
+        if inclusive {
+            // Avoid overflowing past the final value.
+            let done = self.temp_rvalue(
+                Rvalue::Binary(
+                    BinaryOp::Eq,
+                    Operand::Copy(Place::local(current, binding_ty.clone(), span)),
+                    Operand::Copy(Place::local(end, binding_ty.clone(), span)),
+                ),
+                Ty::Bool,
+                span,
+                Mode::Read,
+            );
+            let step = self.new_block();
+            self.terminate(Terminator::SwitchInt {
+                discr: done,
+                targets: vec![(1, exit)],
+                otherwise: step,
+            });
+            self.switch_to(step);
+        }
+        let next = self.temp_rvalue(
+            Rvalue::Binary(
+                BinaryOp::Add,
+                Operand::Copy(Place::local(current, binding_ty.clone(), span)),
+                Operand::Constant(
+                    Constant::Int {
+                        magnitude: 1,
+                        negative: false,
+                    },
+                    binding_ty.clone(),
+                ),
+            ),
+            binding_ty.clone(),
+            span,
+            Mode::Read,
+        );
+        self.assign_operand(Place::local(current, binding_ty, span), next, span);
+        self.goto(header);
+        self.switch_to(exit);
+        Operand::Constant(Constant::Unit, Ty::Unit)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_for_indexed(
+        &mut self,
+        binding: LocalId,
+        binding_ty: &Ty,
+        protocol: IterProtocol,
+        iterable: &HirExpr,
+        body: &HirBlock,
+        span: Span,
+    ) -> Operand {
+        let collection_operand = self.lower_expr(iterable, Mode::Consume);
+        let collection = self.temp(iterable.ty.clone(), span);
+        self.push_stmt(StatementKind::StorageLive(collection), span);
+        self.assign_operand(
+            Place::local(collection, iterable.ty.clone(), span),
+            collection_operand,
+            span,
+        );
+        self.scopes.push(vec![collection]);
+        let index_ty = Ty::Int(IntTy::Usize);
+        let index = self.temp(index_ty.clone(), span);
+        self.assign_operand(
+            Place::local(index, index_ty.clone(), span),
+            Operand::Constant(
+                Constant::Int {
+                    magnitude: 0,
+                    negative: false,
+                },
+                index_ty.clone(),
+            ),
+            span,
+        );
+        let header = self.new_block();
+        let body_bb = self.new_block();
+        let increment = self.new_block();
+        let exit = self.new_block();
+        self.goto(header);
+        self.switch_to(header);
+        let len = self.temp_rvalue(
+            Rvalue::Len(Place::local(collection, iterable.ty.clone(), span)),
+            index_ty.clone(),
+            span,
+            Mode::Read,
+        );
+        let cond = self.temp_rvalue(
+            Rvalue::Binary(
+                BinaryOp::Lt,
+                Operand::Copy(Place::local(index, index_ty.clone(), span)),
+                len,
+            ),
+            Ty::Bool,
+            span,
+            Mode::Read,
+        );
+        self.terminate(Terminator::SwitchInt {
+            discr: cond,
+            targets: vec![(1, body_bb)],
+            otherwise: exit,
+        });
+        self.switch_to(body_bb);
+        self.push_stmt(StatementKind::StorageLive(binding), span);
+        if protocol == IterProtocol::Str {
+            let mut char_place = Place::local(collection, iterable.ty.clone(), span);
+            char_place
+                .projections
+                .push(Projection::Index(Operand::Copy(Place::local(
+                    index,
+                    index_ty.clone(),
+                    span,
+                ))));
+            char_place.ty = binding_ty.clone();
+            self.assign_operand(
+                Place::local(binding, binding_ty.clone(), span),
+                Operand::Copy(char_place),
+                span,
+            );
+        } else {
+            self.assign(
+                Place::local(binding, binding_ty.clone(), span),
+                Rvalue::IterElement {
+                    collection: Place::local(collection, iterable.ty.clone(), span),
+                    index: Operand::Copy(Place::local(index, index_ty.clone(), span)),
+                },
+                span,
+            );
+        }
+        self.loop_stack.push((exit, increment));
+        self.lower_block_inner(body, Mode::Read, false, vec![binding]);
+        self.loop_stack.pop();
+        self.goto(increment);
+        self.switch_to(increment);
+        let next = self.temp_rvalue(
+            Rvalue::Binary(
+                BinaryOp::Add,
+                Operand::Copy(Place::local(index, index_ty.clone(), span)),
+                Operand::Constant(
+                    Constant::Int {
+                        magnitude: 1,
+                        negative: false,
+                    },
+                    index_ty.clone(),
+                ),
+            ),
+            index_ty.clone(),
+            span,
+            Mode::Read,
+        );
+        self.assign_operand(Place::local(index, index_ty, span), next, span);
+        self.goto(header);
+        self.switch_to(exit);
+        self.exit_scope(span);
+        Operand::Constant(Constant::Unit, Ty::Unit)
+    }
+}

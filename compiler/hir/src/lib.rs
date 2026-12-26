@@ -1,0 +1,1832 @@
+//! Typed, desugared high-level IR (HIR) for NEXA (Milestone 5).
+//!
+//! HIR is lowered from the AST together with semantic results: every
+//! expression carries its resolved [`Ty`] and [`Span`], names are resolved
+//! to [`LocalId`]s or qualified item names, and surface syntax is
+//! desugared:
+//!
+//! - `for` loops become [`ExprKind::ForEach`] with an explicit iteration
+//!   protocol (range / array / vector / string) for MIR to expand.
+//! - Compound assignment `x += e` becomes `x = x + e` with the target
+//!   represented once as a [`Place`], so MIR evaluates indices once.
+//! - `expr?` becomes a `match` whose error arm returns early.
+//! - `else if` chains are nested `if` expressions.
+//! - Literals become typed [`Constant`]s.
+//! - Method calls become ordinary calls to `Type::method` with the
+//!   receiver as the explicit first argument (borrow-adjusted to the
+//!   `self` parameter type where the receiver is a place).
+//!
+//! HIR lowering is total: on a program with semantic errors it still
+//! produces a best-effort tree with `Ty::Unknown` where types are missing.
+//! The pipeline in `nexa-mir` only lowers programs that type-check.
+
+use nexa_parser::ast::{
+    AssignOp, BinaryOp, Block as AstBlock, Expr as AstExpr, ExprKind as AstExprKind, FnDecl,
+    GenericKind, ItemKind as AstItemKind, MatchBody, Path, Pattern as AstPattern,
+    PatternKind as AstPatternKind, Program as AstProgram, StmtKind as AstStmtKind, Type as AstType,
+    TypeKind as AstTypeKind, UnaryOp,
+};
+use nexa_semantic::{DefinitionInfo, FunctionInfo, SemanticResult, Ty, VariantInfo};
+use nexa_source::Span;
+use std::collections::HashMap;
+
+/// Identity of a local binding within one function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LocalId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalKind {
+    Param,
+    User,
+    Pattern,
+    Synthetic,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalDecl {
+    pub id: LocalId,
+    pub name: String,
+    pub ty: Ty,
+    pub mutable: bool,
+    pub kind: LocalKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub module: String,
+    pub items: Vec<Item>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub public: bool,
+    pub kind: ItemKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ItemKind {
+    Function(Function),
+    Struct {
+        name: String,
+        generics: Vec<String>,
+        fields: Vec<(String, Ty)>,
+    },
+    Enum {
+        name: String,
+        generics: Vec<String>,
+        variants: Vec<(String, VariantInfo)>,
+    },
+    Trait {
+        name: String,
+        generics: Vec<String>,
+        methods: Vec<FunctionSignature>,
+    },
+    Impl {
+        trait_name: Option<String>,
+        self_ty: Ty,
+        methods: Vec<Function>,
+    },
+    Const {
+        name: String,
+        ty: Ty,
+        value: Expr,
+    },
+    Use {
+        path: String,
+        alias: Option<String>,
+    },
+    Resource(Resource),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resource {
+    pub name: String,
+    pub entries: Vec<ResourceEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResourceEntry {
+    pub key: String,
+    pub amount: u128,
+    pub unit: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionSignature {
+    pub name: String,
+    pub params: Vec<(String, Ty, bool)>,
+    pub ret: Ty,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    /// Source name, e.g. `main` or `area`.
+    pub name: String,
+    /// Unique name for backends, e.g. `main` or `Point::area`.
+    pub qualified_name: String,
+    pub is_task: bool,
+    pub generics: Vec<String>,
+    pub params: Vec<LocalId>,
+    pub ret: Ty,
+    pub locals: Vec<LocalDecl>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub statements: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StmtKind {
+    Let {
+        local: LocalId,
+        mutable: bool,
+        value: Expr,
+    },
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Expr(Expr),
+}
+
+/// A typed constant. Integer magnitude is kept unsigned with an explicit
+/// sign so `-128i8` and `u128::MAX` both round-trip.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Constant {
+    Int { magnitude: u128, negative: bool },
+    Float(f64),
+    String(String),
+    Char(char),
+    Bool(bool),
+    Unit,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+/// An assignable/borrowable location.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    pub kind: PlaceKind,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlaceKind {
+    Local(LocalId),
+    Field {
+        base: Box<Place>,
+        name: String,
+        index: usize,
+    },
+    Index {
+        base: Box<Place>,
+        index: Box<Expr>,
+    },
+    /// `*expr` where `expr` evaluates to a reference.
+    Deref(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Callee {
+    /// Top-level function, method (`Type::method`) or external path.
+    Named(String),
+    /// `print` / `panic` until the standard library lands.
+    Builtin(String),
+    /// Function-typed value.
+    Indirect(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AggregateKind {
+    Struct {
+        name: String,
+    },
+    Variant {
+        enum_name: String,
+        variant: String,
+        index: usize,
+    },
+    Array,
+    Tuple,
+}
+
+/// How a `for` loop iterates; MIR expands the protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IterProtocol {
+    Range { inclusive: bool },
+    Array,
+    Vector,
+    Str,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    Const(Constant),
+    /// Read of a place (copy or move is decided by MIR from the type).
+    PlaceRead(Place),
+    /// Reference to a function item as a value.
+    FunctionRef(String),
+    /// Reference to a `const` item.
+    ConstRef(String),
+    /// Unresolved/external value path, kept for diagnostics completeness.
+    NamedValue(String),
+    Aggregate {
+        kind: AggregateKind,
+        fields: Vec<Expr>,
+    },
+    Call {
+        callee: Callee,
+        args: Vec<Expr>,
+    },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Field {
+        base: Box<Expr>,
+        name: String,
+        index: usize,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    Borrow {
+        mutable: bool,
+        place: Place,
+    },
+    /// Borrow of a temporary value, e.g. `&"hi"` or `&Point { .. }`.
+    /// MIR materializes the value in a temp local (temporary lifetime
+    /// extension: the temp lives as long as the borrow is used).
+    BorrowTemp {
+        mutable: bool,
+        value: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Assign {
+        target: Place,
+        value: Box<Expr>,
+    },
+    If {
+        condition: Box<Expr>,
+        then_block: Block,
+        else_block: Option<Box<Expr>>,
+    },
+    While {
+        condition: Box<Expr>,
+        body: Block,
+    },
+    ForEach {
+        binding: LocalId,
+        protocol: IterProtocol,
+        iterable: Box<Expr>,
+        body: Block,
+    },
+    Loop(Block),
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    Block(Block),
+    Unsafe(Block),
+    Spawn {
+        function: String,
+        args: Vec<Expr>,
+    },
+    SpawnExpr(Box<Expr>),
+    Await(Box<Expr>),
+    /// Diverging early return (from `?` desugaring).
+    Return(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternKind {
+    Wildcard,
+    Binding {
+        local: LocalId,
+        name: String,
+    },
+    Variant {
+        enum_name: String,
+        variant: String,
+        index: usize,
+        fields: Vec<Pattern>,
+    },
+    Const(Constant),
+}
+
+// ---------------------------------------------------------------------------
+// Lowering
+// ---------------------------------------------------------------------------
+
+/// Lower a parsed, semantically analyzed program to HIR.
+#[must_use]
+pub fn lower(program: &AstProgram, semantic: &SemanticResult) -> Program {
+    let mut lowerer = Lowerer {
+        semantic,
+        scopes: Vec::new(),
+        locals: Vec::new(),
+        next_local: 0,
+        current_return: Ty::Unit,
+    };
+    let items = program
+        .items
+        .iter()
+        .map(|item| Item {
+            public: item.public,
+            kind: lowerer.lower_item(&item.kind),
+            span: item.span,
+        })
+        .collect();
+    Program {
+        module: program.module.name.clone(),
+        items,
+        span: program.span,
+    }
+}
+
+#[derive(Clone)]
+struct Binding {
+    id: LocalId,
+    ty: Ty,
+}
+
+struct Lowerer<'a> {
+    semantic: &'a SemanticResult,
+    scopes: Vec<HashMap<String, Binding>>,
+    locals: Vec<LocalDecl>,
+    next_local: u32,
+    current_return: Ty,
+}
+
+impl Lowerer<'_> {
+    fn expr_ty(&self, expr: &AstExpr) -> Ty {
+        self.semantic
+            .expr_type(expr.span)
+            .cloned()
+            .unwrap_or(Ty::Unknown)
+    }
+
+    fn annotation_ty(&self, ty: &AstType) -> Ty {
+        self.semantic
+            .annotation_type(ty.span)
+            .cloned()
+            .unwrap_or_else(|| type_from_ast(ty))
+    }
+
+    fn new_local(
+        &mut self,
+        name: &str,
+        ty: Ty,
+        mutable: bool,
+        kind: LocalKind,
+        span: Span,
+    ) -> LocalId {
+        let id = LocalId(self.next_local);
+        self.next_local += 1;
+        self.locals.push(LocalDecl {
+            id,
+            name: name.to_owned(),
+            ty,
+            mutable,
+            kind,
+            span,
+        });
+        id
+    }
+
+    fn bind(&mut self, name: &str, id: LocalId, ty: Ty) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_owned(), Binding { id, ty });
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<Binding> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_item(&mut self, kind: &AstItemKind) -> ItemKind {
+        match kind {
+            AstItemKind::Fn(decl) => {
+                let info = match self.semantic.definitions.get(&decl.name.name) {
+                    Some(DefinitionInfo::Function(info)) => Some(info.clone()),
+                    _ => None,
+                };
+                ItemKind::Function(self.lower_function(decl, &decl.name.name, info.as_ref()))
+            }
+            AstItemKind::Struct(decl) => {
+                let (fields, generics) = match self.semantic.definitions.get(&decl.name.name) {
+                    Some(DefinitionInfo::Struct {
+                        fields, generics, ..
+                    }) => (fields.clone(), generics.clone()),
+                    _ => (
+                        decl.fields
+                            .iter()
+                            .map(|f| (f.name.name.clone(), self.annotation_ty(&f.ty)))
+                            .collect(),
+                        generic_names(&decl.generics),
+                    ),
+                };
+                ItemKind::Struct {
+                    name: decl.name.name.clone(),
+                    generics,
+                    fields,
+                }
+            }
+            AstItemKind::Enum(decl) => {
+                let (variants, generics) = match self.semantic.definitions.get(&decl.name.name) {
+                    Some(DefinitionInfo::Enum {
+                        variants, generics, ..
+                    }) => (variants.clone(), generics.clone()),
+                    _ => (Vec::new(), generic_names(&decl.generics)),
+                };
+                ItemKind::Enum {
+                    name: decl.name.name.clone(),
+                    generics,
+                    variants,
+                }
+            }
+            AstItemKind::Trait(decl) => {
+                let methods = match self.semantic.definitions.get(&decl.name.name) {
+                    Some(DefinitionInfo::Trait { methods, .. }) => methods
+                        .iter()
+                        .map(|m| FunctionSignature {
+                            name: m.name.clone(),
+                            params: m
+                                .params
+                                .iter()
+                                .map(|p| (p.name.clone(), p.ty.clone(), p.mutable))
+                                .collect(),
+                            ret: m.ret.clone(),
+                            span: m.span,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                ItemKind::Trait {
+                    name: decl.name.name.clone(),
+                    generics: generic_names(&decl.generics),
+                    methods,
+                }
+            }
+            AstItemKind::Impl(decl) => {
+                let self_ty = self.annotation_ty(&decl.self_type);
+                let type_name = type_name_of(&self_ty);
+                let methods =
+                    decl.methods
+                        .iter()
+                        .map(|method| {
+                            let info = self.semantic.methods.get(&type_name).and_then(|ms| {
+                                ms.iter().find(|m| m.span == method.name.span).cloned()
+                            });
+                            let qualified = format!("{type_name}::{}", method.name.name);
+                            self.lower_function(method, &qualified, info.as_ref())
+                        })
+                        .collect();
+                ItemKind::Impl {
+                    trait_name: decl.trait_path.as_ref().map(|p| p.last().to_owned()),
+                    self_ty,
+                    methods,
+                }
+            }
+            AstItemKind::Const(decl) => {
+                let ty = match self.semantic.definitions.get(&decl.name.name) {
+                    Some(DefinitionInfo::Const { ty, .. }) => ty.clone(),
+                    _ => self.annotation_ty(&decl.ty),
+                };
+                self.scopes.push(HashMap::new());
+                let saved = std::mem::replace(&mut self.current_return, Ty::Unit);
+                let value = self.lower_expr(&decl.value);
+                self.current_return = saved;
+                self.scopes.pop();
+                ItemKind::Const {
+                    name: decl.name.name.clone(),
+                    ty,
+                    value,
+                }
+            }
+            AstItemKind::Use(decl) => ItemKind::Use {
+                path: path_string(&decl.path),
+                alias: decl.alias.as_ref().map(|a| a.name.clone()),
+            },
+            AstItemKind::Resource(decl) => ItemKind::Resource(Resource {
+                name: decl.name.name.clone(),
+                entries: decl
+                    .entries
+                    .iter()
+                    .map(|e| ResourceEntry {
+                        key: e.key.name.clone(),
+                        amount: parse_int_magnitude(&e.value).unwrap_or(0),
+                        unit: e.unit.name.clone(),
+                        span: e.span,
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
+    fn lower_function(
+        &mut self,
+        decl: &FnDecl,
+        qualified_name: &str,
+        info: Option<&FunctionInfo>,
+    ) -> Function {
+        let saved_locals = std::mem::take(&mut self.locals);
+        let saved_next = std::mem::replace(&mut self.next_local, 0);
+        let ret = info.map_or_else(
+            || {
+                decl.return_type
+                    .as_ref()
+                    .map_or(Ty::Unit, |t| self.annotation_ty(t))
+            },
+            |i| i.ret.clone(),
+        );
+        let saved_return = std::mem::replace(&mut self.current_return, ret.clone());
+        self.scopes.push(HashMap::new());
+        let mut params = Vec::new();
+        for (index, param) in decl.params.iter().enumerate() {
+            let ty = info
+                .and_then(|i| i.params.get(index))
+                .map_or_else(|| self.annotation_ty(&param.ty), |p| p.ty.clone());
+            let id = self.new_local(
+                &param.name.name,
+                ty.clone(),
+                param.mutable,
+                LocalKind::Param,
+                param.span,
+            );
+            self.bind(&param.name.name, id, ty);
+            params.push(id);
+        }
+        let mut body = self.lower_block(&decl.body);
+        body.ty = ret.clone();
+        self.scopes.pop();
+        self.current_return = saved_return;
+        let locals = std::mem::replace(&mut self.locals, saved_locals);
+        self.next_local = saved_next;
+        Function {
+            name: decl.name.name.clone(),
+            qualified_name: qualified_name.to_owned(),
+            is_task: decl.is_task,
+            generics: generic_names(&decl.generics),
+            params,
+            ret,
+            locals,
+            body,
+            span: decl.name.span,
+        }
+    }
+
+    fn lower_block(&mut self, block: &AstBlock) -> Block {
+        self.scopes.push(HashMap::new());
+        let statements = block
+            .statements
+            .iter()
+            .map(|stmt| self.lower_stmt(stmt))
+            .collect();
+        let tail = block.tail.as_ref().map(|t| Box::new(self.lower_expr(t)));
+        let ty = tail.as_ref().map_or(Ty::Unit, |t| t.ty.clone());
+        self.scopes.pop();
+        Block {
+            statements,
+            tail,
+            ty,
+            span: block.span,
+        }
+    }
+
+    fn lower_stmt(&mut self, stmt: &nexa_parser::ast::Stmt) -> Stmt {
+        let kind = match &stmt.kind {
+            AstStmtKind::Let {
+                mutable,
+                name,
+                ty,
+                value,
+            } => {
+                let value = self.lower_expr(value);
+                let bound_ty = ty
+                    .as_ref()
+                    .map_or_else(|| value.ty.clone(), |t| self.annotation_ty(t));
+                let local = self.new_local(
+                    &name.name,
+                    bound_ty.clone(),
+                    *mutable,
+                    LocalKind::User,
+                    name.span,
+                );
+                self.bind(&name.name, local, bound_ty);
+                StmtKind::Let {
+                    local,
+                    mutable: *mutable,
+                    value,
+                }
+            }
+            AstStmtKind::Return(value) => {
+                StmtKind::Return(value.as_ref().map(|v| self.lower_expr(v)))
+            }
+            AstStmtKind::Break => StmtKind::Break,
+            AstStmtKind::Continue => StmtKind::Continue,
+            AstStmtKind::Expr(expr) => StmtKind::Expr(self.lower_expr(expr)),
+        };
+        Stmt {
+            kind,
+            span: stmt.span,
+        }
+    }
+}
+
+impl Lowerer<'_> {
+    #[allow(clippy::too_many_lines)]
+    fn lower_expr(&mut self, expr: &AstExpr) -> Expr {
+        let ty = self.expr_ty(expr);
+        let span = expr.span;
+        let kind = match &expr.kind {
+            AstExprKind::IntLiteral(raw) => ExprKind::Const(Constant::Int {
+                magnitude: parse_int_magnitude(raw).unwrap_or(0),
+                negative: false,
+            }),
+            AstExprKind::FloatLiteral(raw) => ExprKind::Const(Constant::Float(parse_float(raw))),
+            AstExprKind::StringLiteral(value) => ExprKind::Const(Constant::String(value.clone())),
+            AstExprKind::CharLiteral(c) => ExprKind::Const(Constant::Char(*c)),
+            AstExprKind::BoolLiteral(b) => ExprKind::Const(Constant::Bool(*b)),
+            AstExprKind::Path(path) => return self.lower_path(path, ty, span),
+            AstExprKind::Array(items) => ExprKind::Aggregate {
+                kind: AggregateKind::Array,
+                fields: items.iter().map(|i| self.lower_expr(i)).collect(),
+            },
+            AstExprKind::StructLiteral { path, fields } => {
+                return self.lower_struct_literal(path, fields, ty, span);
+            }
+            AstExprKind::Call { callee, args } => return self.lower_call(callee, args, ty, span),
+            AstExprKind::Index { base, index } => ExprKind::Index {
+                base: Box::new(self.lower_expr(base)),
+                index: Box::new(self.lower_expr(index)),
+            },
+            AstExprKind::Field { base, name } => {
+                let base = self.lower_expr(base);
+                let index = self.field_index(&base.ty, &name.name);
+                ExprKind::Field {
+                    base: Box::new(base),
+                    name: name.name.clone(),
+                    index,
+                }
+            }
+            AstExprKind::Try(inner) => return self.lower_try(inner, ty, span),
+            AstExprKind::Unary { op, operand } => return self.lower_unary(*op, operand, ty, span),
+            AstExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+                op: *op,
+                lhs: Box::new(self.lower_expr(lhs)),
+                rhs: Box::new(self.lower_expr(rhs)),
+            },
+            AstExprKind::Assign { op, target, value } => {
+                let target = self.lower_place(target);
+                let value = self.lower_expr(value);
+                let value = match op {
+                    AssignOp::Assign => value,
+                    AssignOp::AddAssign
+                    | AssignOp::SubAssign
+                    | AssignOp::MulAssign
+                    | AssignOp::DivAssign
+                    | AssignOp::RemAssign => {
+                        let bin_op = match op {
+                            AssignOp::AddAssign => BinaryOp::Add,
+                            AssignOp::SubAssign => BinaryOp::Sub,
+                            AssignOp::MulAssign => BinaryOp::Mul,
+                            AssignOp::DivAssign => BinaryOp::Div,
+                            _ => BinaryOp::Rem,
+                        };
+                        Expr {
+                            kind: ExprKind::Binary {
+                                op: bin_op,
+                                lhs: Box::new(Expr {
+                                    kind: ExprKind::PlaceRead(target.clone()),
+                                    ty: target.ty.clone(),
+                                    span: target.span,
+                                }),
+                                rhs: Box::new(value),
+                            },
+                            ty: target.ty.clone(),
+                            span,
+                        }
+                    }
+                };
+                ExprKind::Assign {
+                    target,
+                    value: Box::new(value),
+                }
+            }
+            AstExprKind::If {
+                condition,
+                then_block,
+                else_block,
+            } => ExprKind::If {
+                condition: Box::new(self.lower_expr(condition)),
+                then_block: self.lower_block(then_block),
+                else_block: else_block.as_ref().map(|e| Box::new(self.lower_expr(e))),
+            },
+            AstExprKind::While { condition, body } => ExprKind::While {
+                condition: Box::new(self.lower_expr(condition)),
+                body: self.lower_block(body),
+            },
+            AstExprKind::For {
+                name,
+                iterable,
+                body,
+            } => {
+                let iterable = self.lower_expr(iterable);
+                let (protocol, elem_ty) = iter_protocol(&iterable.ty);
+                self.scopes.push(HashMap::new());
+                let binding = self.new_local(
+                    &name.name,
+                    elem_ty.clone(),
+                    false,
+                    LocalKind::User,
+                    name.span,
+                );
+                self.bind(&name.name, binding, elem_ty);
+                let body = self.lower_block(body);
+                self.scopes.pop();
+                ExprKind::ForEach {
+                    binding,
+                    protocol,
+                    iterable: Box::new(iterable),
+                    body,
+                }
+            }
+            AstExprKind::Loop(body) => ExprKind::Loop(self.lower_block(body)),
+            AstExprKind::Match { scrutinee, arms } => {
+                let scrutinee = self.lower_expr(scrutinee);
+                let scrut_ty = scrutinee.ty.clone();
+                let arms = arms
+                    .iter()
+                    .map(|arm| {
+                        self.scopes.push(HashMap::new());
+                        let pattern = self.lower_pattern(&arm.pattern, &scrut_ty);
+                        let body = match &arm.body {
+                            MatchBody::Expr(e) => self.lower_expr(e),
+                            MatchBody::Block(b) => {
+                                let block = self.lower_block(b);
+                                Expr {
+                                    ty: block.ty.clone(),
+                                    span: block.span,
+                                    kind: ExprKind::Block(block),
+                                }
+                            }
+                        };
+                        self.scopes.pop();
+                        MatchArm {
+                            pattern,
+                            body,
+                            span: arm.span,
+                        }
+                    })
+                    .collect();
+                ExprKind::Match {
+                    scrutinee: Box::new(scrutinee),
+                    arms,
+                }
+            }
+            AstExprKind::Block(block) => ExprKind::Block(self.lower_block(block)),
+            AstExprKind::Unsafe(block) => ExprKind::Unsafe(self.lower_block(block)),
+            AstExprKind::Spawn(inner) => return self.lower_spawn(inner, ty, span),
+            AstExprKind::Await(inner) => ExprKind::Await(Box::new(self.lower_expr(inner))),
+        };
+        Expr { kind, ty, span }
+    }
+
+    fn lower_path(&mut self, path: &Path, ty: Ty, span: Span) -> Expr {
+        if path.segments.len() == 1 {
+            let name = path.last();
+            if let Some(binding) = self.lookup(name) {
+                return Expr {
+                    kind: ExprKind::PlaceRead(Place {
+                        kind: PlaceKind::Local(binding.id),
+                        ty: binding.ty,
+                        span,
+                    }),
+                    ty,
+                    span,
+                };
+            }
+            match self.semantic.definitions.get(name) {
+                Some(DefinitionInfo::Const { .. }) => {
+                    return Expr {
+                        kind: ExprKind::ConstRef(name.to_owned()),
+                        ty,
+                        span,
+                    };
+                }
+                Some(DefinitionInfo::Function(_)) => {
+                    return Expr {
+                        kind: ExprKind::FunctionRef(name.to_owned()),
+                        ty,
+                        span,
+                    };
+                }
+                _ => {}
+            }
+            if name == "None" {
+                return Expr {
+                    kind: ExprKind::Aggregate {
+                        kind: AggregateKind::Variant {
+                            enum_name: "Option".to_owned(),
+                            variant: "None".to_owned(),
+                            index: 1,
+                        },
+                        fields: Vec::new(),
+                    },
+                    ty,
+                    span,
+                };
+            }
+            if let Some((enum_name, index)) = self.find_unit_variant(name) {
+                return Expr {
+                    kind: ExprKind::Aggregate {
+                        kind: AggregateKind::Variant {
+                            enum_name,
+                            variant: name.to_owned(),
+                            index,
+                        },
+                        fields: Vec::new(),
+                    },
+                    ty,
+                    span,
+                };
+            }
+            return Expr {
+                kind: ExprKind::NamedValue(name.to_owned()),
+                ty,
+                span,
+            };
+        }
+        let enum_name = path.segments[path.segments.len() - 2].name.clone();
+        if let Some(index) = self.variant_index(&enum_name, path.last()) {
+            return Expr {
+                kind: ExprKind::Aggregate {
+                    kind: AggregateKind::Variant {
+                        enum_name,
+                        variant: path.last().to_owned(),
+                        index,
+                    },
+                    fields: Vec::new(),
+                },
+                ty,
+                span,
+            };
+        }
+        Expr {
+            kind: ExprKind::NamedValue(path_string(path)),
+            ty,
+            span,
+        }
+    }
+
+    fn lower_struct_literal(
+        &mut self,
+        path: &Path,
+        fields: &[(nexa_parser::ast::Ident, AstExpr)],
+        ty: Ty,
+        span: Span,
+    ) -> Expr {
+        // Order fields by declaration where the definition is known so
+        // backends see a stable layout.
+        let (kind, def_fields): (AggregateKind, Vec<String>) = if path.segments.len() >= 2 {
+            let enum_name = path.segments[path.segments.len() - 2].name.clone();
+            let index = self.variant_index(&enum_name, path.last()).unwrap_or(0);
+            let def = self.variant_fields(&enum_name, path.last());
+            (
+                AggregateKind::Variant {
+                    enum_name,
+                    variant: path.last().to_owned(),
+                    index,
+                },
+                def,
+            )
+        } else {
+            let def = match self.semantic.definitions.get(path.last()) {
+                Some(DefinitionInfo::Struct { fields, .. }) => {
+                    fields.iter().map(|(n, _)| n.clone()).collect()
+                }
+                _ => Vec::new(),
+            };
+            (
+                AggregateKind::Struct {
+                    name: path.last().to_owned(),
+                },
+                def,
+            )
+        };
+        let mut lowered: Vec<(usize, Expr)> = fields
+            .iter()
+            .map(|(name, value)| {
+                let index = def_fields
+                    .iter()
+                    .position(|n| n == &name.name)
+                    .unwrap_or(usize::MAX);
+                (index, self.lower_expr(value))
+            })
+            .collect();
+        lowered.sort_by_key(|(index, _)| *index);
+        Expr {
+            kind: ExprKind::Aggregate {
+                kind,
+                fields: lowered.into_iter().map(|(_, e)| e).collect(),
+            },
+            ty,
+            span,
+        }
+    }
+
+    fn lower_unary(&mut self, op: UnaryOp, operand: &AstExpr, ty: Ty, span: Span) -> Expr {
+        match op {
+            UnaryOp::Borrow | UnaryOp::BorrowMut => {
+                if is_place_expr(operand) {
+                    Expr {
+                        kind: ExprKind::Borrow {
+                            mutable: op == UnaryOp::BorrowMut,
+                            place: self.lower_place(operand),
+                        },
+                        ty,
+                        span,
+                    }
+                } else {
+                    Expr {
+                        kind: ExprKind::BorrowTemp {
+                            mutable: op == UnaryOp::BorrowMut,
+                            value: Box::new(self.lower_expr(operand)),
+                        },
+                        ty,
+                        span,
+                    }
+                }
+            }
+            UnaryOp::Neg => {
+                // Fold negated integer literals into typed constants.
+                if let AstExprKind::IntLiteral(raw) = &operand.kind {
+                    return Expr {
+                        kind: ExprKind::Const(Constant::Int {
+                            magnitude: parse_int_magnitude(raw).unwrap_or(0),
+                            negative: true,
+                        }),
+                        ty,
+                        span,
+                    };
+                }
+                Expr {
+                    kind: ExprKind::Unary {
+                        op,
+                        operand: Box::new(self.lower_expr(operand)),
+                    },
+                    ty,
+                    span,
+                }
+            }
+            _ => Expr {
+                kind: ExprKind::Unary {
+                    op,
+                    operand: Box::new(self.lower_expr(operand)),
+                },
+                ty,
+                span,
+            },
+        }
+    }
+
+    /// Desugar `inner?` to a match with an early-return error arm.
+    #[allow(clippy::too_many_lines)]
+    fn lower_try(&mut self, inner: &AstExpr, ty: Ty, span: Span) -> Expr {
+        let scrutinee = self.lower_expr(inner);
+        let (enum_name, ok_variant, ok_index, err_variant, err_index, err_ty) = match &scrutinee.ty
+        {
+            Ty::Named { name, args } if name == "Result" => (
+                "Result".to_owned(),
+                "Ok".to_owned(),
+                0,
+                "Err".to_owned(),
+                1,
+                args.get(1).cloned().unwrap_or(Ty::Unknown),
+            ),
+            _ => (
+                "Option".to_owned(),
+                "Some".to_owned(),
+                0,
+                "None".to_owned(),
+                1,
+                Ty::Unknown,
+            ),
+        };
+        let ok_local = self.new_local("$try", ty.clone(), false, LocalKind::Synthetic, span);
+        let ok_arm = MatchArm {
+            pattern: Pattern {
+                kind: PatternKind::Variant {
+                    enum_name: enum_name.clone(),
+                    variant: ok_variant,
+                    index: ok_index,
+                    fields: vec![Pattern {
+                        kind: PatternKind::Binding {
+                            local: ok_local,
+                            name: "$try".to_owned(),
+                        },
+                        ty: ty.clone(),
+                        span,
+                    }],
+                },
+                ty: scrutinee.ty.clone(),
+                span,
+            },
+            body: Expr {
+                kind: ExprKind::PlaceRead(Place {
+                    kind: PlaceKind::Local(ok_local),
+                    ty: ty.clone(),
+                    span,
+                }),
+                ty: ty.clone(),
+                span,
+            },
+            span,
+        };
+        let (err_pattern, err_value) = if enum_name == "Result" {
+            let err_local = self.new_local(
+                "$try_err",
+                err_ty.clone(),
+                false,
+                LocalKind::Synthetic,
+                span,
+            );
+            (
+                Pattern {
+                    kind: PatternKind::Variant {
+                        enum_name: enum_name.clone(),
+                        variant: err_variant.clone(),
+                        index: err_index,
+                        fields: vec![Pattern {
+                            kind: PatternKind::Binding {
+                                local: err_local,
+                                name: "$try_err".to_owned(),
+                            },
+                            ty: err_ty.clone(),
+                            span,
+                        }],
+                    },
+                    ty: scrutinee.ty.clone(),
+                    span,
+                },
+                Expr {
+                    kind: ExprKind::Aggregate {
+                        kind: AggregateKind::Variant {
+                            enum_name: enum_name.clone(),
+                            variant: err_variant,
+                            index: err_index,
+                        },
+                        fields: vec![Expr {
+                            kind: ExprKind::PlaceRead(Place {
+                                kind: PlaceKind::Local(err_local),
+                                ty: err_ty.clone(),
+                                span,
+                            }),
+                            ty: err_ty.clone(),
+                            span,
+                        }],
+                    },
+                    ty: self.current_return.clone(),
+                    span,
+                },
+            )
+        } else {
+            (
+                Pattern {
+                    kind: PatternKind::Variant {
+                        enum_name: enum_name.clone(),
+                        variant: err_variant.clone(),
+                        index: err_index,
+                        fields: Vec::new(),
+                    },
+                    ty: scrutinee.ty.clone(),
+                    span,
+                },
+                Expr {
+                    kind: ExprKind::Aggregate {
+                        kind: AggregateKind::Variant {
+                            enum_name: enum_name.clone(),
+                            variant: err_variant,
+                            index: err_index,
+                        },
+                        fields: Vec::new(),
+                    },
+                    ty: self.current_return.clone(),
+                    span,
+                },
+            )
+        };
+        let err_arm = MatchArm {
+            pattern: err_pattern,
+            body: Expr {
+                kind: ExprKind::Return(Box::new(err_value)),
+                ty: ty.clone(),
+                span,
+            },
+            span,
+        };
+        Expr {
+            kind: ExprKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms: vec![ok_arm, err_arm],
+            },
+            ty,
+            span,
+        }
+    }
+
+    fn lower_spawn(&mut self, inner: &AstExpr, ty: Ty, span: Span) -> Expr {
+        if let AstExprKind::Call { callee, args } = &inner.kind {
+            if let AstExprKind::Path(path) = &callee.kind {
+                if path.segments.len() == 1 {
+                    if let Some(DefinitionInfo::Function(info)) =
+                        self.semantic.definitions.get(path.last())
+                    {
+                        if info.is_task {
+                            return Expr {
+                                kind: ExprKind::Spawn {
+                                    function: path.last().to_owned(),
+                                    args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                                },
+                                ty,
+                                span,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        Expr {
+            kind: ExprKind::SpawnExpr(Box::new(self.lower_expr(inner))),
+            ty,
+            span,
+        }
+    }
+}
+
+impl Lowerer<'_> {
+    #[allow(clippy::too_many_lines)]
+    fn lower_call(&mut self, callee: &AstExpr, args: &[AstExpr], ty: Ty, span: Span) -> Expr {
+        // Method call: desugar to `Type::method(receiver, args...)`.
+        if let AstExprKind::Field { base, name } = &callee.kind {
+            let receiver = self.lower_expr(base);
+            let type_name = type_name_of(&deref_ty(&receiver.ty));
+            let method = self
+                .semantic
+                .methods
+                .get(&type_name)
+                .and_then(|ms| ms.iter().find(|m| m.name == name.name).cloned())
+                .or_else(|| self.trait_method(&name.name));
+            if let Some(method) = method {
+                let receiver = Self::adjust_receiver(receiver, &method);
+                let mut all_args = vec![receiver];
+                all_args.extend(args.iter().map(|a| self.lower_expr(a)));
+                return Expr {
+                    kind: ExprKind::Call {
+                        callee: Callee::Named(format!("{type_name}::{}", name.name)),
+                        args: all_args,
+                    },
+                    ty,
+                    span,
+                };
+            }
+            // Field holding a function value.
+            let index = self.field_index(&receiver.ty, &name.name);
+            let field = Expr {
+                ty: self.expr_ty(callee),
+                span: callee.span,
+                kind: ExprKind::Field {
+                    base: Box::new(receiver),
+                    name: name.name.clone(),
+                    index,
+                },
+            };
+            return Expr {
+                kind: ExprKind::Call {
+                    callee: Callee::Indirect(Box::new(field)),
+                    args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                },
+                ty,
+                span,
+            };
+        }
+        if let AstExprKind::Path(path) = &callee.kind {
+            if path.segments.len() == 1 {
+                let name = path.last();
+                if self.lookup(name).is_none() {
+                    if (name == "print" || name == "panic")
+                        && !matches!(
+                            self.semantic.definitions.get(name),
+                            Some(DefinitionInfo::Function(_))
+                        )
+                    {
+                        return Expr {
+                            kind: ExprKind::Call {
+                                callee: Callee::Builtin(name.to_owned()),
+                                args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                            },
+                            ty,
+                            span,
+                        };
+                    }
+                    if let Some((enum_name, variant, index)) = constructor_of(name) {
+                        return Expr {
+                            kind: ExprKind::Aggregate {
+                                kind: AggregateKind::Variant {
+                                    enum_name,
+                                    variant,
+                                    index,
+                                },
+                                fields: args.iter().map(|a| self.lower_expr(a)).collect(),
+                            },
+                            ty,
+                            span,
+                        };
+                    }
+                    if let Some((enum_name, index)) = self.find_tuple_variant(name) {
+                        return Expr {
+                            kind: ExprKind::Aggregate {
+                                kind: AggregateKind::Variant {
+                                    enum_name,
+                                    variant: name.to_owned(),
+                                    index,
+                                },
+                                fields: args.iter().map(|a| self.lower_expr(a)).collect(),
+                            },
+                            ty,
+                            span,
+                        };
+                    }
+                }
+                return Expr {
+                    kind: ExprKind::Call {
+                        callee: Callee::Named(name.to_owned()),
+                        args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                    },
+                    ty,
+                    span,
+                };
+            }
+            let enum_name = path.segments[path.segments.len() - 2].name.clone();
+            if let Some(index) = self.variant_index(&enum_name, path.last()) {
+                return Expr {
+                    kind: ExprKind::Aggregate {
+                        kind: AggregateKind::Variant {
+                            enum_name,
+                            variant: path.last().to_owned(),
+                            index,
+                        },
+                        fields: args.iter().map(|a| self.lower_expr(a)).collect(),
+                    },
+                    ty,
+                    span,
+                };
+            }
+            return Expr {
+                kind: ExprKind::Call {
+                    callee: Callee::Named(path_string(path)),
+                    args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                },
+                ty,
+                span,
+            };
+        }
+        let callee = self.lower_expr(callee);
+        Expr {
+            kind: ExprKind::Call {
+                callee: Callee::Indirect(Box::new(callee)),
+                args: args.iter().map(|a| self.lower_expr(a)).collect(),
+            },
+            ty,
+            span,
+        }
+    }
+
+    fn trait_method(&self, name: &str) -> Option<FunctionInfo> {
+        self.semantic
+            .definitions
+            .values()
+            .find_map(|def| match def {
+                DefinitionInfo::Trait { methods, .. } => {
+                    methods.iter().find(|m| m.name == name).cloned()
+                }
+                _ => None,
+            })
+    }
+
+    /// Borrow/deref-adjust a method receiver to the `self` parameter type.
+    fn adjust_receiver(receiver: Expr, method: &FunctionInfo) -> Expr {
+        let Some(self_param) = method.params.first().filter(|p| p.name == "self") else {
+            return receiver;
+        };
+        match (&self_param.ty, &receiver.ty) {
+            (Ty::Reference { mutable, .. }, ty) if !matches!(ty, Ty::Reference { .. }) => {
+                if let Some(place) = expr_to_place(&receiver) {
+                    return Expr {
+                        ty: self_param.ty.clone(),
+                        span: receiver.span,
+                        kind: ExprKind::Borrow {
+                            mutable: *mutable,
+                            place,
+                        },
+                    };
+                }
+                receiver
+            }
+            (ty, Ty::Reference { .. }) if !matches!(ty, Ty::Reference { .. }) => Expr {
+                ty: self_param.ty.clone(),
+                span: receiver.span,
+                kind: ExprKind::Unary {
+                    op: UnaryOp::Deref,
+                    operand: Box::new(receiver),
+                },
+            },
+            _ => receiver,
+        }
+    }
+
+    fn lower_place(&mut self, expr: &AstExpr) -> Place {
+        let ty = self.expr_ty(expr);
+        let span = expr.span;
+        match &expr.kind {
+            AstExprKind::Path(path) if path.segments.len() == 1 => {
+                if let Some(binding) = self.lookup(path.last()) {
+                    return Place {
+                        kind: PlaceKind::Local(binding.id),
+                        ty: binding.ty,
+                        span,
+                    };
+                }
+                let local =
+                    self.new_local(path.last(), ty.clone(), false, LocalKind::Synthetic, span);
+                Place {
+                    kind: PlaceKind::Local(local),
+                    ty,
+                    span,
+                }
+            }
+            AstExprKind::Field { base, name } => {
+                let base_place = self.lower_place(base);
+                let index = self.field_index(&base_place.ty, &name.name);
+                Place {
+                    kind: PlaceKind::Field {
+                        base: Box::new(base_place),
+                        name: name.name.clone(),
+                        index,
+                    },
+                    ty,
+                    span,
+                }
+            }
+            AstExprKind::Index { base, index } => Place {
+                kind: PlaceKind::Index {
+                    base: Box::new(self.lower_place(base)),
+                    index: Box::new(self.lower_expr(index)),
+                },
+                ty,
+                span,
+            },
+            AstExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => Place {
+                kind: PlaceKind::Deref(Box::new(self.lower_expr(operand))),
+                ty,
+                span,
+            },
+            _ => {
+                // Not a place (semantic error already reported); keep HIR
+                // total with a synthetic local.
+                let _ = self.lower_expr(expr);
+                let local = self.new_local("$place", ty.clone(), true, LocalKind::Synthetic, span);
+                Place {
+                    kind: PlaceKind::Local(local),
+                    ty,
+                    span,
+                }
+            }
+        }
+    }
+
+    fn lower_pattern(&mut self, pattern: &AstPattern, scrut_ty: &Ty) -> Pattern {
+        let span = pattern.span;
+        let kind = match &pattern.kind {
+            AstPatternKind::Wildcard => PatternKind::Wildcard,
+            AstPatternKind::Name(ident) => {
+                if let Ty::Named { name, .. } = scrut_ty {
+                    if name == "Option" && ident.name == "None" {
+                        return Pattern {
+                            kind: PatternKind::Variant {
+                                enum_name: "Option".to_owned(),
+                                variant: "None".to_owned(),
+                                index: 1,
+                                fields: Vec::new(),
+                            },
+                            ty: scrut_ty.clone(),
+                            span,
+                        };
+                    }
+                    if let Some(index) = self.variant_index(name, &ident.name) {
+                        if matches!(
+                            self.variant_info(name, &ident.name),
+                            Some(VariantInfo::Unit)
+                        ) {
+                            return Pattern {
+                                kind: PatternKind::Variant {
+                                    enum_name: name.clone(),
+                                    variant: ident.name.clone(),
+                                    index,
+                                    fields: Vec::new(),
+                                },
+                                ty: scrut_ty.clone(),
+                                span,
+                            };
+                        }
+                    }
+                }
+                let local = self.new_local(
+                    &ident.name,
+                    scrut_ty.clone(),
+                    false,
+                    LocalKind::Pattern,
+                    span,
+                );
+                self.bind(&ident.name, local, scrut_ty.clone());
+                PatternKind::Binding {
+                    local,
+                    name: ident.name.clone(),
+                }
+            }
+            AstPatternKind::Tuple { path, fields } => {
+                let ctor = path.last().to_owned();
+                let (enum_name, index, field_tys) = self.pattern_variant(path, &ctor, scrut_ty);
+                let fields = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, field)| {
+                        let field_ty = field_tys.get(i).cloned().unwrap_or(Ty::Unknown);
+                        self.lower_pattern(field, &field_ty)
+                    })
+                    .collect();
+                PatternKind::Variant {
+                    enum_name,
+                    variant: ctor,
+                    index,
+                    fields,
+                }
+            }
+            AstPatternKind::IntLiteral(raw) => PatternKind::Const(Constant::Int {
+                magnitude: parse_int_magnitude(raw).unwrap_or(0),
+                negative: false,
+            }),
+            AstPatternKind::StringLiteral(value) => {
+                PatternKind::Const(Constant::String(value.clone()))
+            }
+            AstPatternKind::CharLiteral(c) => PatternKind::Const(Constant::Char(*c)),
+            AstPatternKind::BoolLiteral(b) => PatternKind::Const(Constant::Bool(*b)),
+        };
+        Pattern {
+            kind,
+            ty: scrut_ty.clone(),
+            span,
+        }
+    }
+
+    fn pattern_variant(&self, path: &Path, ctor: &str, scrut_ty: &Ty) -> (String, usize, Vec<Ty>) {
+        match ctor {
+            "Some" => {
+                let elem = match scrut_ty {
+                    Ty::Named { args, .. } => args.first().cloned().unwrap_or(Ty::Unknown),
+                    _ => Ty::Unknown,
+                };
+                ("Option".to_owned(), 0, vec![elem])
+            }
+            "Ok" | "Err" => {
+                let idx = usize::from(ctor == "Err");
+                let elem = match scrut_ty {
+                    Ty::Named { args, .. } => args.get(idx).cloned().unwrap_or(Ty::Unknown),
+                    _ => Ty::Unknown,
+                };
+                ("Result".to_owned(), idx, vec![elem])
+            }
+            _ => {
+                let enum_name = if path.segments.len() >= 2 {
+                    path.segments[path.segments.len() - 2].name.clone()
+                } else if let Ty::Named { name, .. } = scrut_ty {
+                    name.clone()
+                } else {
+                    String::new()
+                };
+                let index = self.variant_index(&enum_name, ctor).unwrap_or(0);
+                let field_tys = match self.variant_info(&enum_name, ctor) {
+                    Some(VariantInfo::Tuple(tys)) => tys.clone(),
+                    _ => Vec::new(),
+                };
+                (enum_name, index, field_tys)
+            }
+        }
+    }
+
+    fn variant_info(&self, enum_name: &str, variant: &str) -> Option<&VariantInfo> {
+        match self.semantic.definitions.get(enum_name) {
+            Some(DefinitionInfo::Enum { variants, .. }) => variants
+                .iter()
+                .find(|(n, _)| n == variant)
+                .map(|(_, info)| info),
+            _ => None,
+        }
+    }
+
+    fn variant_index(&self, enum_name: &str, variant: &str) -> Option<usize> {
+        match self.semantic.definitions.get(enum_name) {
+            Some(DefinitionInfo::Enum { variants, .. }) => {
+                variants.iter().position(|(n, _)| n == variant)
+            }
+            _ => None,
+        }
+    }
+
+    fn variant_fields(&self, enum_name: &str, variant: &str) -> Vec<String> {
+        match self.variant_info(enum_name, variant) {
+            Some(VariantInfo::Struct(fields)) => fields.iter().map(|(n, _)| n.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn find_unit_variant(&self, name: &str) -> Option<(String, usize)> {
+        self.semantic
+            .definitions
+            .iter()
+            .find_map(|(enum_name, def)| match def {
+                DefinitionInfo::Enum { variants, .. } => variants
+                    .iter()
+                    .position(|(n, info)| n == name && matches!(info, VariantInfo::Unit))
+                    .map(|index| (enum_name.clone(), index)),
+                _ => None,
+            })
+    }
+
+    fn find_tuple_variant(&self, name: &str) -> Option<(String, usize)> {
+        self.semantic
+            .definitions
+            .iter()
+            .find_map(|(enum_name, def)| match def {
+                DefinitionInfo::Enum { variants, .. } => variants
+                    .iter()
+                    .position(|(n, info)| n == name && matches!(info, VariantInfo::Tuple(_)))
+                    .map(|index| (enum_name.clone(), index)),
+                _ => None,
+            })
+    }
+
+    fn field_index(&self, base_ty: &Ty, field: &str) -> usize {
+        match deref_ty(base_ty) {
+            Ty::Named { name, .. } => match self.semantic.definitions.get(&name) {
+                Some(DefinitionInfo::Struct { fields, .. }) => {
+                    fields.iter().position(|(n, _)| n == field).unwrap_or(0)
+                }
+                _ => 0,
+            },
+            Ty::Tuple(_) => field.parse().unwrap_or(0),
+            _ => 0,
+        }
+    }
+}
+
+fn constructor_of(name: &str) -> Option<(String, String, usize)> {
+    match name {
+        "Some" => Some(("Option".to_owned(), "Some".to_owned(), 0)),
+        "Ok" => Some(("Result".to_owned(), "Ok".to_owned(), 0)),
+        "Err" => Some(("Result".to_owned(), "Err".to_owned(), 1)),
+        _ => None,
+    }
+}
+
+fn expr_to_place(expr: &Expr) -> Option<Place> {
+    match &expr.kind {
+        ExprKind::PlaceRead(place) => Some(place.clone()),
+        ExprKind::Field { base, name, index } => Some(Place {
+            kind: PlaceKind::Field {
+                base: Box::new(expr_to_place(base)?),
+                name: name.clone(),
+                index: *index,
+            },
+            ty: expr.ty.clone(),
+            span: expr.span,
+        }),
+        ExprKind::Index { base, index } => Some(Place {
+            kind: PlaceKind::Index {
+                base: Box::new(expr_to_place(base)?),
+                index: index.clone(),
+            },
+            ty: expr.ty.clone(),
+            span: expr.span,
+        }),
+        ExprKind::Unary {
+            op: UnaryOp::Deref,
+            operand,
+        } => Some(Place {
+            kind: PlaceKind::Deref(operand.clone()),
+            ty: expr.ty.clone(),
+            span: expr.span,
+        }),
+        _ => None,
+    }
+}
+
+fn iter_protocol(iterable_ty: &Ty) -> (IterProtocol, Ty) {
+    match deref_ty(iterable_ty) {
+        Ty::Range(inner) => (IterProtocol::Range { inclusive: false }, *inner),
+        Ty::Array { element, .. } => (IterProtocol::Array, *element),
+        Ty::Named { name, args } if name == "Vector" => (
+            IterProtocol::Vector,
+            args.first().cloned().unwrap_or(Ty::Unknown),
+        ),
+        Ty::Str => (IterProtocol::Str, Ty::Char),
+        _ => (IterProtocol::Unknown, Ty::Unknown),
+    }
+}
+
+fn deref_ty(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Reference { inner, .. } => deref_ty(inner),
+        other => other.clone(),
+    }
+}
+
+fn type_name_of(ty: &Ty) -> String {
+    match ty {
+        Ty::Named { name, .. } => name.clone(),
+        Ty::Str => "String".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn path_string(path: &Path) -> String {
+    path.segments
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+fn generic_names(generics: &[nexa_parser::ast::GenericParam]) -> Vec<String> {
+    generics
+        .iter()
+        .map(|g| match &g.kind {
+            GenericKind::Lifetime(name) => format!("'{name}"),
+            GenericKind::Type { name, .. } => name.name.clone(),
+        })
+        .collect()
+}
+
+/// Best-effort AST type resolution used only when semantic results have no
+/// recorded annotation (error recovery paths).
+fn type_from_ast(ty: &AstType) -> Ty {
+    match &ty.kind {
+        AstTypeKind::Unit => Ty::Unit,
+        AstTypeKind::Tuple(items) => {
+            if items.is_empty() {
+                Ty::Unit
+            } else {
+                Ty::Tuple(items.iter().map(type_from_ast).collect())
+            }
+        }
+        AstTypeKind::Reference { mutable, inner, .. } => Ty::Reference {
+            mutable: *mutable,
+            inner: Box::new(type_from_ast(inner)),
+        },
+        AstTypeKind::Array { element, len } => Ty::Array {
+            element: Box::new(type_from_ast(element)),
+            len: parse_int_magnitude(len).and_then(|v| u64::try_from(v).ok()),
+        },
+        AstTypeKind::Named { path, args } => {
+            let name = path.last();
+            if let Some(int) = nexa_semantic::IntTy::from_name(name) {
+                return Ty::Int(int);
+            }
+            if let Some(float) = nexa_semantic::FloatTy::from_name(name) {
+                return Ty::Float(float);
+            }
+            match name {
+                "bool" => Ty::Bool,
+                "char" => Ty::Char,
+                "String" => Ty::Str,
+                "Unit" => Ty::Unit,
+                _ => Ty::Named {
+                    name: name.to_owned(),
+                    args: args.iter().map(type_from_ast).collect(),
+                },
+            }
+        }
+    }
+}
+
+/// Parse an integer literal's magnitude, ignoring suffix and underscores.
+fn parse_int_magnitude(raw: &str) -> Option<u128> {
+    let digits = strip_numeric_suffix(raw).replace('_', "");
+    let (radix, body) = if let Some(rest) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (16, rest)
+    } else if let Some(rest) = digits
+        .strip_prefix("0b")
+        .or_else(|| digits.strip_prefix("0B"))
+    {
+        (2, rest)
+    } else if let Some(rest) = digits
+        .strip_prefix("0o")
+        .or_else(|| digits.strip_prefix("0O"))
+    {
+        (8, rest)
+    } else {
+        (10, digits.as_str())
+    };
+    if body.is_empty() {
+        return None;
+    }
+    u128::from_str_radix(body, radix).ok()
+}
+
+fn strip_numeric_suffix(raw: &str) -> &str {
+    const SUFFIXES: [&str; 14] = [
+        "i128", "u128", "isize", "usize", "i16", "i32", "i64", "u16", "u32", "u64", "f32", "f64",
+        "i8", "u8",
+    ];
+    for suffix in SUFFIXES {
+        if let Some(body) = raw.strip_suffix(suffix) {
+            if body.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+                return body;
+            }
+        }
+    }
+    raw
+}
+
+fn parse_float(raw: &str) -> f64 {
+    strip_numeric_suffix(raw)
+        .replace('_', "")
+        .parse()
+        .unwrap_or(0.0)
+}
+
+fn is_place_expr(expr: &AstExpr) -> bool {
+    matches!(
+        &expr.kind,
+        AstExprKind::Path(_)
+            | AstExprKind::Field { .. }
+            | AstExprKind::Index { .. }
+            | AstExprKind::Unary {
+                op: UnaryOp::Deref,
+                ..
+            }
+    )
+}

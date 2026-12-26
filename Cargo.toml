@@ -5,6 +5,8 @@ members = [
     "compiler/lexer",
     "compiler/parser",
     "compiler/semantic",
+    "compiler/hir",
+    "compiler/mir",
 ]
 
 [workspace.package]

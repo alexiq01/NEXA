@@ -22,10 +22,10 @@ nexa-parser     AST                          [Milestone 3 — done]
 nexa-semantic   name resolution, type check  [Milestone 4 — done]
    │
    ▼
-nexa-hir        desugared high-level IR      [Milestone 5]
+nexa-hir        desugared high-level IR      [Milestone 5 — done]
    │
    ▼
-nexa-mir        control-flow graph, ownership analysis  [Milestone 5]
+nexa-mir        control-flow graph, ownership analysis  [Milestone 5 — done]
    │
    ├──► nexa-bytecode ──► NEXA VM            [Milestone 6]
    └──► nexa-llvm ──────► native executable  [Milestone 7]
@@ -57,6 +57,8 @@ compiler/
   lexer/      nexa-lexer
   parser/     nexa-parser
   semantic/   nexa-semantic
+  hir/        nexa-hir
+  mir/        nexa-mir (includes ownership analysis)
   ...
 specs/        language specification and grammar
 docs/         architecture and ADRs

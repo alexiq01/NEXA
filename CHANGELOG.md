@@ -28,6 +28,20 @@ uses [Semantic Versioning](https://semver.org/).
   validation, `spawn`/`await` checking, resource-block validation and
   `main` signature checking — diagnostics `NX0201`–`NX0224`, with an
   `Unknown` recovery type so errors do not cascade.
+- `nexa-hir` crate (Milestone 5): typed, desugared high-level IR —
+  names resolved to locals, every expression typed, `for` loops as an
+  explicit iteration protocol, compound assignment and `?` desugared,
+  method calls as named calls with explicit `self`, typed constants.
+  `nexa-semantic` now also exposes per-expression types and resolved
+  definitions/methods for lowering.
+- `nexa-mir` crate (Milestone 5): control-flow-graph MIR (basic blocks,
+  locals, places, rvalues, call/spawn/await/switch terminators) as the
+  shared input for the VM and LLVM backends, a deterministic textual
+  dump, and ownership analysis as dataflow over the CFG — move/copy
+  tracking at field granularity, possibly-moved joins, loop fixpoints,
+  non-lexical borrow liveness, reinitialization and dangling-reference
+  checks — diagnostics `NX0301`–`NX0308`. Includes the full front-end
+  `check_source` pipeline with stage short-circuiting. See ADR 0002.
 - Example program `examples/hello.nx` (the v0.1.0 acceptance program).
 - CI workflow definition (`.github/workflows/ci.yml`): build, test,
   rustfmt check and Clippy on Linux, Windows and macOS. Note: pushing it
