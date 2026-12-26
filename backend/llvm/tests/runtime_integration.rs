@@ -183,3 +183,20 @@ fn native_bounded_channel_and_close() {
     assert_eq!(stdout, "3\nfalse\n");
     assert_eq!(exit, 0);
 }
+
+#[test]
+fn huge_bounded_channel_fails_cleanly_not_heap_corruption() {
+    // Regression (Milestone 10 security review): capacity * elem_size
+    // overflowed size_t in nexa_channel_new, under-allocating the slot
+    // buffer. It must now exit 124 with NX0701 instead of corrupting
+    // the heap or crashing with a signal.
+    if !have_clang() {
+        return;
+    }
+    let (_stdout, stderr, exit) = compile_and_run(
+        "module main;\n\
+         fn main() -> i32 { let ch: Channel<i64> = channel_bounded(4611686018427387904); ch.send(1); print(ch.recv()); return 0; }",
+    );
+    assert_eq!(exit, 124, "stderr: {stderr}");
+    assert!(stderr.contains("NX0701"), "stderr: {stderr}");
+}

@@ -32,8 +32,11 @@ NEXA is running!
 
 ## Status
 
-NEXA is under active development, milestone by milestone. What exists today
-is marked honestly; nothing is advertised before it works and is tested.
+NEXA **v0.1.0** is the first release: all ten milestones below are
+implemented and tested (300+ tests). It is still a young language —
+known limitations are listed in
+[docs/release-notes-v0.1.0.md](docs/release-notes-v0.1.0.md) — and
+nothing is advertised before it works and is tested.
 
 | Milestone | Component | Status |
 |---|---|---|
@@ -46,7 +49,7 @@ is marked honestly; nothing is advertised before it works and is tested.
 | 7 | Bytecode + NEXA VM (verified, stack-based) | ✅ Done |
 | 8 | Runtime, tasks, resource enforcement | ✅ Done |
 | 9 | Standard library, `nexac` CLI, NPMX package manager | ✅ Done |
-| 10 | Benchmarks, security review, v1.0 preparation | Planned |
+| 10 | Benchmarks, security review, v0.1.0 release preparation | ✅ Done |
 
 ## Language at a glance
 
@@ -78,14 +81,19 @@ See [specs/language-spec-v1.md](specs/language-spec-v1.md) and
 
 ## Quickstart
 
+Install from source (Rust stable; clang needed only for the native
+target):
+
 ```sh
-cargo build --workspace        # builds target/debug/nexac and target/debug/nexa
-./target/debug/nexac init demo
+cargo install --path cli       # installs nexac and nexa
+# or, without installing:
+cargo build --release          # target/release/nexac and target/release/nexa
+./target/release/nexac init demo
 cd demo
-../target/debug/nexac run      # Hello from demo!
-../target/debug/nexac test     # tests/*.nx on the VM
-../target/debug/nexac fmt      # format sources
-../target/debug/nexa           # interactive REPL
+../target/release/nexac run      # Hello from demo!
+../target/release/nexac test     # tests/*.nx on the VM
+../target/release/nexac fmt      # format sources
+../target/release/nexa           # interactive REPL
 ```
 
 `nexac` also works on single files (`nexac run examples/hello.nx`,
@@ -101,8 +109,8 @@ mathlib = { path = "../mathlib", version = "^1.2" }
 ```
 
 ```sh
-./target/debug/nexac run examples/packages/app   # 42, 42
-./target/debug/nexac tree examples/packages/app
+./target/release/nexac run examples/packages/app   # 42, 42
+./target/release/nexac tree examples/packages/app
 ```
 
 Registry dependencies are not available yet and fail with a clear

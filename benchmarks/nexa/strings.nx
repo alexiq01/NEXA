@@ -1,0 +1,15 @@
+module main;
+use std::strings;
+fn main() -> i32 {
+    var s: String = "";
+    var i: i64 = 0;
+    while i < 2000 { s = strings::concat(&s, &"nexa"); i += 1; }
+    var total: i64 = 0;
+    i = 0;
+    while i < 2000 {
+        if strings::contains(&s, &"nexa") { total += strings::len(&s); }
+        i += 1;
+    }
+    print(total);
+    return 0;
+}

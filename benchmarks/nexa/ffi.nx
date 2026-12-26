@@ -1,0 +1,9 @@
+module main;
+extern "C" { fn abs(value: i32) -> i32; }
+fn main() -> i32 {
+    var sum: i64 = 0;
+    var i: i32 = 0;
+    while i < 1000000 { sum += unsafe { abs(0 - i) } as i64; i += 1; }
+    print(sum);
+    return 0;
+}

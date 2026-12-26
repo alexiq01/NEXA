@@ -1,0 +1,21 @@
+module main;
+use std::collections;
+fn main() -> i32 {
+    let n: i64 = 100000;
+    var flags = collections::new_i64();
+    var i: i64 = 0;
+    while i < n { collections::push_i64(&mut flags, 1); i += 1; }
+    var count: i64 = 0;
+    var p: i64 = 2;
+    while p * p < n {
+        if flags[p] == 1 {
+            var j: i64 = p * p;
+            while j < n { collections::set_i64(&mut flags, j, 0); j += p; }
+        }
+        p += 1;
+    }
+    i = 2;
+    while i < n { count += flags[i]; i += 1; }
+    print(count);
+    return 0;
+}
