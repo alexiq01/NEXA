@@ -90,6 +90,7 @@ jobs:
   release:
     name: Publish release assets
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -99,7 +100,15 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          sha256sum nexa-v*.tar.gz nexa-v*.zip > SHA256SUMS
+          : > SHA256SUMS
+          for asset in nexa-v*.tar.gz nexa-v*.zip; do
+            [ -f "$asset" ] || continue
+            sha256sum "$asset" >> SHA256SUMS
+          done
+          if [ ! -s SHA256SUMS ]; then
+            echo "error: no release assets were built" >&2
+            exit 1
+          fi
           cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
