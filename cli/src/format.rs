@@ -26,9 +26,9 @@
 
 use nexa_parser::ast::{
     AssignOp, AttrArg, Attribute, BinaryOp, Block, ConstDecl, EnumDecl, Expr, ExprKind, ExternFn,
-    Field, FnDecl, FnSignature, GenericKind, GenericParam, Ident, ImplDecl, Item, ItemKind,
-    MatchArm, MatchBody, Param, Path, Pattern, PatternKind, Program, ResourceDecl, Stmt, StmtKind,
-    StructDecl, TraitDecl, Type, TypeKind, UnaryOp, UseDecl, Variant, VariantKind,
+    Field, FnDecl, FnSignature, GenericKind, GenericParam, Ident, ImplDecl, InterpPart, Item,
+    ItemKind, MatchArm, MatchBody, Param, Path, Pattern, PatternKind, Program, ResourceDecl, Stmt,
+    StmtKind, StructDecl, TraitDecl, Type, TypeKind, UnaryOp, UseDecl, Variant, VariantKind,
 };
 use nexa_source::{Diagnostic, SourceFile};
 
@@ -94,11 +94,58 @@ struct Comment {
 /// Find every comment in `text`, skipping string and char literals so
 /// `"// not a comment"` is not mistaken for one. The source is known
 /// to parse, so literals are well-formed.
+#[derive(Clone, Copy)]
+enum ScanFrame {
+    /// Inside `f"...` literal text.
+    FormatText,
+    /// Inside a `{...}` interpolation, with nested-brace depth.
+    FormatExpr(usize),
+}
+
+/// One step inside f-string literal text; returns the next index.
+fn scan_format_text(bytes: &[u8], mut i: usize, frames: &mut Vec<ScanFrame>) -> usize {
+    match bytes[i] {
+        b'\\' => i += 2,
+        b'"' => {
+            frames.pop();
+            i += 1;
+        }
+        b'{' if bytes.get(i + 1) == Some(&b'{') => i += 2,
+        b'}' if bytes.get(i + 1) == Some(&b'}') => i += 2,
+        b'{' => {
+            frames.push(ScanFrame::FormatExpr(0));
+            i += 1;
+        }
+        _ => i += 1,
+    }
+    i
+}
+
 fn scan_comments(text: &str) -> Vec<Comment> {
     let bytes = text.as_bytes();
     let mut comments = Vec::new();
+    let mut frames: Vec<ScanFrame> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        if matches!(frames.last(), Some(ScanFrame::FormatText)) {
+            i = scan_format_text(bytes, i, &mut frames);
+            continue;
+        }
+        // `f"` starts an interpolated string when `f` is not part of
+        // a longer identifier.
+        if bytes[i] == b'f'
+            && bytes.get(i + 1) == Some(&b'"')
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            frames.push(ScanFrame::FormatText);
+            i += 2;
+            continue;
+        }
+        if matches!(frames.last(), Some(ScanFrame::FormatExpr(0))) && bytes[i] == b'}' {
+            frames.pop();
+            i += 1;
+            continue;
+        }
         match bytes[i] {
             b'"' => {
                 i += 1;
@@ -152,6 +199,18 @@ fn scan_comments(text: &str) -> Vec<Comment> {
                     end: u32::try_from(i).unwrap_or(u32::MAX),
                     text: text[start..i].trim_end().to_owned(),
                 });
+            }
+            b'{' => {
+                if let Some(ScanFrame::FormatExpr(depth)) = frames.last_mut() {
+                    *depth += 1;
+                }
+                i += 1;
+            }
+            b'}' => {
+                if let Some(ScanFrame::FormatExpr(depth)) = frames.last_mut() {
+                    *depth = depth.saturating_sub(1);
+                }
+                i += 1;
             }
             _ => i += 1,
         }
@@ -868,8 +927,23 @@ impl<'a> Printer<'a> {
         match &expr.kind {
             ExprKind::IntLiteral(text) | ExprKind::FloatLiteral(text) => self.write(text),
             ExprKind::StringLiteral(value) => self.write(&quote_string(value)),
+            ExprKind::InterpolatedString(parts) => {
+                self.write("f\"");
+                for part in parts {
+                    match part {
+                        InterpPart::Text(text) => self.write(&escape_format_text(text)),
+                        InterpPart::Expr(embedded) => {
+                            self.write("{");
+                            self.expr(embedded, level, 0);
+                            self.write("}");
+                        }
+                    }
+                }
+                self.write("\"");
+            }
             ExprKind::CharLiteral(c) => self.write(&quote_char(*c)),
             ExprKind::BoolLiteral(value) => self.write(if *value { "true" } else { "false" }),
+            ExprKind::UnitLiteral => self.write("()"),
             ExprKind::Path(path) => self.path(path),
             ExprKind::Array(elems) => {
                 self.write("[");
@@ -1032,6 +1106,10 @@ impl<'a> Printer<'a> {
     fn match_arm(&mut self, arm: &MatchArm, level: usize) {
         self.indent(level);
         self.pattern(&arm.pattern);
+        if let Some(guard) = &arm.guard {
+            self.write(" if ");
+            self.expr(guard, level, 0);
+        }
         self.write(" => ");
         match &arm.body {
             MatchBody::Expr(expr) => {
@@ -1198,6 +1276,20 @@ fn quote_string(value: &str) -> String {
     out
 }
 
+/// Escape one literal text part of an `f"..."` string: like a string
+/// literal, plus doubled braces.
+fn escape_format_text(value: &str) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        match c {
+            '{' => out.push_str("{{"),
+            '}' => out.push_str("}}"),
+            c => out.push_str(&escape_char(c, '"')),
+        }
+    }
+    out
+}
+
 fn quote_char(c: char) -> String {
     format!("'{}'", escape_char(c, '\''))
 }
@@ -1238,6 +1330,15 @@ mod tests {
         let once = fmt(source);
         assert!(once.contains("print((1 + 2) * 3);"), "{once}");
         assert!(once.contains("print(!(1 == 2));"), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn formats_interpolated_strings_and_guards() {
+        let source = "module main;\nfn main() -> i32 {\n    let name = \"x\";\n    print(f\"hi {name} {{}}\");\n    let v: Option<i64> = Some(3);\n    let r = match v {\n        Some(x) if x > 10 => 2,\n        Some(x) => x,\n        None => 0,\n    };\n    print(r);\n    return 0;\n}\n";
+        let once = fmt(source);
+        assert!(once.contains("print(f\"hi {name} {{}}\");"), "{once}");
+        assert!(once.contains("Some(x) if x > 10 => 2,"), "{once}");
         assert_eq!(fmt(&once), once);
     }
 

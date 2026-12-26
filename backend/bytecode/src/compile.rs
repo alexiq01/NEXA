@@ -177,7 +177,9 @@ impl Compiler<'_> {
                     self.check_ty_supported(arg, span);
                 }
             }
-            Ty::Reference { inner, .. } | Ty::Array { element: inner, .. } | Ty::Range(inner) => {
+            Ty::Reference { inner, .. }
+            | Ty::Array { element: inner, .. }
+            | Ty::Range { element: inner, .. } => {
                 self.check_ty_supported(inner, span);
             }
             Ty::Tuple(items) => {
@@ -210,8 +212,9 @@ impl Compiler<'_> {
             | Ty::FnPointer { .. }
             | Ty::Pointer { .. } => true,
             Ty::Str | Ty::TaskHandle(_) | Ty::Unknown => false,
-            Ty::Range(inner) => self.is_copy_ty(inner, depth + 1),
-            Ty::Array { element, .. } => self.is_copy_ty(element, depth + 1),
+            Ty::Range { element, .. } | Ty::Array { element, .. } => {
+                self.is_copy_ty(element, depth + 1)
+            }
             Ty::Tuple(items) => items.iter().all(|t| self.is_copy_ty(t, depth + 1)),
             Ty::Named { name, args } => match name.as_str() {
                 "Option" | "Result" => args.iter().all(|t| self.is_copy_ty(t, depth + 1)),
@@ -253,7 +256,7 @@ fn type_tag(ty: &Ty) -> TypeTag {
 fn is_aggregate_like(ty: &Ty) -> bool {
     matches!(
         ty,
-        Ty::Named { .. } | Ty::Array { .. } | Ty::Tuple(_) | Ty::Range(_)
+        Ty::Named { .. } | Ty::Array { .. } | Ty::Tuple(_) | Ty::Range { .. }
     )
 }
 

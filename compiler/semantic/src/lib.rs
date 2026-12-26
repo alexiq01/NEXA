@@ -32,6 +32,10 @@
 //!   that does not return `Option`/`Result`
 //! - `NX0224` wrong number of generic arguments
 //! - `NX0225` definition in the reserved `__nexa_` intrinsic namespace
+//! - `NX0226` value interpolated into an `f"..."` string is not a
+//!   printable type
+//! - `NX0227` match guard binds a non-copy pattern value (the binding
+//!   would be moved before the guard decides)
 //! - `NX0401` unsupported foreign ABI (only `extern "C"`)
 //! - `NX0402` type is not FFI-safe in a foreign signature / `repr(C)` struct
 //! - `NX0403` invalid FFI ownership annotation
@@ -73,9 +77,9 @@ pub use types::{FloatTy, IntTy, Ty};
 
 use nexa_parser::ast::{
     AssignOp, AttrArg, Attribute, BinaryOp, Block, ConstDecl, EnumDecl, Expr, ExprKind,
-    ExternBlock, ExternFn, FnDecl, GenericKind, Ident, ImplDecl, Item, ItemKind, MatchBody, Param,
-    Path, Pattern, PatternKind, Program, ResourceDecl, Stmt, StmtKind, StructDecl, TraitDecl, Type,
-    TypeKind, UnaryOp, VariantKind,
+    ExternBlock, ExternFn, FnDecl, GenericKind, Ident, ImplDecl, InterpPart, Item, ItemKind,
+    MatchBody, Param, Path, Pattern, PatternKind, Program, ResourceDecl, Stmt, StmtKind,
+    StructDecl, TraitDecl, Type, TypeKind, UnaryOp, VariantKind,
 };
 use nexa_source::{Diagnostic, SourceFile, Span};
 use std::collections::HashMap;
@@ -435,6 +439,51 @@ impl Analyzer {
     ) {
         self.diagnostics
             .push(Diagnostic::error(code, message, span).with_help(help));
+    }
+
+    /// Error with a `did you mean ...?` help when a candidate name is
+    /// within a small edit distance of `name`.
+    fn error_suggest<'a>(
+        &mut self,
+        code: &'static str,
+        message: String,
+        span: Span,
+        name: &str,
+        candidates: impl IntoIterator<Item = &'a str>,
+        fallback_help: &str,
+    ) {
+        match did_you_mean(name, candidates) {
+            Some(suggestion) => {
+                self.error_help(code, message, span, format!("did you mean `{suggestion}`?"));
+            }
+            None => self.error_help(code, message, span, fallback_help.to_owned()),
+        }
+    }
+
+    /// Names visible as values here: locals in every scope, top-level
+    /// items, unit variants, and the printable builtins.
+    fn value_name_candidates(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for scope in &self.scopes {
+            names.extend(scope.keys().cloned());
+        }
+        names.extend(self.symbols.keys().cloned());
+        for symbol in self.symbols.values() {
+            if let Symbol::Enum { variants, .. } = symbol {
+                names.extend(
+                    variants
+                        .iter()
+                        .filter(|(_, def)| matches!(def, VariantDef::Unit))
+                        .map(|(name, _)| name.clone()),
+                );
+            }
+        }
+        names.extend(
+            ["print", "panic", "sleep_ms", "yield_now", "channel", "None"]
+                .iter()
+                .map(|s| (*s).to_owned()),
+        );
+        names
     }
 
     fn symbol_infos(&self) -> HashMap<String, SymbolInfo> {
@@ -1028,7 +1077,7 @@ impl Analyzer {
                     self.ffi_unsafe_reason(element, true)
                 }
             }
-            Ty::Range(_) | Ty::TaskHandle(_) | Ty::Fn { .. } => {
+            Ty::Range { .. } | Ty::TaskHandle(_) | Ty::Fn { .. } => {
                 Some("not a C-compatible type")
             }
         }
@@ -1315,6 +1364,13 @@ impl Analyzer {
                     args: pad_args(resolved_args, 2),
                 };
             }
+            "Range" | "RangeInclusive" => {
+                self.check_generic_arity(name, 1, resolved_args.len(), span);
+                return Ty::Range {
+                    element: Box::new(resolved_args.into_iter().next().unwrap_or(Ty::Unknown)),
+                    inclusive: name == "RangeInclusive",
+                };
+            }
             "Array" => {
                 // `Array<T, N>`: the length argument is not a type in the
                 // AST, so only the element type is kept.
@@ -1351,16 +1407,45 @@ impl Analyzer {
                     // External module type; checked when modules land.
                     Ty::Unknown
                 } else {
-                    self.error_help(
-                        "NX0202",
-                        format!("undefined type `{name}`"),
-                        span,
-                        "check the spelling, or declare the type in this module",
-                    );
+                    self.undefined_type_error(name, span);
                     Ty::Unknown
                 }
             }
         }
+    }
+
+    fn undefined_type_error(&mut self, name: &str, span: Span) {
+        let mut candidates: Vec<String> = self
+            .symbols
+            .keys()
+            .cloned()
+            .chain(self.generic_params.iter().cloned())
+            .collect();
+        candidates.extend(
+            [
+                "i64",
+                "i32",
+                "f64",
+                "bool",
+                "char",
+                "String",
+                "Option",
+                "Result",
+                "Vector",
+                "Range",
+                "RangeInclusive",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned()),
+        );
+        self.error_suggest(
+            "NX0202",
+            format!("undefined type `{name}`"),
+            span,
+            name,
+            candidates.iter().map(String::as_str),
+            "check the spelling, or declare the type in this module",
+        );
     }
 
     fn check_generic_arity(&mut self, name: &str, expected: usize, got: usize, span: Span) {
@@ -1545,7 +1630,8 @@ impl Analyzer {
             | ExprKind::FloatLiteral(_)
             | ExprKind::StringLiteral(_)
             | ExprKind::CharLiteral(_)
-            | ExprKind::BoolLiteral(_) => true,
+            | ExprKind::BoolLiteral(_)
+            | ExprKind::UnitLiteral => true,
             ExprKind::Path(path) => {
                 path.segments.len() == 1
                     && matches!(self.symbols.get(path.last()), Some(Symbol::Const { .. }))
@@ -1553,6 +1639,11 @@ impl Analyzer {
             ExprKind::Unary { operand, .. } => self.is_const_expr(operand),
             ExprKind::Binary { lhs, rhs, .. } => self.is_const_expr(lhs) && self.is_const_expr(rhs),
             ExprKind::Array(items) => items.iter().all(|i| self.is_const_expr(i)),
+            // An f-string with no embedded expression is a plain
+            // string constant; embedded values are runtime formatting.
+            ExprKind::InterpolatedString(parts) => {
+                parts.iter().all(|part| matches!(part, InterpPart::Text(_)))
+            }
             ExprKind::Block(block) => {
                 block.statements.is_empty()
                     && block.tail.as_ref().is_some_and(|t| self.is_const_expr(t))
@@ -1799,6 +1890,7 @@ fn expr_definitely_returns(expr: &Expr) -> bool {
         ExprKind::Block(block) | ExprKind::Unsafe(block) => block_definitely_returns(block),
         ExprKind::Match { arms, .. } => {
             !arms.is_empty()
+                && arms.iter().all(|arm| arm.guard.is_none())
                 && arms.iter().all(|arm| match &arm.body {
                     MatchBody::Expr(e) => expr_definitely_returns(e),
                     MatchBody::Block(b) => block_definitely_returns(b),
@@ -1838,8 +1930,27 @@ impl Analyzer {
                 ) if **inner == Ty::Int(IntTy::U8) => ty.clone(),
                 _ => Ty::Str,
             },
+            ExprKind::InterpolatedString(parts) => {
+                for part in parts {
+                    if let InterpPart::Expr(embedded) = part {
+                        let embedded_ty = self.check_expr(embedded, None);
+                        if !is_printable(&embedded_ty) {
+                            self.error_help(
+                                "NX0226",
+                                format!(
+                                    "value of type {embedded_ty} cannot be interpolated into an f-string"
+                                ),
+                                embedded.span,
+                                "interpolate a String, bool, char, float, or integer up to 64 bits; format other values field by field",
+                            );
+                        }
+                    }
+                }
+                Ty::Str
+            }
             ExprKind::CharLiteral(_) => Ty::Char,
             ExprKind::BoolLiteral(_) => Ty::Bool,
+            ExprKind::UnitLiteral => Ty::Unit,
             ExprKind::Path(path) => self.check_path_expr(path, expected),
             ExprKind::Array(items) => {
                 let expected_elem = match expected {
@@ -1925,31 +2036,59 @@ impl Analyzer {
             }
             ExprKind::Try(inner) => {
                 let inner_ty = self.check_expr(inner, None);
-                let payload = match &inner_ty {
-                    Ty::Named { name, args } if name == "Option" || name == "Result" => {
-                        args.first().cloned().unwrap_or(Ty::Unknown)
+                let (kind, payload, error_ty) = match &inner_ty {
+                    Ty::Named { name, args } if name == "Option" => {
+                        ("Option", args.first().cloned().unwrap_or(Ty::Unknown), None)
                     }
-                    Ty::Unknown => Ty::Unknown,
+                    Ty::Named { name, args } if name == "Result" => (
+                        "Result",
+                        args.first().cloned().unwrap_or(Ty::Unknown),
+                        Some(args.get(1).cloned().unwrap_or(Ty::Unknown)),
+                    ),
+                    Ty::Unknown => return Ty::Unknown,
                     other => {
-                        self.error(
+                        self.error_help(
                             "NX0223",
                             format!("`?` can only be used on Option or Result, found {other}"),
                             expr.span,
+                            "match on the value, or wrap it in Option/Result first",
                         );
                         return Ty::Unknown;
                     }
                 };
+                // The early return constructs the *same* enum the
+                // operand came from, so the function must return that
+                // enum kind, and for Result the error types must match
+                // exactly (there is no implicit error conversion).
                 match &self.current_return {
-                    Some(Ty::Named { name, .. }) if name == "Option" || name == "Result" => {}
+                    Some(Ty::Named { name, args }) if name == kind => {
+                        if let (Some(operand_err), Some(return_err)) = (&error_ty, args.get(1)) {
+                            if !operand_err.compatible_with(return_err)
+                                && !return_err.compatible_with(operand_err)
+                            {
+                                let (operand_err, return_err) =
+                                    (operand_err.clone(), return_err.clone());
+                                self.error_help(
+                                    "NX0223",
+                                    format!(
+                                        "`?` propagates error type {operand_err}, but this function returns Result<_, {return_err}>"
+                                    ),
+                                    expr.span,
+                                    "convert the error with match, or change the return error type",
+                                );
+                            }
+                        }
+                    }
                     Some(Ty::Unknown) | None => {}
                     Some(other) => {
                         let other = other.clone();
-                        self.error(
+                        self.error_help(
                             "NX0223",
                             format!(
-                                "`?` propagates an error, but this function returns {other}, not Option or Result"
+                                "`?` on {kind} propagates from this function, but it returns {other}, not {kind}"
                             ),
                             expr.span,
+                            format!("change the return type to {kind}<...>, or handle the value with match"),
                         );
                     }
                 }
@@ -2036,8 +2175,7 @@ impl Analyzer {
             } => {
                 let iter_ty = self.check_expr(iterable, None);
                 let elem_ty = match deref_ty(&iter_ty) {
-                    Ty::Range(inner) => (*inner).clone(),
-                    Ty::Array { element, .. } => (*element).clone(),
+                    Ty::Range { element, .. } | Ty::Array { element, .. } => (*element).clone(),
                     Ty::Named { name, args } if name == "Vector" => {
                         args.first().cloned().unwrap_or(Ty::Unknown)
                     }
@@ -2229,10 +2367,13 @@ impl Analyzer {
             if let Some((enum_name, generics)) = self.find_unit_variant(name) {
                 return unit_variant_ty(&enum_name, &generics, expected);
             }
-            self.error_help(
+            let candidates = self.value_name_candidates();
+            self.error_suggest(
                 "NX0201",
                 format!("undefined name `{name}`"),
                 path.span,
+                name,
+                candidates.iter().map(String::as_str),
                 "check the spelling, or declare it before use",
             );
             return Ty::Unknown;
@@ -2263,10 +2404,13 @@ impl Analyzer {
                     }
                 };
             }
-            self.error(
+            self.error_suggest(
                 "NX0201",
                 format!("enum `{enum_name}` has no variant `{variant_name}`"),
                 path.span,
+                variant_name,
+                variants.iter().map(|(n, _)| n.as_str()),
+                "check the variant spelling",
             );
             return Ty::Unknown;
         }
@@ -2303,10 +2447,18 @@ impl Analyzer {
                             generics.iter().cloned().zip(args.iter().cloned()).collect();
                         return field_ty.substitute(&map);
                     }
-                    self.error(
+                    let mut candidates: Vec<String> =
+                        fields.iter().map(|(n, _)| n.clone()).collect();
+                    if let Some(methods) = self.methods.get(type_name.as_str()) {
+                        candidates.extend(methods.iter().map(|m| m.name.clone()));
+                    }
+                    self.error_suggest(
                         "NX0212",
                         format!("struct `{type_name}` has no field `{}`", name.name),
                         name.span,
+                        &name.name,
+                        candidates.iter().map(String::as_str),
+                        "check the field spelling",
                     );
                     return Ty::Unknown;
                 }
@@ -2315,6 +2467,22 @@ impl Analyzer {
                         "NX0212",
                         format!("type {base_ty} has no field `{}`", name.name),
                         name.span,
+                    );
+                    return Ty::Unknown;
+                }
+                if let Some(methods) = self.methods.get(type_name.as_str()).cloned() {
+                    // A type with methods but no such field/method:
+                    // almost certainly a typo. (Generic parameters and
+                    // imported types have no method table here and stay
+                    // `Unknown` without an error.)
+                    let candidates: Vec<String> = methods.iter().map(|m| m.name.clone()).collect();
+                    self.error_suggest(
+                        "NX0212",
+                        format!("type `{type_name}` has no field or method `{}`", name.name),
+                        name.span,
+                        &name.name,
+                        candidates.iter().map(String::as_str),
+                        "check the spelling",
                     );
                     return Ty::Unknown;
                 }
@@ -2421,7 +2589,15 @@ impl Analyzer {
                     }
                     return Ty::Unknown;
                 }
-                self.error("NX0201", format!("undefined struct `{name}`"), path.span);
+                let candidates: Vec<String> = self.symbols.keys().cloned().collect();
+                self.error_suggest(
+                    "NX0201",
+                    format!("undefined struct `{name}`"),
+                    path.span,
+                    name,
+                    candidates.iter().map(String::as_str),
+                    "check the spelling, or declare the struct in this module",
+                );
                 for (_, value) in fields {
                     self.check_expr(value, None);
                 }
@@ -2476,10 +2652,13 @@ impl Analyzer {
                 infer_generics(field_ty, &got, generics, &mut substitutions);
                 checked.push((field_name.name.clone(), field_ty.clone(), got, value.span));
             } else {
-                self.error(
+                self.error_suggest(
                     "NX0215",
                     format!("unknown field `{}` in struct literal", field_name.name),
                     field_name.span,
+                    &field_name.name,
+                    def_fields.iter().map(|(n, _)| n.as_str()),
+                    "check the field spelling",
                 );
                 self.check_expr(value, None);
             }
@@ -2671,10 +2850,13 @@ impl Analyzer {
                             return Ty::Unknown;
                         }
                         None => {
-                            self.error(
+                            self.error_suggest(
                                 "NX0201",
                                 format!("enum `{enum_name}` has no variant `{variant_name}`"),
                                 path.span,
+                                &variant_name,
+                                variants.iter().map(|(n, _)| n.as_str()),
+                                "check the variant spelling",
                             );
                             for arg in args {
                                 self.check_expr(arg, None);
@@ -3066,10 +3248,12 @@ impl Analyzer {
                     Ty::Bool
                 }
                 _ => {
-                    self.error_help(
+                    self.error_suggest(
                         "NX0212",
                         format!("task handle has no method `{}`", name.name),
                         name.span,
+                        &name.name,
+                        ["cancel", "is_done"],
                         "task handles support `cancel()` and `is_done()`; use `await` for the result",
                     );
                     for arg in args {
@@ -3120,10 +3304,12 @@ impl Analyzer {
                         }
                     }
                     _ => {
-                        self.error_help(
+                        self.error_suggest(
                             "NX0212",
                             format!("channel has no method `{}`", name.name),
                             name.span,
+                            &name.name,
+                            ["send", "recv", "close", "clone"],
                             "channels support `send(value)`, `recv()`, `close()` and `clone()`",
                         );
                         for arg in args {
@@ -3718,9 +3904,15 @@ impl Analyzer {
             }
             B::Range | B::RangeInclusive => {
                 if lhs_ty.is_integer() && same {
-                    Ty::Range(Box::new(lhs_ty))
+                    Ty::Range {
+                        element: Box::new(lhs_ty),
+                        inclusive: op == B::RangeInclusive,
+                    }
                 } else if lhs_ty.is_unknown() || rhs_ty.is_unknown() {
-                    Ty::Range(Box::new(Ty::Unknown))
+                    Ty::Range {
+                        element: Box::new(Ty::Unknown),
+                        inclusive: op == B::RangeInclusive,
+                    }
                 } else {
                     self.operand_error(op, &lhs_ty, &rhs_ty, span)
                 }
@@ -3784,7 +3976,7 @@ fn ty_mentions(ty: &Ty, name: &str) -> bool {
         Ty::Named { name: n, args } => n == name || args.iter().any(|a| ty_mentions(a, name)),
         Ty::Reference { inner, .. }
         | Ty::Array { element: inner, .. }
-        | Ty::Range(inner)
+        | Ty::Range { element: inner, .. }
         | Ty::TaskHandle(inner) => ty_mentions(inner, name),
         Ty::Tuple(items) => items.iter().any(|t| ty_mentions(t, name)),
         Ty::Fn { params, ret, .. } => {
@@ -3836,7 +4028,7 @@ fn infer_generics(param: &Ty, arg: &Ty, generics: &[String], map: &mut HashMap<S
         (Ty::Reference { inner: p, .. }, Ty::Reference { inner: a, .. })
         | (Ty::Pointer { inner: p, .. }, Ty::Pointer { inner: a, .. })
         | (Ty::Array { element: p, .. }, Ty::Array { element: a, .. })
-        | (Ty::Range(p), Ty::Range(a))
+        | (Ty::Range { element: p, .. }, Ty::Range { element: a, .. })
         | (Ty::TaskHandle(p), Ty::TaskHandle(a)) => {
             infer_generics(p, a, generics, map);
         }
@@ -3885,15 +4077,67 @@ impl Analyzer {
         for arm in arms {
             self.scopes.push(HashMap::new());
             let (variant, catch_all) = self.check_pattern(&arm.pattern, &scrut_ty);
-            if let Some(v) = variant {
-                covered.push(v);
+            // A guarded arm may not match at runtime, so it never
+            // counts toward exhaustiveness.
+            if arm.guard.is_none() {
+                if let Some(v) = variant {
+                    covered.push(v);
+                }
+                has_catch_all |= catch_all;
             }
-            has_catch_all |= catch_all;
+            if let Some(guard) = &arm.guard {
+                // Bindings are moved out of the scrutinee before the
+                // guard runs; if the guard fails, later arms still
+                // need the scrutinee, so only copy bindings may be
+                // guarded. (Outer variables are unaffected.)
+                let bindings: Vec<(String, Ty)> = self
+                    .scopes
+                    .last()
+                    .map(|scope| {
+                        scope
+                            .iter()
+                            .map(|(name, binding)| (name.clone(), binding.ty.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                {
+                    for (name, ty) in &bindings {
+                        if !is_guard_copy(ty) {
+                            let (name, ty) = (name.clone(), ty.clone());
+                            self.error_help(
+                                "NX0227",
+                                format!(
+                                    "match guard binds `{name}` of non-copy type {ty}"
+                                ),
+                                arm.pattern.span,
+                                "match without a guard and test inside the arm, or bind a copy field",
+                            );
+                        }
+                    }
+                }
+                let guard_ty = self.check_expr(guard, Some(&Ty::Bool));
+                if guard_ty != Ty::Bool && !guard_ty.is_unknown() {
+                    self.error(
+                        "NX0209",
+                        format!("match guard must be bool, found {guard_ty}"),
+                        guard.span,
+                    );
+                }
+            }
             let arm_ty = match &arm.body {
                 MatchBody::Expr(e) => self.check_expr(e, Some(&result_ty)),
                 MatchBody::Block(b) => self.check_block(b, Some(&result_ty)),
             };
             self.scopes.pop();
+            // A diverging arm (`{ return ...; }`) never produces the
+            // match value, so it does not constrain the result type.
+            let diverges = match &arm.body {
+                MatchBody::Expr(e) => expr_definitely_returns(e),
+                MatchBody::Block(b) => block_definitely_returns(b),
+            };
+            if diverges {
+                continue;
+            }
             if result_ty.is_unknown() {
                 result_ty = arm_ty;
             } else if !arm_ty.compatible_with(&result_ty) && !result_ty.compatible_with(&arm_ty) {
@@ -3904,7 +4148,11 @@ impl Analyzer {
                 );
             }
         }
-        if !arms.is_empty()
+        let required = self.required_coverage(&scrut_ty);
+        let coverage_complete =
+            has_catch_all || (!required.is_empty() && required.iter().all(|v| covered.contains(v)));
+        if coverage_complete
+            && !arms.is_empty()
             && arms.iter().all(|arm| match &arm.body {
                 MatchBody::Expr(e) => expr_definitely_returns(e),
                 MatchBody::Block(b) => block_definitely_returns(b),
@@ -3913,7 +4161,6 @@ impl Analyzer {
             return Ty::Unknown;
         }
         if !has_catch_all {
-            let required = self.required_coverage(&scrut_ty);
             let missing: Vec<String> = required
                 .into_iter()
                 .filter(|v| !covered.contains(v))
@@ -4138,10 +4385,13 @@ impl Analyzer {
                                     .collect(),
                             ),
                             None => {
-                                self.error(
+                                self.error_suggest(
                                     "NX0220",
                                     format!("enum `{enum_name}` has no variant `{ctor}`"),
                                     span,
+                                    ctor,
+                                    variants.iter().map(|(n, _)| n.as_str()),
+                                    "check the variant spelling",
                                 );
                                 None
                             }
@@ -4158,5 +4408,98 @@ impl Analyzer {
                 None
             }
         }
+    }
+}
+
+/// Closest candidate to `name` by Levenshtein edit distance, when it
+/// is plausibly a typo: distance at most 2, or at most a third of the
+/// longer name for long identifiers. Equally close candidates
+/// suppress the suggestion instead of guessing.
+fn did_you_mean<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut best: Option<(usize, &'a str)> = None;
+    let mut tied = false;
+    for candidate in candidates {
+        if candidate == name || candidate.starts_with("__nexa_") {
+            continue;
+        }
+        let distance = edit_distance(name, candidate);
+        let limit = (name.chars().count().max(candidate.chars().count()) / 3).max(2);
+        if distance == 0 || distance > limit {
+            continue;
+        }
+        match best {
+            None => {
+                best = Some((distance, candidate));
+                tied = false;
+            }
+            Some((best_distance, _)) if distance < best_distance => {
+                best = Some((distance, candidate));
+                tied = false;
+            }
+            // An equally close second candidate makes the suggestion
+            // a guess (e.g. field `z` vs fields `x` and `y`): offer
+            // none rather than a misleading one.
+            Some((best_distance, best_name))
+                if distance == best_distance && candidate != best_name =>
+            {
+                tied = true;
+            }
+            _ => {}
+        }
+    }
+    if tied {
+        None
+    } else {
+        best.map(|(_, candidate)| candidate)
+    }
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current: Vec<usize> = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(ca != cb);
+            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()]
+}
+
+/// Types that may be interpolated into an `f"..."` string: the scalar
+/// types `print` formats identically on both targets, `String`, and
+/// references to those. `i128`/`u128` are excluded (no exact
+/// formatting intrinsic yet); aggregates must be formatted field by
+/// field by the programmer.
+fn is_printable(ty: &Ty) -> bool {
+    match ty {
+        Ty::Unknown | Ty::Bool | Ty::Char | Ty::Str | Ty::Float(_) => true,
+        Ty::Int(int) => int.bits() <= 64,
+        Ty::Reference { inner, .. } => is_printable(inner),
+        _ => false,
+    }
+}
+
+/// Conservative copy check for match-guard bindings: scalars,
+/// references and tuples/arrays/ranges of those. Named types are
+/// treated as move types even when every field is copy, because a
+/// guard that fails must leave the scrutinee intact for later arms.
+fn is_guard_copy(ty: &Ty) -> bool {
+    match ty {
+        Ty::Unknown
+        | Ty::Unit
+        | Ty::Bool
+        | Ty::Char
+        | Ty::Int(_)
+        | Ty::Float(_)
+        | Ty::Reference { .. }
+        | Ty::Pointer { .. } => true,
+        Ty::Tuple(items) => items.iter().all(is_guard_copy),
+        Ty::Array { element, .. } | Ty::Range { element, .. } => is_guard_copy(element),
+        _ => false,
     }
 }

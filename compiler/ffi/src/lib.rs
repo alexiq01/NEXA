@@ -427,6 +427,9 @@ impl Checker<'_> {
             ExprKind::Match { scrutinee, arms } => {
                 self.check_expr(scrutinee);
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        self.check_expr(guard);
+                    }
                     match &arm.body {
                         nexa_parser::ast::MatchBody::Expr(e) => self.check_expr(e),
                         nexa_parser::ast::MatchBody::Block(b) => self.check_block(b),
@@ -455,6 +458,13 @@ impl Checker<'_> {
             ExprKind::StructLiteral { fields, .. } => {
                 for (_, value) in fields {
                     self.check_expr(value);
+                }
+            }
+            ExprKind::InterpolatedString(parts) => {
+                for part in parts {
+                    if let nexa_parser::ast::InterpPart::Expr(embedded) = part {
+                        self.check_expr(embedded);
+                    }
                 }
             }
             _ => {}

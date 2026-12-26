@@ -1,0 +1,34 @@
+[package]
+name = "nexa-wasm"
+description = "WebAssembly execution engine for NEXA Studio: driver + bytecode + VM behind a hand-written extern \"C\" ABI (no wasm-bindgen, zero external dependencies)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+# cdylib is the .wasm module for wasm32-unknown-unknown; rlib keeps the
+# crate usable (and unit-testable) on native targets.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nexa-driver = { path = "../compiler/driver" }
+nexa-source = { path = "../compiler/source" }
+nexa-vm = { path = "../vm/engine" }
+
+# NOTE: [profile.*] tables are only honoured in the workspace root
+# manifest, so size optimisation (opt-level = "z", fat LTO, strip,
+# panic = "abort") is applied by studio/build-wasm.sh through
+# `cargo --config` instead of living here.
+
+# The workspace forbids unsafe_code; this crate is the one place that
+# must cross a raw-pointer FFI boundary, so it opts out explicitly.
+# The crate root carries the matching #[allow(unsafe_code)] with the
+# justification, and every unsafe block is small and commented.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

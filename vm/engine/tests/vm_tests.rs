@@ -296,3 +296,40 @@ fn shipped_vm_examples_run() {
     assert_eq!(stdout, "2.5\n60\n");
     assert_eq!(exit, 0);
 }
+
+#[test]
+fn interpolated_strings_guards_and_stored_ranges() {
+    let (stdout, _) = run("module main;\n\
+         fn half(x: i64) -> Result<i64, String> {\n\
+             if x % 2 != 0 { return Err(\"odd\"); }\n\
+             return Ok(x / 2);\n\
+         }\n\
+         fn compute() -> Result<i64, String> {\n\
+             let a = half(20)?;\n\
+             let b = half(a)?;\n\
+             return Ok(a + b);\n\
+         }\n\
+         fn main() -> i32 {\n\
+             let name = \"Daj\";\n\
+             print(f\"hi {name} {1 + 2} {true} {2.5} {'x'} {{}}\");\n\
+             print(name);\n\
+             let r = 1..=4;\n\
+             var total: i64 = 0;\n\
+             for i in r { total += i; }\n\
+             print(f\"total={total}\");\n\
+             match compute() {\n\
+                 Ok(v) if v > 100 => print(\"big\"),\n\
+                 Ok(v) => print(f\"compute={v}\"),\n\
+                 Err(e) => print(e),\n\
+             }\n\
+             match half(3) {\n\
+                 Ok(v) => print(v),\n\
+                 Err(e) => print(f\"err={e}\"),\n\
+             }\n\
+             return 0;\n\
+         }");
+    assert_eq!(
+        stdout,
+        "hi Daj 3 true 2.5 x {}\nDaj\ntotal=10\ncompute=15\nerr=odd\n"
+    );
+}

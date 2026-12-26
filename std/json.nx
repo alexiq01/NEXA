@@ -1,0 +1,634 @@
+module json;
+
+// JSON parsing and encoding, written in pure NEXA on the string and
+// vector intrinsics. There is deliberately no recursive `Json` value
+// type: `Vector<T>` is only supported natively for `i64`/`String`
+// elements, so a tree type could not run on both targets. Instead:
+//
+// - `validate` checks a whole document (nesting depth at most 128).
+// - `quote`/`encode_*` build JSON text from NEXA values.
+// - `get_string`/`get_int`/`get_float`/`get_bool`/`has_key` read a
+//   member of a top-level object (first matching key wins). They
+//   scan only up to the requested value and return `None` for a
+//   missing key, a value of the wrong type, or invalid JSON in the
+//   scanned prefix; call `validate` first if the whole document
+//   must be checked.
+// - `parse_string_array`/`parse_int_array` parse a whole top-level
+//   array of one element type (`None` on any mismatch, including
+//   trailing characters).
+//
+// Positions in error messages count Unicode scalar values (chars),
+// matching `std::strings` indexing. Duplicate object keys are
+// accepted by `validate`; `get_*` returns the first.
+
+struct ParsedString {
+    value: String,
+    pos: i64,
+}
+
+struct ParsedUnit {
+    unit: i64,
+    pos: i64,
+}
+
+fn peek(text: &String, pos: i64) -> i64 {
+    return __nexa_str_char_at(text, pos);
+}
+
+fn is_digit(code: i64) -> bool {
+    return code >= 48 && code <= 57;
+}
+
+fn skip_ws(text: &String, start: i64) -> i64 {
+    var pos = start;
+    while true {
+        let code = peek(text, pos);
+        // space, tab, newline, carriage return: the JSON whitespace set.
+        if code == 32 || code == 9 || code == 10 || code == 13 {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    return pos;
+}
+
+fn error_at(pos: i64, what: &String) -> String {
+    return f"invalid JSON at character {pos}: {what}";
+}
+
+fn hex_value(code: i64) -> i64 {
+    if is_digit(code) {
+        return code - 48;
+    }
+    if code >= 97 && code <= 102 {
+        return code - 87;
+    }
+    if code >= 65 && code <= 70 {
+        return code - 55;
+    }
+    return -1;
+}
+
+// Parse a `\uXXXX` escape body; `pos` is just past the `u`.
+// Returns the code unit and the position after the four hex digits.
+fn parse_hex4(text: &String, pos: i64) -> Result<ParsedUnit, String> {
+    var value: i64 = 0;
+    var i: i64 = 0;
+    while i < 4 {
+        let digit = hex_value(peek(text, pos + i));
+        if digit < 0 {
+            return Err(error_at(pos + i, &"expected four hex digits after \\u"));
+        }
+        value = value * 16 + digit;
+        i += 1;
+    }
+    return Ok(ParsedUnit { unit: value, pos: pos + 4 });
+}
+
+// Parse a JSON string starting at the opening quote. Decodes every
+// escape, including `\uXXXX` surrogate pairs; lone surrogates and
+// raw control characters are errors.
+fn parse_string_raw(text: &String, start: i64) -> Result<ParsedString, String> {
+    if peek(text, start) != 34 {
+        return Err(error_at(start, &"expected a string"));
+    }
+    var out: String = "";
+    var pos = start + 1;
+    while true {
+        let code = peek(text, pos);
+        if code < 0 {
+            return Err(error_at(pos, &"unterminated string"));
+        }
+        if code == 34 {
+            return Ok(ParsedString { value: out, pos: pos + 1 });
+        }
+        if code < 32 {
+            return Err(error_at(pos, &"control character in string"));
+        }
+        if code != 92 {
+            out = __nexa_str_concat(&out, &__nexa_str_substr(text, pos, 1));
+            pos += 1;
+            continue;
+        }
+        // Escape sequence.
+        let esc = peek(text, pos + 1);
+        if esc == 34 {
+            out = __nexa_str_concat(&out, &"\"");
+            pos += 2;
+        } else if esc == 92 {
+            out = __nexa_str_concat(&out, &"\\");
+            pos += 2;
+        } else if esc == 47 {
+            out = __nexa_str_concat(&out, &"/");
+            pos += 2;
+        } else if esc == 98 {
+            out = __nexa_str_concat(&out, &"\u{8}");
+            pos += 2;
+        } else if esc == 102 {
+            out = __nexa_str_concat(&out, &"\u{c}");
+            pos += 2;
+        } else if esc == 110 {
+            out = __nexa_str_concat(&out, &"\n");
+            pos += 2;
+        } else if esc == 114 {
+            out = __nexa_str_concat(&out, &"\r");
+            pos += 2;
+        } else if esc == 116 {
+            out = __nexa_str_concat(&out, &"\t");
+            pos += 2;
+        } else if esc == 117 {
+            let first = parse_hex4(text, pos + 2)?;
+            let unit = first.unit;
+            var codepoint = unit;
+            var next = first.pos;
+            if unit >= 55296 && unit <= 56319 {
+                // High surrogate: a `\uDC00`-`\uDFFF` must follow.
+                if peek(text, next) != 92 || peek(text, next + 1) != 117 {
+                    return Err(error_at(next, &"lone high surrogate in \\u escape"));
+                }
+                let second = parse_hex4(text, next + 2)?;
+                let low = second.unit;
+                if low < 56320 || low > 57343 {
+                    return Err(error_at(next, &"expected a low surrogate in \\u escape"));
+                }
+                codepoint = 65536 + (unit - 55296) * 1024 + (low - 56320);
+                next = second.pos;
+            } else if unit >= 56320 && unit <= 57343 {
+                return Err(error_at(pos, &"lone low surrogate in \\u escape"));
+            }
+            out = __nexa_str_concat(&out, &__nexa_char_to_string(codepoint as char));
+            pos = next;
+        } else {
+            return Err(error_at(pos, &"invalid escape sequence"));
+        }
+    }
+    return Err(error_at(pos, &"unterminated string"));
+}
+
+// Parse a JSON number: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+// Returns the position just past the number.
+fn parse_number(text: &String, start: i64) -> Result<i64, String> {
+    var pos = start;
+    if peek(text, pos) == 45 {
+        pos += 1;
+    }
+    let first = peek(text, pos);
+    if first == 48 {
+        pos += 1;
+    } else if first >= 49 && first <= 57 {
+        while is_digit(peek(text, pos)) {
+            pos += 1;
+        }
+    } else {
+        return Err(error_at(pos, &"expected a number"));
+    }
+    if peek(text, pos) == 46 {
+        pos += 1;
+        if !is_digit(peek(text, pos)) {
+            return Err(error_at(pos, &"expected a digit after the decimal point"));
+        }
+        while is_digit(peek(text, pos)) {
+            pos += 1;
+        }
+    }
+    let marker = peek(text, pos);
+    if marker == 101 || marker == 69 {
+        pos += 1;
+        let sign = peek(text, pos);
+        if sign == 43 || sign == 45 {
+            pos += 1;
+        }
+        if !is_digit(peek(text, pos)) {
+            return Err(error_at(pos, &"expected a digit in the exponent"));
+        }
+        while is_digit(peek(text, pos)) {
+            pos += 1;
+        }
+    }
+    return Ok(pos);
+}
+
+fn parse_literal(text: &String, pos: i64, word: &String) -> Result<i64, String> {
+    let len = __nexa_str_len(word);
+    if __nexa_str_substr(text, pos, len) == *word {
+        return Ok(pos + len);
+    }
+    return Err(error_at(pos, &f"expected {word}"));
+}
+
+// Parse one JSON value starting at or after `start` (whitespace is
+// skipped). Returns the position just past the value.
+fn parse_value(text: &String, start: i64, depth: i64) -> Result<i64, String> {
+    if depth > 128 {
+        return Err(error_at(start, &"nesting deeper than 128"));
+    }
+    let pos = skip_ws(text, start);
+    let code = peek(text, pos);
+    if code == 34 {
+        let parsed = parse_string_raw(text, pos)?;
+        return Ok(parsed.pos);
+    }
+    if code == 123 {
+        return parse_object(text, pos, depth);
+    }
+    if code == 91 {
+        return parse_array(text, pos, depth);
+    }
+    if code == 116 {
+        return parse_literal(text, pos, &"true");
+    }
+    if code == 102 {
+        return parse_literal(text, pos, &"false");
+    }
+    if code == 110 {
+        return parse_literal(text, pos, &"null");
+    }
+    if code == 45 || is_digit(code) {
+        return parse_number(text, pos);
+    }
+    return Err(error_at(pos, &"expected a JSON value"));
+}
+
+fn parse_array(text: &String, start: i64, depth: i64) -> Result<i64, String> {
+    var pos = skip_ws(text, start + 1);
+    if peek(text, pos) == 93 {
+        return Ok(pos + 1);
+    }
+    while true {
+        pos = parse_value(text, pos, depth + 1)?;
+        pos = skip_ws(text, pos);
+        let code = peek(text, pos);
+        if code == 44 {
+            pos += 1;
+            continue;
+        }
+        if code == 93 {
+            return Ok(pos + 1);
+        }
+        return Err(error_at(pos, &"expected ',' or ']' in array"));
+    }
+    return Err(error_at(pos, &"unterminated array"));
+}
+
+fn parse_object(text: &String, start: i64, depth: i64) -> Result<i64, String> {
+    var pos = skip_ws(text, start + 1);
+    if peek(text, pos) == 125 {
+        return Ok(pos + 1);
+    }
+    while true {
+        pos = skip_ws(text, pos);
+        let key = parse_string_raw(text, pos)?;
+        pos = skip_ws(text, key.pos);
+        if peek(text, pos) != 58 {
+            return Err(error_at(pos, &"expected ':' after object key"));
+        }
+        pos = parse_value(text, pos + 1, depth + 1)?;
+        pos = skip_ws(text, pos);
+        let code = peek(text, pos);
+        if code == 44 {
+            pos += 1;
+            continue;
+        }
+        if code == 125 {
+            return Ok(pos + 1);
+        }
+        return Err(error_at(pos, &"expected ',' or '}' in object"));
+    }
+    return Err(error_at(pos, &"unterminated object"));
+}
+
+// Check that `text` is exactly one JSON value (surrounding
+// whitespace allowed). The error message names the character
+// position of the problem.
+pub fn validate(text: &String) -> Result<Unit, String> {
+    let end = parse_value(text, 0, 0)?;
+    let rest = skip_ws(text, end);
+    if rest != __nexa_str_len(text) {
+        return Err(error_at(rest, &"trailing characters after the JSON value"));
+    }
+    return Ok(());
+}
+
+pub fn is_valid(text: &String) -> bool {
+    match validate(text) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+// Encode a string as a JSON string literal, including the quotes.
+// Control characters use the short escapes where JSON defines them
+// and `\u00XX` otherwise; other characters pass through as UTF-8.
+pub fn quote(text: &String) -> String {
+    var out: String = "\"";
+    let count = __nexa_str_len(text);
+    for i in 0..count {
+        let code = peek(text, i);
+        if code == 34 {
+            out = __nexa_str_concat(&out, &"\\\"");
+        } else if code == 92 {
+            out = __nexa_str_concat(&out, &"\\\\");
+        } else if code == 8 {
+            out = __nexa_str_concat(&out, &"\\b");
+        } else if code == 12 {
+            out = __nexa_str_concat(&out, &"\\f");
+        } else if code == 10 {
+            out = __nexa_str_concat(&out, &"\\n");
+        } else if code == 13 {
+            out = __nexa_str_concat(&out, &"\\r");
+        } else if code == 9 {
+            out = __nexa_str_concat(&out, &"\\t");
+        } else if code < 32 {
+            let hex = "0123456789abcdef";
+            out = __nexa_str_concat(&out, &"\\u00");
+            out = __nexa_str_concat(&out, &__nexa_str_substr(&hex, code / 16, 1));
+            out = __nexa_str_concat(&out, &__nexa_str_substr(&hex, code % 16, 1));
+        } else {
+            out = __nexa_str_concat(&out, &__nexa_str_substr(text, i, 1));
+        }
+    }
+    return __nexa_str_concat(&out, &"\"");
+}
+
+pub fn encode_bool(value: bool) -> String {
+    return __nexa_bool_to_string(value);
+}
+
+pub fn encode_int(value: i64) -> String {
+    return __nexa_int_to_string(value);
+}
+
+// Encode a float with the `%g` formatting `print` uses. Non-finite
+// values have no JSON representation and encode as `null`.
+pub fn encode_float(value: f64) -> String {
+    if value != value || value > 1.7976931348623157e308 || value < -1.7976931348623157e308 {
+        return "null";
+    }
+    return __nexa_float_to_string(value);
+}
+
+pub fn encode_array_i64(values: &Vector<i64>) -> String {
+    var out: String = "[";
+    let count = __nexa_vec_len_i64(values);
+    for i in 0..count {
+        if i > 0 {
+            out = __nexa_str_concat(&out, &",");
+        }
+        out = __nexa_str_concat(&out, &__nexa_int_to_string(__nexa_vec_get_i64(values, i)));
+    }
+    return __nexa_str_concat(&out, &"]");
+}
+
+pub fn encode_array_str(values: &Vector<String>) -> String {
+    var out: String = "[";
+    let count = __nexa_vec_len_str(values);
+    for i in 0..count {
+        if i > 0 {
+            out = __nexa_str_concat(&out, &",");
+        }
+        out = __nexa_str_concat(&out, &quote(&__nexa_vec_get_str(values, i)));
+    }
+    return __nexa_str_concat(&out, &"]");
+}
+
+// Encode parallel key/value vectors as a JSON object. When the
+// lengths differ, the shorter one wins.
+pub fn encode_object_str(keys: &Vector<String>, values: &Vector<String>) -> String {
+    var count = __nexa_vec_len_str(keys);
+    let value_count = __nexa_vec_len_str(values);
+    if value_count < count {
+        count = value_count;
+    }
+    var out: String = "{";
+    for i in 0..count {
+        if i > 0 {
+            out = __nexa_str_concat(&out, &",");
+        }
+        out = __nexa_str_concat(&out, &quote(&__nexa_vec_get_str(keys, i)));
+        out = __nexa_str_concat(&out, &":");
+        out = __nexa_str_concat(&out, &quote(&__nexa_vec_get_str(values, i)));
+    }
+    return __nexa_str_concat(&out, &"}");
+}
+
+pub fn encode_object_i64(keys: &Vector<String>, values: &Vector<i64>) -> String {
+    var count = __nexa_vec_len_str(keys);
+    let value_count = __nexa_vec_len_i64(values);
+    if value_count < count {
+        count = value_count;
+    }
+    var out: String = "{";
+    for i in 0..count {
+        if i > 0 {
+            out = __nexa_str_concat(&out, &",");
+        }
+        out = __nexa_str_concat(&out, &quote(&__nexa_vec_get_str(keys, i)));
+        out = __nexa_str_concat(&out, &":");
+        out = __nexa_str_concat(&out, &__nexa_int_to_string(__nexa_vec_get_i64(values, i)));
+    }
+    return __nexa_str_concat(&out, &"}");
+}
+
+// Position of the value for `key` in a top-level object, or None
+// when the key is absent or the scanned prefix is not a valid
+// object. The first matching key wins.
+fn find_member(text: &String, key: &String) -> Option<i64> {
+    var pos = skip_ws(text, 0);
+    if peek(text, pos) != 123 {
+        return None;
+    }
+    pos = skip_ws(text, pos + 1);
+    if peek(text, pos) == 125 {
+        return None;
+    }
+    while true {
+        pos = skip_ws(text, pos);
+        let parsed_key = match parse_string_raw(text, pos) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return None;
+            }
+        };
+        pos = skip_ws(text, parsed_key.pos);
+        if peek(text, pos) != 58 {
+            return None;
+        }
+        let value_start = skip_ws(text, pos + 1);
+        if parsed_key.value == *key {
+            return Some(value_start);
+        }
+        pos = match parse_value(text, value_start, 1) {
+            Ok(next) => next,
+            Err(_) => {
+                return None;
+            }
+        };
+        pos = skip_ws(text, pos);
+        let code = peek(text, pos);
+        if code == 44 {
+            pos += 1;
+            continue;
+        }
+        return None;
+    }
+    return None;
+}
+
+pub fn has_key(text: &String, key: &String) -> bool {
+    match find_member(text, key) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pub fn get_string(text: &String, key: &String) -> Option<String> {
+    let pos = match find_member(text, key) {
+        Some(p) => p,
+        None => {
+            return None;
+        }
+    };
+    match parse_string_raw(text, pos) {
+        Ok(parsed) => Some(parsed.value),
+        Err(_) => None,
+    }
+}
+
+pub fn get_int(text: &String, key: &String) -> Option<i64> {
+    let pos = match find_member(text, key) {
+        Some(p) => p,
+        None => {
+            return None;
+        }
+    };
+    let end = match parse_number(text, pos) {
+        Ok(next) => next,
+        Err(_) => {
+            return None;
+        }
+    };
+    // A fraction or exponent means the value is not an integer.
+    let token = __nexa_str_substr(text, pos, end - pos);
+    if __nexa_str_contains(&token, &".") || __nexa_str_contains(&token, &"e") || __nexa_str_contains(&token, &"E") {
+        return None;
+    }
+    return __nexa_str_parse_int(&token);
+}
+
+pub fn get_float(text: &String, key: &String) -> Option<f64> {
+    let pos = match find_member(text, key) {
+        Some(p) => p,
+        None => {
+            return None;
+        }
+    };
+    let end = match parse_number(text, pos) {
+        Ok(next) => next,
+        Err(_) => {
+            return None;
+        }
+    };
+    let token = __nexa_str_substr(text, pos, end - pos);
+    return __nexa_str_parse_float(&token);
+}
+
+pub fn get_bool(text: &String, key: &String) -> Option<bool> {
+    let pos = match find_member(text, key) {
+        Some(p) => p,
+        None => {
+            return None;
+        }
+    };
+    if __nexa_str_substr(text, pos, 4) == "true" {
+        return Some(true);
+    }
+    if __nexa_str_substr(text, pos, 5) == "false" {
+        return Some(false);
+    }
+    return None;
+}
+
+// Parse a whole top-level JSON array of strings.
+pub fn parse_string_array(text: &String) -> Option<Vector<String>> {
+    var values = __nexa_vec_new_str();
+    var pos = skip_ws(text, 0);
+    if peek(text, pos) != 91 {
+        return None;
+    }
+    pos = skip_ws(text, pos + 1);
+    if peek(text, pos) == 93 {
+        if skip_ws(text, pos + 1) == __nexa_str_len(text) {
+            return Some(values);
+        }
+        return None;
+    }
+    while true {
+        pos = skip_ws(text, pos);
+        let parsed = match parse_string_raw(text, pos) {
+            Ok(p) => p,
+            Err(_) => {
+                return None;
+            }
+        };
+        __nexa_vec_push_str(&mut values, parsed.value);
+        pos = skip_ws(text, parsed.pos);
+        let code = peek(text, pos);
+        if code == 44 {
+            pos += 1;
+            continue;
+        }
+        if code == 93 && skip_ws(text, pos + 1) == __nexa_str_len(text) {
+            return Some(values);
+        }
+        return None;
+    }
+    return None;
+}
+
+// Parse a whole top-level JSON array of integers. Elements with a
+// fraction/exponent or outside the i64 range make the result None.
+pub fn parse_int_array(text: &String) -> Option<Vector<i64>> {
+    var values = __nexa_vec_new_i64();
+    var pos = skip_ws(text, 0);
+    if peek(text, pos) != 91 {
+        return None;
+    }
+    pos = skip_ws(text, pos + 1);
+    if peek(text, pos) == 93 {
+        if skip_ws(text, pos + 1) == __nexa_str_len(text) {
+            return Some(values);
+        }
+        return None;
+    }
+    while true {
+        pos = skip_ws(text, pos);
+        let end = match parse_number(text, pos) {
+            Ok(next) => next,
+            Err(_) => {
+                return None;
+            }
+        };
+        let token = __nexa_str_substr(text, pos, end - pos);
+        if __nexa_str_contains(&token, &".") || __nexa_str_contains(&token, &"e") || __nexa_str_contains(&token, &"E") {
+            return None;
+        }
+        match __nexa_str_parse_int(&token) {
+            Some(value) => __nexa_vec_push_i64(&mut values, value),
+            None => {
+                return None;
+            }
+        }
+        pos = skip_ws(text, end);
+        let code = peek(text, pos);
+        if code == 44 {
+            pos += 1;
+            continue;
+        }
+        if code == 93 && skip_ws(text, pos + 1) == __nexa_str_len(text) {
+            return Some(values);
+        }
+        return None;
+    }
+    return None;
+}

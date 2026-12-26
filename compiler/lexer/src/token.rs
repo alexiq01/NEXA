@@ -13,6 +13,14 @@ pub enum TokenKind {
     IntLiteral(String),
     FloatLiteral(String),
     StringLiteral(String),
+    /// `f"..."` interpolation parts. The lexer emits
+    /// `FormatStringStart(text)`, then ordinary tokens for the first
+    /// `{expr}`, then `FormatStringMiddle(text)` / more expressions,
+    /// and finally `FormatStringEnd(text)`. `{{`/`}}` in the source
+    /// decode to literal braces in the text parts.
+    FormatStringStart(String),
+    FormatStringMiddle(String),
+    FormatStringEnd(String),
     CharLiteral(char),
     BoolLiteral(bool),
 
@@ -109,6 +117,9 @@ impl TokenKind {
             Self::IntLiteral(v) => format!("integer literal `{v}`"),
             Self::FloatLiteral(v) => format!("float literal `{v}`"),
             Self::StringLiteral(_) => "string literal".to_owned(),
+            Self::FormatStringStart(_) => "interpolated string `f\"...{`".to_owned(),
+            Self::FormatStringMiddle(_) => "`}...{` in interpolated string".to_owned(),
+            Self::FormatStringEnd(_) => "`}...\"` end of interpolated string".to_owned(),
             Self::CharLiteral(c) => format!("char literal '{c}'"),
             Self::BoolLiteral(v) => format!("`{v}`"),
             Self::Eof => "end of file".to_owned(),

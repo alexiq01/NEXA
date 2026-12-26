@@ -645,7 +645,10 @@ impl Mono {
                 element: Box::new(self.rewrite_ty(element, span)),
                 len: *len,
             },
-            Ty::Range(inner) => Ty::Range(Box::new(self.rewrite_ty(inner, span))),
+            Ty::Range { element, inclusive } => Ty::Range {
+                element: Box::new(self.rewrite_ty(element, span)),
+                inclusive: *inclusive,
+            },
             Ty::TaskHandle(inner) => Ty::TaskHandle(Box::new(self.rewrite_ty(inner, span))),
             Ty::Fn {
                 params,
@@ -859,7 +862,7 @@ fn infer(pattern: &Ty, concrete: &Ty, generics: &[String], map: &mut HashMap<Str
         (Ty::Reference { inner: p, .. }, Ty::Reference { inner: a, .. })
         | (Ty::Pointer { inner: p, .. }, Ty::Pointer { inner: a, .. })
         | (Ty::Array { element: p, .. }, Ty::Array { element: a, .. })
-        | (Ty::Range(p), Ty::Range(a))
+        | (Ty::Range { element: p, .. }, Ty::Range { element: a, .. })
         | (Ty::TaskHandle(p), Ty::TaskHandle(a)) => infer(p, a, generics, map),
         (Ty::Tuple(p), Ty::Tuple(a)) => {
             for (x, y) in p.iter().zip(a.iter()) {
@@ -905,7 +908,7 @@ fn ty_depth(ty: &Ty) -> usize {
         Ty::Reference { inner, .. }
         | Ty::Pointer { inner, .. }
         | Ty::Array { element: inner, .. }
-        | Ty::Range(inner)
+        | Ty::Range { element: inner, .. }
         | Ty::TaskHandle(inner) => 1 + ty_depth(inner),
         Ty::Tuple(items) => 1 + items.iter().map(ty_depth).max().unwrap_or(0),
         Ty::Fn { params, ret, .. } | Ty::FnPointer { params, ret, .. } => {
@@ -968,7 +971,13 @@ fn mangle_ty(ty: &Ty) -> String {
         Ty::Array { element, len } => {
             format!("array{}_{}", len.unwrap_or(0), mangle_ty(element))
         }
-        Ty::Range(inner) => format!("range_{}", mangle_ty(inner)),
+        Ty::Range { element, inclusive } => {
+            format!(
+                "range{}_{}",
+                if *inclusive { "_incl" } else { "" },
+                mangle_ty(element)
+            )
+        }
         Ty::TaskHandle(inner) => format!("task_{}", mangle_ty(inner)),
         Ty::Fn { params, ret, .. } | Ty::FnPointer { params, ret, .. } => format!(
             "fn_{}_to_{}",

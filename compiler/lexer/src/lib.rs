@@ -12,6 +12,7 @@
 //! - `NX0004` invalid escape sequence
 //! - `NX0005` invalid character literal
 //! - `NX0006` invalid numeric literal
+//! - `NX0007` unmatched `}` in an interpolated (`f"..."`) string
 
 mod token;
 
@@ -48,6 +49,10 @@ struct Lexer<'a> {
     file: &'a SourceFile,
     pos: usize,
     diagnostics: Vec<Diagnostic>,
+    /// Brace depth of each enclosing `f"...{expr}..."` interpolation.
+    /// While the innermost depth is 0, a `}` resumes scanning the
+    /// string text instead of producing an `RBrace` token.
+    format_expr_depths: Vec<usize>,
 }
 
 impl<'a> Lexer<'a> {
@@ -56,6 +61,7 @@ impl<'a> Lexer<'a> {
             file,
             pos: 0,
             diagnostics: Vec::new(),
+            format_expr_depths: Vec::new(),
         }
     }
 
@@ -68,6 +74,13 @@ impl<'a> Lexer<'a> {
                 tokens.push(Token::new(TokenKind::Eof, self.span(start)));
                 break;
             };
+            if c == '}' && self.format_expr_depths.last() == Some(&0) {
+                self.format_expr_depths.pop();
+                self.bump(); // }
+                let kind = self.lex_format_text(false);
+                tokens.push(Token::new(kind, self.span(start)));
+                continue;
+            }
             let kind = match c {
                 c if is_ident_start(c) => Some(self.lex_ident_or_keyword()),
                 c if c.is_ascii_digit() => Some(self.lex_number()),
@@ -78,6 +91,19 @@ impl<'a> Lexer<'a> {
             // `lex_punctuation` returns None after reporting an unknown
             // character; recovery is simply to continue with the next one.
             if let Some(kind) = kind {
+                match &kind {
+                    TokenKind::LBrace => {
+                        if let Some(depth) = self.format_expr_depths.last_mut() {
+                            *depth += 1;
+                        }
+                    }
+                    TokenKind::RBrace => {
+                        if let Some(depth) = self.format_expr_depths.last_mut() {
+                            *depth = depth.saturating_sub(1);
+                        }
+                    }
+                    _ => {}
+                }
                 tokens.push(Token::new(kind, self.span(start)));
             }
         }
@@ -197,6 +223,10 @@ impl<'a> Lexer<'a> {
             }
         }
         let word = &self.text()[start..self.pos];
+        if word == "f" && self.peek_char() == Some('"') {
+            self.bump(); // opening quote
+            return self.lex_format_text(true);
+        }
         match word {
             "module" => TokenKind::Module,
             "fn" => TokenKind::Fn,
@@ -383,6 +413,72 @@ impl<'a> Lexer<'a> {
             }
         }
         TokenKind::StringLiteral(value)
+    }
+
+    /// Scan one text part of an `f"..."` string. The cursor is just
+    /// past the opening quote (`first`) or just past the `}` that
+    /// closed an interpolation. A single `{` starts the next
+    /// interpolation expression (ordinary tokens follow); `{{` and
+    /// `}}` are literal braces; a lone `}` is `NX0007`.
+    fn lex_format_text(&mut self, first: bool) -> TokenKind {
+        let start = self.pos;
+        let mut value = String::new();
+        loop {
+            match self.peek_char() {
+                None | Some('\n') => {
+                    let span = self.span(start);
+                    self.diagnostics.push(
+                        Diagnostic::error("NX0003", "unterminated string literal", span)
+                            .with_help("close the string with a double quote"),
+                    );
+                    return TokenKind::FormatStringEnd(value);
+                }
+                Some('"') => {
+                    self.bump();
+                    return TokenKind::FormatStringEnd(value);
+                }
+                Some('{') => {
+                    self.bump();
+                    if self.eat('{') {
+                        value.push('{');
+                    } else {
+                        self.format_expr_depths.push(0);
+                        return if first {
+                            TokenKind::FormatStringStart(value)
+                        } else {
+                            TokenKind::FormatStringMiddle(value)
+                        };
+                    }
+                }
+                Some('}') => {
+                    let brace_start = self.pos;
+                    self.bump();
+                    if self.eat('}') {
+                        value.push('}');
+                    } else {
+                        let span = self.span(brace_start);
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "NX0007",
+                                "unmatched `}` in interpolated string",
+                                span,
+                            )
+                            .with_help("write `}}` for a literal `}`"),
+                        );
+                        value.push('}');
+                    }
+                }
+                Some('\\') => {
+                    if let Some(c) = self.lex_escape() {
+                        value.push(c);
+                    }
+                }
+                Some(c) => {
+                    value.push(c);
+                    self.bump();
+                }
+            }
+        }
     }
 
     /// Lex one escape sequence; the cursor is on the backslash.

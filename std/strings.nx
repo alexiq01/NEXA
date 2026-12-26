@@ -119,3 +119,23 @@ pub fn replace(text: &String, from: &String, to: &String) -> String {
     let parts = split(text, from);
     return join(&parts, to);
 }
+
+// Strict float parse: optional sign, digits with an optional
+// fraction (or a leading `.digits`), optional exponent. No
+// whitespace, `inf`/`nan`, hex or underscores; overflow is None.
+pub fn parse_float(text: &String) -> Option<f64> {
+    return __nexa_str_parse_float(text);
+}
+
+pub fn bool_to_string(value: bool) -> String {
+    return __nexa_bool_to_string(value);
+}
+
+pub fn char_to_string(value: char) -> String {
+    return __nexa_char_to_string(value);
+}
+
+// Format an unsigned 64-bit value (the full u64 range).
+pub fn uint_to_string(value: u64) -> String {
+    return __nexa_uint_to_string(value as i64);
+}

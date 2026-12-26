@@ -279,3 +279,42 @@ fn shipped_example_lexes_without_errors() {
         result.diagnostics
     );
 }
+
+#[test]
+fn interpolated_string_tokens() {
+    assert_eq!(
+        kinds(r#"f"hi {name}, {{literal}} {x + 1}!""#),
+        vec![
+            TokenKind::FormatStringStart("hi ".into()),
+            TokenKind::Ident("name".into()),
+            TokenKind::FormatStringMiddle(", {literal} ".into()),
+            TokenKind::Ident("x".into()),
+            TokenKind::Plus,
+            TokenKind::IntLiteral("1".into()),
+            TokenKind::FormatStringEnd("!".into()),
+            TokenKind::Eof,
+        ]
+    );
+    // No interpolation: a single end token. `f` alone stays an ident,
+    // and `f "..."` (with a space) is not an f-string.
+    assert_eq!(
+        kinds(r#"f"plain" f"#),
+        vec![
+            TokenKind::FormatStringEnd("plain".into()),
+            TokenKind::Ident("f".into()),
+            TokenKind::Eof,
+        ]
+    );
+    // Nested f-strings and braces in embedded strings/chars.
+    let ks = kinds(r#"f"a {f"b {x}"} {'}'} c""#);
+    assert_eq!(
+        ks.iter()
+            .filter(|k| matches!(k, TokenKind::FormatStringStart(_)))
+            .count(),
+        2
+    );
+    assert!(ks.contains(&TokenKind::CharLiteral('}')));
+    // A lone `}` in the text is NX0007; unterminated is NX0003.
+    assert_eq!(errors(r#"f"oops }""#), vec!["NX0007"]);
+    assert_eq!(errors(r#"f"oops {x""#), vec!["NX0003"]);
+}

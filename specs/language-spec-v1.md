@@ -46,7 +46,7 @@ supplied to the driver programmatically (name → directory with
 items are visible across modules; import cycles are allowed.
 Module errors are `NX0801`–`NX0807`. The standard library
 (`std::core`, `strings`, `collections`, `io`, `filesystem`, `math`,
-`time`, `concurrency`, `networking`) is specified in
+`time`, `concurrency`, `networking`, `json`, `http`) is specified in
 `docs/stdlib.md`; it is written in NEXA over reserved `__nexa_`
 intrinsics (user definitions in that namespace are `NX0225`) and runs
 on both targets. Generic functions, structs and enums are
@@ -91,6 +91,16 @@ Numeric literals: decimal (`42`, `1_000_000`), hex (`0xFF`), binary
 type suffixes (`42i64`, `1.5f32`).
 
 String literals support `\n \r \t \0 \\ \" \'` and `\u{...}` escapes.
+Interpolated strings `f"text {expr}"` (v0.3.0) embed full
+expressions, evaluated left to right; `{{`/`}}` are literal braces
+and a lone `}` is `NX0007`. Embedded values must be printable —
+`String`, `bool`, `char`, `f32`/`f64`, integers up to 64 bits, or
+references to those (embedded `String` places are borrowed, not
+moved) — formatted exactly as `print` formats them; anything else
+is `NX0226`. There are no format specifiers. `()` is the unit
+literal. Range values have types `Range<T>` (`a..b`) and
+`RangeInclusive<T>` (`a..=b`); inclusivity is part of the type, so
+a stored range iterates like the literal that produced it.
 Character literals hold exactly one character: `'a'`, `'\n'`.
 A `'` followed by an identifier with no closing quote is a lifetime: `'a`.
 
@@ -111,9 +121,18 @@ fn add(a: i64, b: i64) -> i64 {
 
 ## 5. Control flow
 
-`if` / `else`, `while`, `for x in iterable`, `loop`, `break`, `continue`,
-and `match` with exhaustive pattern checking over `enum`, `Option` and
-`Result`. Conditions must be `bool`; there is no truthiness.
+`if` / `else`, `while`, `for x in iterable` (ranges, arrays,
+`Vector<T>`, `String` chars), `loop`, `break`, `continue`, and
+`match` with exhaustive pattern checking over `enum`, `Option` and
+`Result`. Match arms may carry a guard, `pattern if cond => body`
+(v0.3.0): the guard is checked with the pattern bindings in scope,
+runs only when the pattern matches, and a false guard falls
+through to the next arm. Guarded arms never count toward
+exhaustiveness, and guard bindings must be copy types (`NX0227`),
+because a failed guard must leave the scrutinee intact. Conditions
+must be `bool`; there is no truthiness. There are no
+closures/lambdas yet: named functions are values, captures are not
+supported.
 
 ## 6. Data types
 
@@ -136,8 +155,12 @@ Modules namespace items; `pub` exports an item, `use` imports one.
 ## 7. Error handling
 
 Errors are values: `Option<T>` for absence, `Result<T, E>` for failure, and
-`?` propagates an error to the caller. `panic(message)` aborts the current
-task with a diagnostic. Exceptions are not part of the language.
+`?` propagates an error to the caller. `?` requires the enclosing
+function to return the same kind (`Option` for `Option`, `Result`
+for `Result`) and, for `Result`, the identical error type — there
+is no implicit error conversion (`NX0223`). `panic(message)` aborts
+the current task with a diagnostic. Exceptions are not part of the
+language.
 
 ## 8. Memory model (Milestone 5)
 

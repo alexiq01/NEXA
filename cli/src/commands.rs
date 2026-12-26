@@ -1486,7 +1486,7 @@ vm (default)
     Resource contracts: timeout and memory enforced, cpu declared
     but not pinned. Host captures stdout/stderr; stdin and program
     arguments are supplied by the host. No FFI: extern blocks are
-    rejected with NX0401. Blocking std::io/std::networking calls
+    rejected with NX0401. Blocking std::io/std::networking/std::http calls
     block the whole VM.
 
 native
@@ -1509,7 +1509,8 @@ native
 both
     Enums, Option/Result and `?`, the full stdlib (std::core,
     strings, collections, io, filesystem, math, time, concurrency,
-    networking), multi-module programs, ownership checking.
+    networking, json, http), multi-module programs, ownership
+    checking. f-string interpolation and match guards run on both.
     Generics are monomorphized per concrete instantiation on both
     targets; stdlib comparisons/Vector helpers use concrete types
     (Vector<i64>, ...; core Option helpers are generic), and native

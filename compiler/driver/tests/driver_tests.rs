@@ -1906,3 +1906,159 @@ fn main() -> i32 {
         }
     }
 }
+
+// ---------------------------------------------------------------------
+// v0.3.0: f-string interpolation, match guards, stored ranges,
+// stricter `?`, std::json and std::http.
+// ---------------------------------------------------------------------
+
+#[test]
+fn differential_v03_language_features() {
+    let source = include_str!("../../../examples/interpolation_guards.nx");
+    let expected = "hello NEXA, version 0.3, braces {{}}\n\
+                    NEXA\n\
+                    sum 1..=4 = 10\n\
+                    compute = 15\n\
+                    positive 42\n\
+                    big\n\
+                    missing\n";
+    assert_eq!(run_vm(source), expected, "VM output");
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected, "native output");
+        let (live, _) = alloc_stats(&stderr);
+        assert_eq!(live, 0, "leaked native allocations: {stderr}");
+    }
+}
+
+#[test]
+fn differential_json_stdlib() {
+    let source = r#"
+module main;
+use std::collections;
+use std::core;
+use std::json;
+use std::strings;
+
+fn main() -> i32 {
+    let doc = "{\"name\": \"Daj\", \"age\": 30, \"score\": 9.5, \"admin\": true, \"nested\": {\"x\": [1, null]}}";
+    print(json::is_valid(&doc));
+    print(core::unwrap_or_str(json::get_string(&doc, &"name"), "?"));
+    print(core::unwrap_or_i64(json::get_int(&doc, &"age"), -1));
+    match json::get_float(&doc, &"score") {
+        Some(v) => print(v),
+        None => print("none"),
+    }
+    print(json::has_key(&doc, &"nested"));
+    print(json::has_key(&doc, &"missing"));
+    print(json::quote(&"a\"b\nc"));
+    match json::parse_string_array(&"[\"x\", \"\\u0041\"]") {
+        Some(values) => print(core::unwrap_or_str(collections::get_str(&values, 1), "?")),
+        None => print("none"),
+    }
+    print(json::is_valid(&"[01]"));
+    print(json::is_valid(&"{\"a\":1,}"));
+    print(json::is_valid(&"\"\\ud800\""));
+    match strings::parse_float(&"-2.5e2") {
+        Some(v) => print(v),
+        None => print("none"),
+    }
+    match strings::parse_float(&"1.2.3") {
+        Some(v) => print(v),
+        None => print("none"),
+    }
+    print(strings::uint_to_string(18446744073709551615u64));
+    return 0;
+}
+"#;
+    assert_differential(
+        source,
+        "true\nDaj\n30\n9.5\ntrue\nfalse\n\"a\\\"b\\nc\"\nA\nfalse\nfalse\nfalse\n-250\nnone\n18446744073709551615\n",
+    );
+    assert_differential(
+        include_str!("../../../examples/stdlib/json.nx"),
+        "true\nDaj\n30\ntrue\n{\"lang\":\"NEXA\",\"version\":\"0.3.0\"}\n6\ninvalid JSON at character 11: expected a JSON value\n",
+    );
+}
+
+fn http_server(requests: usize) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind http server");
+    let port = listener.local_addr().expect("http addr").port();
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..requests {
+            let (mut stream, _) = listener.accept().expect("accept http");
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).expect("read http request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            seen.push(String::from_utf8_lossy(&request).into_owned());
+            stream
+                .write_all(
+                    b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n\r\nhello-http",
+                )
+                .expect("write http response");
+        }
+        seen
+    });
+    (port, server)
+}
+
+fn http_client_source(port: u16) -> String {
+    format!(
+        r#"
+module main;
+use std::http;
+
+fn main() -> i32 {{
+    match http::get(&"127.0.0.1", {port}, &"/hello") {{
+        Ok(response) => print(f"{{response.status}} {{response.body}}"),
+        Err(message) => print(message),
+    }}
+    return 0;
+}}
+"#
+    )
+}
+
+#[test]
+fn http_get_loopback_vm_and_native() {
+    let (port, server) = http_server(1);
+    let source = http_client_source(port);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(run_vm(&source));
+    });
+    let stdout = receiver
+        .recv_timeout(Duration::from_secs(15))
+        .expect("VM http timed out");
+    let requests = server.join().expect("http server");
+    assert_eq!(stdout, "200 hello-http\n");
+    assert!(
+        requests[0].starts_with("GET /hello HTTP/1.0\r\n"),
+        "{:?}",
+        requests[0]
+    );
+
+    let (port, server) = http_server(1);
+    let source = http_client_source(port);
+    if let Some((stdout, stderr, code)) = run_native(&source, &[], "") {
+        let requests = server.join().expect("http server");
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stdout, "200 hello-http\n");
+        assert!(requests[0].starts_with("GET /hello HTTP/1.0\r\n"));
+    } else {
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        let _ = server.join();
+    }
+}

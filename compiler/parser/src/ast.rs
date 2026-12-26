@@ -306,8 +306,13 @@ pub enum ExprKind {
     IntLiteral(String),
     FloatLiteral(String),
     StringLiteral(String),
+    /// `f"text {expr} text"`: alternating literal text and embedded
+    /// expressions. The value has type `String`.
+    InterpolatedString(Vec<InterpPart>),
     CharLiteral(char),
     BoolLiteral(bool),
+    /// `()` unit literal.
+    UnitLiteral,
     Path(Path),
     Array(Vec<Expr>),
     StructLiteral {
@@ -372,6 +377,12 @@ pub enum ExprKind {
     },
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum InterpPart {
+    Text(String),
+    Expr(Box<Expr>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,
@@ -419,6 +430,9 @@ pub enum AssignOp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm {
     pub pattern: Pattern,
+    /// Optional `if cond` guard; the arm matches only when the guard
+    /// (checked with the pattern bindings in scope) is true.
+    pub guard: Option<Expr>,
     pub body: MatchBody,
     pub span: Span,
 }
