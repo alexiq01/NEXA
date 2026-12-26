@@ -546,6 +546,22 @@ fn cmd_check(args: &[String]) -> i32 {
     0
 }
 
+/// Why the native target cannot build on this host OS, if it cannot.
+/// The native runtime (`runtime/native/nexa_runtime.c`) is POSIX
+/// (pthread/unistd), so on Windows the native target is honestly
+/// unsupported for now instead of failing inside clang with a raw
+/// `pthread.h` error. Parameterized by OS name for unit tests.
+fn native_unsupported_reason(os: &str) -> Option<&'static str> {
+    if os == "windows" {
+        Some(
+            "native target is not supported on Windows yet; use --target vm \
+             (the native runtime is POSIX/pthread-based)",
+        )
+    } else {
+        None
+    }
+}
+
 /// Build to `output`; reports errors and returns the exit code on failure.
 fn build_to(
     resolved: &Resolved,
@@ -574,6 +590,10 @@ fn build_to(
             }
         },
         Target::Native => {
+            if let Some(reason) = native_unsupported_reason(std::env::consts::OS) {
+                eprintln!("error[NX0501]: {reason}");
+                return Err(1);
+            }
             let options = CompileOptions {
                 output: output.to_path_buf(),
                 // [link] libs from the project and its dependencies.
@@ -1491,6 +1511,8 @@ vm (default)
 
 native
     LLVM IR compiled and linked with clang into an executable.
+    Not supported on Windows yet (the native runtime is
+    POSIX/pthread-based; NX0501 there — use the vm target).
     FFI to C directly and to C++/Rust through C ABI bridges, OS
     threads for tasks, real stdin/stdout/argv. Resource contracts:
     timeout watchdog and memory via setrlimit (Linux), cpu declared
@@ -1508,4 +1530,19 @@ both
 "
     );
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::native_unsupported_reason;
+
+    #[test]
+    fn native_target_unsupported_on_windows_only() {
+        let reason = native_unsupported_reason("windows").expect("windows unsupported");
+        assert!(reason.contains("not supported on Windows"));
+        assert!(reason.contains("--target vm"));
+        assert!(native_unsupported_reason("linux").is_none());
+        assert!(native_unsupported_reason("macos").is_none());
+        assert!(native_unsupported_reason("android").is_none());
+    }
 }

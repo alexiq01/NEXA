@@ -14,6 +14,12 @@ use nexa_source::SourceFile;
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 fn have_clang() -> bool {
+    // The native runtime is POSIX/pthread-based; the native target is
+    // unsupported on Windows (the CLI reports NX0501 there).
+    if cfg!(windows) {
+        eprintln!("skipping: native target unsupported on Windows");
+        return false;
+    }
     let ok = Command::new("clang")
         .arg("--version")
         .output()

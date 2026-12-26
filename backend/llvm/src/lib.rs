@@ -351,12 +351,6 @@ pub fn compile_mir(mir: &Program, options: &CompileOptions) -> Result<CompileOut
     for dir in &options.include_dirs {
         cmd.arg(format!("-I{}", dir.display()));
     }
-    for dir in &options.library_dirs {
-        cmd.arg(format!("-L{}", dir.display()));
-        // Make dynamic libraries findable when the test/user runs the
-        // executable from the build directory.
-        cmd.arg(format!("-Wl,-rpath,{}", dir.display()));
-    }
     for input in &options.extra_inputs {
         cmd.arg(input);
     }
@@ -370,9 +364,11 @@ pub fn compile_mir(mir: &Program, options: &CompileOptions) -> Result<CompileOut
             libs.push(lib.clone());
         }
     }
-    for lib in &libs {
-        cmd.arg(format!("-l{lib}"));
-    }
+    cmd.args(library_link_args(
+        &options.library_dirs,
+        &libs,
+        TargetOs::host(),
+    ));
     let output = cmd.output().map_err(CompileError::Io)?;
     let _ = std::fs::remove_file(&tmp_ir);
     if let Some(dir) = &tmp_runtime {
@@ -414,6 +410,53 @@ fn missing_symbol_diagnostics(stderr: &str, mir: &Program) -> Vec<Diagnostic> {
         }
     }
     diagnostics
+}
+
+/// Host OS for link-argument construction. Parameterized (instead of
+/// reading `cfg!` inline) so every platform's arguments are unit-testable
+/// on any host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetOs {
+    MacOs,
+    Windows,
+    /// Linux and other ELF platforms.
+    Elf,
+}
+
+impl TargetOs {
+    fn host() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Elf
+        }
+    }
+}
+
+/// Linker arguments for `library_dirs` + `libs`.
+///
+/// On ELF and macOS each library directory is also added as an rpath so
+/// dynamic libraries are findable when the executable runs outside the
+/// build directory. On macOS this only takes effect for libraries whose
+/// install name starts with `@rpath/` (the standard convention; a bare
+/// relative install name is recorded verbatim in the executable and
+/// dyld will not search the rpath for it — build such libraries with
+/// `-Wl,-install_name,@rpath/lib<name>.dylib`). Windows has no rpath;
+/// DLLs are found next to the executable or on `PATH`.
+fn library_link_args(library_dirs: &[PathBuf], libs: &[String], os: TargetOs) -> Vec<String> {
+    let mut args = Vec::new();
+    for dir in library_dirs {
+        args.push(format!("-L{}", dir.display()));
+        if os != TargetOs::Windows {
+            args.push(format!("-Wl,-rpath,{}", dir.display()));
+        }
+    }
+    for lib in libs {
+        args.push(format!("-l{lib}"));
+    }
+    args
 }
 
 /// Emit LLVM IR for a MIR program.
@@ -3124,4 +3167,41 @@ fn collect_strings_terminator(terminator: &Terminator, out: &mut Vec<String>) {
 #[must_use]
 pub fn is_static_library(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "a")
+}
+
+#[cfg(test)]
+mod link_args_tests {
+    use super::{library_link_args, PathBuf, TargetOs};
+
+    fn dirs() -> Vec<PathBuf> {
+        vec![PathBuf::from("/tmp/nexa-libs")]
+    }
+
+    #[test]
+    fn macos_link_args_include_rpath() {
+        let args = library_link_args(&dirs(), &["dynx".to_owned()], TargetOs::MacOs);
+        assert_eq!(
+            args,
+            vec![
+                "-L/tmp/nexa-libs".to_owned(),
+                "-Wl,-rpath,/tmp/nexa-libs".to_owned(),
+                "-ldynx".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn elf_link_args_include_rpath() {
+        let args = library_link_args(&dirs(), &["dynx".to_owned()], TargetOs::Elf);
+        assert!(args.iter().any(|a| a == "-Wl,-rpath,/tmp/nexa-libs"));
+    }
+
+    #[test]
+    fn windows_link_args_have_no_rpath() {
+        let args = library_link_args(&dirs(), &["dynx".to_owned()], TargetOs::Windows);
+        assert_eq!(
+            args,
+            vec!["-L/tmp/nexa-libs".to_owned(), "-ldynx".to_owned()]
+        );
+    }
 }

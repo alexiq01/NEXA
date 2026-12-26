@@ -177,7 +177,7 @@ Prerequisites:
 | All | Rust stable via [rustup](https://rustup.rs), Git |
 | Linux | a C compiler; `clang` for the native target |
 | macOS | Xcode Command Line Tools (`xcode-select --install`, provides clang) |
-| Windows | Visual Studio Build Tools (MSVC) for Rust; LLVM/clang for the native target |
+| Windows | Visual Studio Build Tools (MSVC) for Rust. VM target only: the native target is not supported on Windows yet (POSIX/pthread runtime; `NX0501`) |
 | Android/Termux | `pkg install rust clang git` (Termux from F-Droid) — see Termux section |
 
 ```sh
@@ -195,7 +195,7 @@ nexac version
 
 | | VM target (default) | Native target |
 |---|---|---|
-| Extra software | none | `clang` on PATH (links the executable) |
+| Extra software | none | `clang` on PATH (links the executable); not supported on Windows yet |
 | FFI (C/C++/Rust libraries) | refused with a clear diagnostic | supported; link libraries via `#[link]` / manifest |
 | Startup | in-process | standalone executable |
 

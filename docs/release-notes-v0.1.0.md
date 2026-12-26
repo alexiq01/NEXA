@@ -86,7 +86,10 @@ allocation overflow, NPMX symlink-cycle hang):
 
 - Native backend supports a subset; unsupported constructs (e.g.
   generic monomorphization) fail with `NX0501`, never miscompile.
-  ABI verified on x86-64 Linux (System V) only.
+  ABI verified on x86-64 Linux (System V) only. On Windows the
+  native target is not supported yet (the native runtime is
+  POSIX/pthread-based): `nexac build/run --target native` fails with
+  a clear `NX0501` diagnostic — use the VM target on Windows.
 - Native strings/vectors leak until process exit; embedded NUL bytes
   truncate native string operations (VM is exact).
 - VM refuses native FFI (`NX0401`) by design.
