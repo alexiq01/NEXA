@@ -53,8 +53,13 @@ fn run_vm_config(source: &str, config: VmConfig) -> String {
     }
 }
 
-/// Compile and run natively; `None` when clang is unavailable.
+/// Compile and run natively; `None` when clang is unavailable or on
+/// Windows, where the native target is unsupported (NX0501 at the CLI).
 fn run_native(source: &str, args: &[&str], stdin: &str) -> Option<(String, String, i32)> {
+    if cfg!(windows) {
+        eprintln!("skipping native run: native target unsupported on Windows");
+        return None;
+    }
     let dir = temp_dir("native");
     let loaded = nexa_driver::load_program_str("main.nx", source, &dir, &[]);
     let output = dir.join("prog");

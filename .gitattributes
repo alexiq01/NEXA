@@ -1,0 +1,7 @@
+# Keep line endings stable across platforms: NPMX checksums cover
+# .nx/.toml sources (also normalized in the hasher), and shell
+# scripts break with CRLF.
+*.nx text eol=lf
+*.toml text eol=lf
+nexa.lock text eol=lf
+*.sh text eol=lf
