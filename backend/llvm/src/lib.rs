@@ -1,4 +1,4 @@
-//! Minimal LLVM native backend for NEXA (Milestone 6).
+//! LLVM native backend for NEXA (Milestones 6, 8 and 9).
 //!
 //! Generates LLVM IR text from MIR and links it with `clang`, which is how
 //! native FFI becomes real: `extern "C"` declarations become LLVM
@@ -8,23 +8,35 @@
 //!
 //! Supported subset (anything else is a clear `NX0501` diagnostic, never a
 //! silent miscompile): integer/float/bool/char arithmetic and comparisons,
-//! locals, branches, loops, `match` on scalars, direct and indirect calls,
-//! `print`/`panic`/`is_null` builtins, string literals as C strings,
-//! `repr(C)` and plain structs by value, arrays, tuples, references and
-//! raw pointers, function pointers (callbacks), casts, ranges in `for`,
-//! and (Milestone 8) tasks/channels/sleep/yield plus resource contracts
-//! via the C runtime in `runtime/native/nexa_runtime.c`, which the driver
-//! compiles and links (with `-pthread`) when a program needs it. Native
-//! tasks are OS threads; cancellation is cooperative (observed at
+//! locals, branches, loops, `match`, direct and indirect calls,
+//! `print`/`panic`/`is_null` builtins, `repr(C)` and plain structs by
+//! value, arrays, tuples, references and raw pointers, function pointers
+//! (callbacks), casts, ranges in `for`, (Milestone 8) tasks/channels/
+//! sleep/yield plus resource contracts, and (Milestone 9) enums,
+//! `Option`/`Result`, `Vector<i64>`/`Vector<String>`, `String`
+//! operations and the `__nexa_*` standard-library intrinsics, all via
+//! the C runtime in `runtime/native/nexa_runtime.c`, which the driver
+//! compiles and links (with `-pthread -lm`) when a program needs it.
+//! Native tasks are OS threads; cancellation is cooperative (observed at
 //! yield/sleep/channel/await checkpoints); a task panic is reported at
 //! `await` as `NX0702` and exits 101. Deadlock is not detected natively
 //! (threads block; a `timeout` contract bounds it). Timeout is enforced
 //! by a watchdog thread, memory by `setrlimit(RLIMIT_AS)` on Linux, and
 //! `cpu` cores are declared-not-pinned (see `nexa-runtime`).
-//! Not yet supported: enums/`Option`/`Result` layout, `Vector`, `String`
-//! operations beyond literals/`print`, and generics (no
-//! monomorphization yet). The VM target does not support native FFI at
-//! all (see `nexa_ffi::check_target`).
+//!
+//! Enum layout (Milestone 9): `{ i64 tag, [K x i64] payload }` where the
+//! payload is sized for the largest variant; variant fields are stored
+//! at byte offsets inside the payload with natural alignment capped at
+//! 8. `String` is a pointer to a NUL-terminated heap string and
+//! `Vector<T>` a pointer to a runtime vector struct; both leak until
+//! process exit (no `Drop` lowering yet), and embedded NUL bytes
+//! truncate native string operations. Indexing is bounds-checked with
+//! the same panic message as the VM.
+//! Not yet supported: generics (no monomorphization yet — including
+//! generic structs/enums and `Vector<T>` for `T` other than `i64`/
+//! `String`), and aggregate equality (`==` on structs/enums/vectors).
+//! The VM target does not support native FFI at all (see
+//! `nexa_ffi::check_target`).
 //!
 //! ABI notes: `bool` is one byte (0/1) everywhere, matching C `_Bool`;
 //! `char` is `i32` (Unicode scalar); `isize`/`usize` are 64-bit on the
@@ -115,7 +127,59 @@ const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
     declare i32 @nexa_channel_send(ptr, ptr)\n\
     declare i32 @nexa_channel_recv(ptr, ptr)\n\
     declare void @nexa_channel_close(ptr)\n\
-    declare ptr @nexa_channel_clone(ptr)\n";
+    declare ptr @nexa_channel_clone(ptr)\n\
+    declare void @nexa_set_args(i32, ptr)\n\
+    declare i64 @nexa_str_len(ptr)\n\
+    declare ptr @nexa_str_concat(ptr, ptr)\n\
+    declare i32 @nexa_str_eq(ptr, ptr)\n\
+    declare i32 @nexa_str_cmp(ptr, ptr)\n\
+    declare i32 @nexa_str_contains(ptr, ptr)\n\
+    declare i32 @nexa_str_starts_with(ptr, ptr)\n\
+    declare i32 @nexa_str_ends_with(ptr, ptr)\n\
+    declare ptr @nexa_str_trim(ptr)\n\
+    declare ptr @nexa_str_upper(ptr)\n\
+    declare ptr @nexa_str_lower(ptr)\n\
+    declare ptr @nexa_str_substr(ptr, i64, i64)\n\
+    declare i64 @nexa_str_char_at(ptr, i64)\n\
+    declare i64 @nexa_str_index(ptr, i64)\n\
+    declare i32 @nexa_str_parse_int(ptr, ptr)\n\
+    declare ptr @nexa_int_to_string(i64)\n\
+    declare ptr @nexa_float_to_string(double)\n\
+    declare ptr @nexa_char_to_string(i32)\n\
+    declare ptr @nexa_str_split(ptr, ptr)\n\
+    declare ptr @nexa_vec_new()\n\
+    declare void @nexa_vec_push_i64(ptr, i64)\n\
+    declare void @nexa_vec_push_str(ptr, ptr)\n\
+    declare i64 @nexa_vec_len(ptr)\n\
+    declare i64 @nexa_vec_get_i64(ptr, i64)\n\
+    declare ptr @nexa_vec_get_str(ptr, i64)\n\
+    declare void @nexa_vec_set_i64(ptr, i64, i64)\n\
+    declare void @nexa_vec_set_str(ptr, i64, ptr)\n\
+    declare i64 @nexa_vec_pop_i64(ptr)\n\
+    declare ptr @nexa_vec_pop_str(ptr)\n\
+    declare void @nexa_vec_sort_i64(ptr)\n\
+    declare ptr @nexa_vec_data(ptr)\n\
+    declare void @nexa_print_str(ptr)\n\
+    declare void @nexa_eprint_str(ptr)\n\
+    declare ptr @nexa_read_line()\n\
+    declare i64 @nexa_arg_count()\n\
+    declare ptr @nexa_arg(i64)\n\
+    declare ptr @nexa_fs_read_file(ptr, ptr)\n\
+    declare i32 @nexa_fs_write_file(ptr, ptr, ptr)\n\
+    declare i32 @nexa_fs_exists(ptr)\n\
+    declare double @nexa_math_sqrt(double)\n\
+    declare double @nexa_math_pow(double, double)\n\
+    declare double @nexa_math_floor(double)\n\
+    declare double @nexa_math_ceil(double)\n\
+    declare i64 @nexa_now_ms()\n\
+    declare i64 @nexa_tcp_connect(ptr, i64, ptr)\n\
+    declare i32 @nexa_tcp_send(i64, ptr, ptr)\n\
+    declare ptr @nexa_tcp_recv(i64, i64, ptr)\n\
+    declare i32 @nexa_tcp_close(i64)\n\
+    declare i64 @nexa_tcp_listen(i64, ptr)\n\
+    declare i64 @nexa_tcp_accept(i64, ptr)\n\
+    declare i64 @nexa_tcp_local_port(i64)\n\
+    declare i32 @snprintf(ptr, i64, ptr, ...)\n";
 
 const RUNTIME_BUILTINS: [&str; 10] = [
     "sleep_ms",
@@ -137,15 +201,87 @@ fn needs_runtime(mir: &Program) -> bool {
     }
     mir.functions.iter().any(|body| {
         body.is_task
-            || body.blocks.iter().any(|block| match &block.terminator {
-                Terminator::Spawn { .. } | Terminator::Await { .. } => true,
-                Terminator::Call { func, .. } => matches!(
-                    func,
-                    Operand::Function(name, _) if RUNTIME_BUILTINS.contains(&name.as_str())
-                ),
-                _ => false,
+            || body
+                .locals
+                .iter()
+                .any(|local| ty_contains_vector(&local.ty))
+            || body.blocks.iter().any(|block| {
+                block.statements.iter().any(|stmt| match &stmt.kind {
+                    StatementKind::Assign { place, rvalue } => {
+                        place_has_index(place) || rvalue_needs_runtime(rvalue)
+                    }
+                    _ => false,
+                }) || terminator_needs_runtime(&block.terminator)
             })
     })
+}
+
+fn ty_contains_vector(ty: &Ty) -> bool {
+    match ty {
+        Ty::Named { name, args } => name == "Vector" || args.iter().any(ty_contains_vector),
+        Ty::Reference { inner, .. }
+        | Ty::Pointer { inner, .. }
+        | Ty::Array { element: inner, .. }
+        | Ty::Range(inner)
+        | Ty::TaskHandle(inner) => ty_contains_vector(inner),
+        Ty::Tuple(items) => items.iter().any(ty_contains_vector),
+        Ty::Fn { params, ret, .. } | Ty::FnPointer { params, ret, .. } => {
+            params.iter().any(ty_contains_vector) || ty_contains_vector(ret)
+        }
+        _ => false,
+    }
+}
+
+fn place_has_index(place: &Place) -> bool {
+    place
+        .projections
+        .iter()
+        .any(|projection| matches!(projection, Projection::Index(_)))
+}
+
+fn operand_needs_runtime(operand: &Operand) -> bool {
+    operand.place().is_some_and(place_has_index)
+}
+
+fn rvalue_needs_runtime(rvalue: &Rvalue) -> bool {
+    match rvalue {
+        // String concatenation/comparison and bounds-checked indexing
+        // go through the runtime.
+        Rvalue::Binary(_, lhs, rhs) => {
+            *lhs.ty() == Ty::Str || operand_needs_runtime(lhs) || operand_needs_runtime(rhs)
+        }
+        Rvalue::Use(operand) | Rvalue::Unary(_, operand) | Rvalue::Cast { operand, .. } => {
+            operand_needs_runtime(operand)
+        }
+        Rvalue::Aggregate(_, fields) => fields.iter().any(operand_needs_runtime),
+        Rvalue::Borrow { place, .. } | Rvalue::Len(place) | Rvalue::Discriminant(place) => {
+            place_has_index(place)
+                || matches!(place.ty, Ty::Str) && matches!(rvalue, Rvalue::Len(_))
+        }
+        // Iteration element access is bounds-checked through the
+        // runtime panic path.
+        Rvalue::IterElement { .. } => true,
+    }
+}
+
+fn terminator_needs_runtime(terminator: &Terminator) -> bool {
+    match terminator {
+        Terminator::Spawn { .. } | Terminator::Await { .. } => true,
+        Terminator::Call { func, args, .. } => {
+            let builtin = matches!(
+                func,
+                Operand::Function(name, _)
+                    if RUNTIME_BUILTINS.contains(&name.as_str())
+                        || nexa_semantic::intrinsics::lookup(name).is_some()
+                        || (name == "print"
+                            && args.first().is_some_and(|arg| *arg.ty() == Ty::Char))
+            );
+            builtin || args.iter().any(operand_needs_runtime)
+        }
+        Terminator::SwitchInt { discr, .. } => operand_needs_runtime(discr),
+        Terminator::Panic { message, .. } => operand_needs_runtime(message),
+        Terminator::Goto(_) | Terminator::Return | Terminator::Unreachable => false,
+    }
 }
 
 /// Compile a `.nx` source file to a native executable via LLVM IR + clang.
@@ -165,7 +301,19 @@ pub fn compile_source(
     let mir = pipeline
         .mir
         .ok_or(CompileError::Diagnostics(pipeline.diagnostics))?;
-    let ir = emit_ir(&mir).map_err(CompileError::Diagnostics)?;
+    compile_mir(&mir, options)
+}
+
+/// Compile an already-checked MIR program to a native executable via
+/// LLVM IR + clang. This is the entry point the driver crate uses for
+/// multi-module programs.
+///
+/// # Errors
+/// Returns diagnostics for backend errors, an I/O error when clang
+/// cannot be run, or a link error (with `NX0405` diagnostics for
+/// missing extern symbols where detectable).
+pub fn compile_mir(mir: &Program, options: &CompileOptions) -> Result<CompileOutput, CompileError> {
+    let ir = emit_ir(mir).map_err(CompileError::Diagnostics)?;
     if let Some(ir_path) = &options.keep_ir {
         std::fs::write(ir_path, &ir).map_err(CompileError::Io)?;
     }
@@ -190,14 +338,14 @@ pub fn compile_source(
         .arg("-o")
         .arg(&options.output);
     let mut tmp_runtime: Option<PathBuf> = None;
-    if needs_runtime(&mir) {
+    if needs_runtime(mir) {
         let dir =
             std::env::temp_dir().join(format!("nexa-runtime-src-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(CompileError::Io)?;
         std::fs::write(dir.join("nexa_runtime.h"), RUNTIME_H).map_err(CompileError::Io)?;
         let runtime_c = dir.join("nexa_runtime.c");
         std::fs::write(&runtime_c, RUNTIME_C).map_err(CompileError::Io)?;
-        cmd.arg(&runtime_c).arg("-pthread");
+        cmd.arg(&runtime_c).arg("-pthread").arg("-lm");
         tmp_runtime = Some(dir);
     }
     for dir in &options.include_dirs {
@@ -232,7 +380,7 @@ pub fn compile_source(
     }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        let diagnostics = missing_symbol_diagnostics(&stderr, &mir);
+        let diagnostics = missing_symbol_diagnostics(&stderr, mir);
         return Err(CompileError::Link {
             stderr,
             diagnostics,
@@ -308,6 +456,9 @@ struct Emitter<'a> {
     tmp: u32,
     /// Lines for the current function, so allocas can go first.
     lines: Vec<String>,
+    /// The current block already ended in `unreachable` (panic
+    /// intrinsic); the terminator must not add a branch after it.
+    diverged: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -322,6 +473,7 @@ impl<'a> Emitter<'a> {
             body: None,
             tmp: 0,
             lines: Vec::new(),
+            diverged: false,
         }
     }
 
@@ -451,7 +603,10 @@ impl<'a> Emitter<'a> {
         };
         let contract = nexa_runtime::ResourceContract::from_resources(&self.mir.resources);
         let ret_ty = self.llvm_ty(&main.ret_ty);
-        self.out.push_str("define i32 @main() {\nentry:\n");
+        self.out
+            .push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n");
+        self.out
+            .push_str("  call void @nexa_set_args(i32 %argc, ptr %argv)\n");
         let _ = writeln!(
             self.out,
             "  call void @nexa_runtime_init(i64 {}, i64 {}, i64 {})",
@@ -502,6 +657,7 @@ impl<'a> Emitter<'a> {
             "true",
             "false",
             "NX0705: recv on a closed, empty channel",
+            "index out of bounds: index %lld, length %lld",
         ] {
             self.string_global(fmt);
         }
@@ -622,15 +778,40 @@ impl<'a> Emitter<'a> {
             | Ty::FnPointer { .. }
             | Ty::Fn { .. }
             | Ty::TaskHandle(_) => (8, 8),
-            Ty::Named { name, .. } if name == "Channel" => (8, 8),
+            Ty::Named { name, .. } if name == "Channel" || name == "Vector" => (8, 8),
+            Ty::Named { .. } if self.enum_variants(ty).is_some() => (self.enum_size(ty), 8),
+            Ty::Tuple(items) => {
+                let mut offset = 0usize;
+                let mut align = 1usize;
+                for item in items {
+                    let (size, item_align) = self.layout(item)?;
+                    offset = offset.div_ceil(item_align) * item_align + size;
+                    align = align.max(item_align);
+                }
+                (offset.div_ceil(align) * align, align)
+            }
+            Ty::Range(inner) => {
+                let (size, align) = self.layout(inner)?;
+                let total = (size.div_ceil(align) * align) + size;
+                (total.div_ceil(align) * align, align)
+            }
             Ty::Array { element, len } => {
                 let (elem_size, elem_align) = self.layout(element)?;
                 (elem_size * usize::try_from((*len)?).ok()?, elem_align)
             }
             Ty::Named { name, args } if args.is_empty() => {
-                let TypeDef::Struct { fields, opaque, .. } = self.mir.type_defs.get(name)? else {
+                let TypeDef::Struct {
+                    fields,
+                    generics,
+                    opaque,
+                    ..
+                } = self.mir.type_defs.get(name)?
+                else {
                     return None;
                 };
+                if !generics.is_empty() {
+                    return None;
+                }
                 if *opaque {
                     return None;
                 }
@@ -680,9 +861,15 @@ impl<'a> Emitter<'a> {
     }
 
     fn abi_class(&self, ty: &Ty) -> AbiClass {
-        let Ty::Named { .. } = ty else {
+        let Ty::Named { name, args } = ty else {
             return AbiClass::Direct;
         };
+        // Only plain structs cross the C ABI; enums/Option/Result/
+        // Vector are rejected semantically in extern signatures.
+        if !args.is_empty() || !matches!(self.mir.type_defs.get(name), Some(TypeDef::Struct { .. }))
+        {
+            return AbiClass::Direct;
+        }
         let Some((size, _)) = self.layout(ty) else {
             return AbiClass::Direct;
         };
@@ -721,6 +908,126 @@ impl<'a> Emitter<'a> {
             }
         }
         AbiClass::Coerced(parts)
+    }
+
+    /// Variant field types of an enum/`Option`/`Result` type with
+    /// generic arguments substituted, or `None` if `ty` is not a
+    /// (non-generic) enum type.
+    fn enum_variants(&self, ty: &Ty) -> Option<Vec<Vec<Ty>>> {
+        let Ty::Named { name, args } = ty else {
+            return None;
+        };
+        match name.as_str() {
+            "Option" => Some(vec![
+                vec![args.first().cloned().unwrap_or(Ty::Unknown)],
+                Vec::new(),
+            ]),
+            "Result" => Some(vec![
+                vec![args.first().cloned().unwrap_or(Ty::Unknown)],
+                vec![args.get(1).cloned().unwrap_or(Ty::Unknown)],
+            ]),
+            _ => {
+                let TypeDef::Enum { variants, generics } = self.mir.type_defs.get(name)? else {
+                    return None;
+                };
+                if !generics.is_empty() {
+                    return None;
+                }
+                Some(
+                    variants
+                        .iter()
+                        .map(|(_, info)| match info {
+                            nexa_semantic::VariantInfo::Unit => Vec::new(),
+                            nexa_semantic::VariantInfo::Tuple(tys) => tys.clone(),
+                            nexa_semantic::VariantInfo::Struct(fields) => {
+                                fields.iter().map(|(_, ty)| ty.clone()).collect()
+                            }
+                        })
+                        .collect(),
+                )
+            }
+        }
+    }
+
+    /// Byte offsets of variant fields inside the enum payload (which
+    /// starts 8 bytes into the value, after the tag), plus the total
+    /// payload size. Field alignment is natural, capped at 8.
+    fn payload_layout(&self, fields: &[Ty]) -> (Vec<usize>, usize) {
+        let mut offsets = Vec::new();
+        let mut offset = 0usize;
+        for field in fields {
+            let (size, align) = self.layout(field).unwrap_or((8, 8));
+            let align = align.clamp(1, 8);
+            offset = offset.div_ceil(align) * align;
+            offsets.push(offset);
+            offset += size;
+        }
+        (offsets, offset.div_ceil(8) * 8)
+    }
+
+    /// Total size of an enum value: 8-byte tag plus payload slots.
+    fn enum_size(&self, ty: &Ty) -> usize {
+        let payload = self.enum_variants(ty).map_or(0, |variants| {
+            variants
+                .iter()
+                .map(|fields| self.payload_layout(fields).1)
+                .max()
+                .unwrap_or(0)
+        });
+        8 + payload
+    }
+
+    /// Build an enum/`Option`/`Result` value in a stack slot and load
+    /// it. `tag` is an LLVM i64 value text; `fields` are the payload
+    /// values laid out as in variant `variant` (for dynamic tags the
+    /// caller passes the widest variant's layout).
+    fn build_enum(
+        &mut self,
+        enum_ty: &Ty,
+        tag: &str,
+        variant: usize,
+        fields: &[(Ty, String)],
+    ) -> String {
+        let llvm = self.llvm_ty(enum_ty);
+        let slot = self.fresh();
+        self.line(format!("  {slot} = alloca {llvm}, align 8"));
+        self.line(format!("  store i64 {tag}, ptr {slot}"));
+        let variants = self.enum_variants(enum_ty).unwrap_or_default();
+        let layout_fields: Vec<Ty> = variants.get(variant).cloned().unwrap_or_default();
+        let (offsets, _) = self.payload_layout(&layout_fields);
+        for (index, (field_ty, value)) in fields.iter().enumerate() {
+            if *field_ty == Ty::Unit {
+                continue;
+            }
+            let offset = 8 + offsets.get(index).copied().unwrap_or(0);
+            let addr = self.byte_offset(&slot, offset);
+            let field_llvm = self.llvm_ty(field_ty);
+            self.line(format!("  store {field_llvm} {value}, ptr {addr}, align 1"));
+        }
+        let loaded = self.fresh();
+        self.line(format!("  {loaded} = load {llvm}, ptr {slot}"));
+        loaded
+    }
+
+    /// Emit a bounds check that panics with the VM's message.
+    fn emit_bounds_check(&mut self, index64: &str, len64: &str) {
+        let cmp = self.fresh();
+        self.line(format!("  {cmp} = icmp ult i64 {index64}, {len64}"));
+        let id = self.tmp;
+        self.tmp += 1;
+        self.line(format!(
+            "  br i1 {cmp}, label %bounds_ok{id}, label %bounds_oob{id}"
+        ));
+        self.line(format!("bounds_oob{id}:"));
+        let buffer = self.fresh();
+        self.line(format!("  {buffer} = alloca [128 x i8], align 8"));
+        let fmt = self.string_global("index out of bounds: index %lld, length %lld");
+        self.line(format!(
+            "  call i32 (ptr, i64, ptr, ...) @snprintf(ptr {buffer}, i64 128, ptr {fmt}, i64 {index64}, i64 {len64})"
+        ));
+        self.line(format!("  call void @nexa_panic(ptr {buffer})"));
+        self.line("  unreachable".to_owned());
+        self.line(format!("bounds_ok{id}:"));
     }
 
     /// Store a value into a fresh stack slot; returns the slot pointer.
@@ -768,10 +1075,33 @@ impl<'a> Emitter<'a> {
             Ty::Named { name, args } => {
                 if name == "Channel" {
                     "ptr".to_owned()
-                } else if args.is_empty() && self.mir.type_defs.contains_key(name) {
+                } else if name == "Vector" {
+                    match args.first() {
+                        Some(Ty::Int(int)) if *int == nexa_semantic::IntTy::I64 => "ptr".to_owned(),
+                        Some(Ty::Str) => "ptr".to_owned(),
+                        _ => {
+                            self.unsupported(
+                                &format!("type {ty} (only Vector<i64> and Vector<String> are supported natively)"),
+                                Span::new(0, 0),
+                            );
+                            "ptr".to_owned()
+                        }
+                    }
+                } else if self.enum_variants(ty).is_some() {
+                    let slots = (self.enum_size(ty) - 8) / 8;
+                    format!("{{ i64, [{slots} x i64] }}")
+                } else if args.is_empty()
+                    && matches!(
+                        self.mir.type_defs.get(name),
+                        Some(TypeDef::Struct { generics, .. }) if generics.is_empty()
+                    )
+                {
                     format!("%struct.{}", sanitize(name))
                 } else {
-                    self.unsupported(&format!("type {ty}"), Span::new(0, 0));
+                    self.unsupported(
+                        &format!("type {ty} (generics have no monomorphization yet)"),
+                        Span::new(0, 0),
+                    );
                     "i64".to_owned()
                 }
             }
@@ -879,14 +1209,28 @@ impl<'a> Emitter<'a> {
         }
         let addr = self.place_addr(place);
         let ty = self.llvm_ty(&place.ty);
-        self.line(format!("  store {ty} {value}, ptr {addr}"));
+        // A Unit constant stored into a non-Unit return place (the
+        // fall-through path of a function that returns explicitly on
+        // every real path) arrives as `0`, which LLVM only accepts
+        // for integer types.
+        let value = if value == "0" && !ty.starts_with('i') {
+            "zeroinitializer"
+        } else {
+            value
+        };
+        // align 1: enum payload fields can be under-aligned by design.
+        self.line(format!("  store {ty} {value}, ptr {addr}, align 1"));
     }
 
     /// Address (ptr value) of a place.
+    #[allow(clippy::too_many_lines)]
     fn place_addr(&mut self, place: &Place) -> String {
         let body = self.body.expect("emitting a function");
         let mut addr = format!("%local{}", place.local.0);
         let mut current_ty = body.local_ty(place.local).clone();
+        // Set by a Downcast projection; the next Field projection is a
+        // variant payload field at a byte offset, not a struct field.
+        let mut downcast: Option<(Ty, usize)> = None;
         for projection in &place.projections {
             match projection {
                 Projection::Deref => {
@@ -899,6 +1243,15 @@ impl<'a> Emitter<'a> {
                     };
                 }
                 Projection::Field { index, ty, .. } => {
+                    if let Some((enum_ty, variant)) = downcast.take() {
+                        let variants = self.enum_variants(&enum_ty).unwrap_or_default();
+                        let fields = variants.get(variant).cloned().unwrap_or_default();
+                        let (offsets, _) = self.payload_layout(&fields);
+                        let offset = 8 + offsets.get(*index).copied().unwrap_or(0);
+                        addr = self.byte_offset(&addr, offset);
+                        current_ty = ty.clone();
+                        continue;
+                    }
                     // Field through a pointer/reference: load it first.
                     if let Ty::Reference { inner, .. } | Ty::Pointer { inner, .. } = &current_ty {
                         let loaded = self.fresh();
@@ -917,36 +1270,57 @@ impl<'a> Emitter<'a> {
                 Projection::Index(index_operand) => {
                     let index = self.operand(index_operand);
                     let index64 = self.cast_int(&index, index_operand.ty(), 64);
-                    match &current_ty {
-                        Ty::Pointer { inner, .. } | Ty::Reference { inner, .. } => {
+                    // Index through a reference: load the referent address.
+                    if let Ty::Reference { inner, .. } = &current_ty {
+                        let loaded = self.fresh();
+                        self.line(format!("  {loaded} = load ptr, ptr {addr}"));
+                        addr = loaded;
+                        current_ty = (**inner).clone();
+                    }
+                    match current_ty.clone() {
+                        Ty::Pointer { inner, .. } => {
                             let loaded = self.fresh();
                             self.line(format!("  {loaded} = load ptr, ptr {addr}"));
-                            let elem_ty = self.llvm_ty(inner);
+                            let elem_ty = self.llvm_ty(&inner);
                             let gep = self.fresh();
                             self.line(format!(
                                 "  {gep} = getelementptr inbounds {elem_ty}, ptr {loaded}, i64 {index64}"
                             ));
                             addr = gep;
-                            current_ty = (**inner).clone();
+                            current_ty = (*inner).clone();
                         }
-                        Ty::Array { element, .. } => {
+                        Ty::Array { element, len } => {
+                            self.emit_bounds_check(&index64, &len.unwrap_or(0).to_string());
                             let array_ty = self.llvm_ty(&current_ty);
                             let gep = self.fresh();
                             self.line(format!(
                                 "  {gep} = getelementptr inbounds {array_ty}, ptr {addr}, i64 0, i64 {index64}"
                             ));
                             addr = gep;
-                            current_ty = (**element).clone();
+                            current_ty = (*element).clone();
                         }
-                        Ty::Str => {
-                            // Byte index into a C string.
-                            let loaded = self.fresh();
-                            self.line(format!("  {loaded} = load ptr, ptr {addr}"));
+                        Ty::Named { name, args } if name == "Vector" => {
+                            let vector = self.fresh();
+                            self.line(format!("  {vector} = load ptr, ptr {addr}"));
+                            let len = self.fresh();
+                            self.line(format!("  {len} = call i64 @nexa_vec_len(ptr {vector})"));
+                            self.emit_bounds_check(&index64, &len);
+                            let data = self.fresh();
+                            self.line(format!("  {data} = call ptr @nexa_vec_data(ptr {vector})"));
+                            let element = args.first().cloned().unwrap_or(Ty::Unknown);
+                            let elem_ty = self.llvm_ty(&element);
                             let gep = self.fresh();
                             self.line(format!(
-                                "  {gep} = getelementptr inbounds i8, ptr {loaded}, i64 {index64}"
+                                "  {gep} = getelementptr inbounds {elem_ty}, ptr {data}, i64 {index64}"
                             ));
                             addr = gep;
+                            current_ty = element;
+                        }
+                        Ty::Str => {
+                            // String indexing is a value operation
+                            // (char by scalar index), handled in
+                            // `operand`; it has no address.
+                            self.unsupported("string index as a place", place.span);
                             current_ty = Ty::Char;
                         }
                         other => {
@@ -954,12 +1328,50 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 }
-                Projection::Downcast { .. } => {
-                    self.unsupported("enum/Option/Result layout", place.span);
+                Projection::Downcast { index, .. } => {
+                    downcast = Some((current_ty.clone(), *index));
                 }
             }
         }
         addr
+    }
+
+    /// If `place` is `string[index]`, return the base place and index.
+    fn string_index_parts(&self, place: &Place) -> Option<(Place, Operand)> {
+        let (last, rest) = place.projections.split_last()?;
+        let Projection::Index(index) = last else {
+            return None;
+        };
+        let body = self.body?;
+        let mut current_ty = body.local_ty(place.local).clone();
+        for projection in rest {
+            current_ty = match projection {
+                Projection::Field { ty, .. } => ty.clone(),
+                Projection::Deref => match current_ty {
+                    Ty::Reference { inner, .. } | Ty::Pointer { inner, .. } => *inner,
+                    other => other,
+                },
+                Projection::Index(_) => match current_ty {
+                    Ty::Array { element, .. } => *element,
+                    Ty::Named { args, .. } => args.first().cloned().unwrap_or(Ty::Unknown),
+                    Ty::Str => Ty::Char,
+                    other => other,
+                },
+                Projection::Downcast { .. } => current_ty,
+            };
+        }
+        if current_ty != Ty::Str {
+            return None;
+        }
+        Some((
+            Place {
+                local: place.local,
+                projections: rest.to_vec(),
+                ty: Ty::Str,
+                span: place.span,
+            },
+            index.clone(),
+        ))
     }
 
     fn operand(&mut self, operand: &Operand) -> String {
@@ -968,10 +1380,22 @@ impl<'a> Emitter<'a> {
                 if place.ty == Ty::Unit {
                     return "0".to_owned();
                 }
+                if let Some((base, index_operand)) = self.string_index_parts(place) {
+                    let text = self.operand(&Operand::Copy(base));
+                    let index = self.operand(&index_operand);
+                    let index64 = self.cast_int(&index, index_operand.ty(), 64);
+                    let codepoint = self.fresh();
+                    self.line(format!(
+                        "  {codepoint} = call i64 @nexa_str_index(ptr {text}, i64 {index64})"
+                    ));
+                    let out = self.fresh();
+                    self.line(format!("  {out} = trunc i64 {codepoint} to i32"));
+                    return out;
+                }
                 let addr = self.place_addr(place);
                 let ty = self.llvm_ty(&place.ty);
                 let loaded = self.fresh();
-                self.line(format!("  {loaded} = load {ty}, ptr {addr}"));
+                self.line(format!("  {loaded} = load {ty}, ptr {addr}, align 1"));
                 loaded
             }
             Operand::Constant(constant, ty) => self.constant(constant, ty),
@@ -1075,6 +1499,7 @@ impl<'a> Emitter<'a> {
         out
     }
 
+    #[allow(clippy::too_many_lines)]
     fn rvalue(&mut self, rvalue: &Rvalue, expected: &Ty, span: Span) -> String {
         match rvalue {
             Rvalue::Use(operand) => self.operand(operand),
@@ -1082,20 +1507,47 @@ impl<'a> Emitter<'a> {
             Rvalue::Unary(op, operand) => self.unary(*op, operand, span),
             Rvalue::Borrow { place, .. } => self.place_addr(place),
             Rvalue::Aggregate(kind, fields) => {
-                match kind {
-                    AggregateKind::Struct { .. }
-                    | AggregateKind::Array
-                    | AggregateKind::Tuple
-                    | AggregateKind::Range { .. } => {}
-                    AggregateKind::Variant { .. } => {
-                        self.unsupported("enum/Option/Result layout", span);
+                if let AggregateKind::Variant { index, .. } = kind {
+                    let values: Vec<(Ty, String)> = fields
+                        .iter()
+                        .map(|field| (field.ty().clone(), self.operand(field)))
+                        .collect();
+                    return self.build_enum(expected, &index.to_string(), *index, &values);
+                }
+                if matches!(kind, AggregateKind::Array)
+                    && matches!(expected, Ty::Named { name, .. } if name == "Vector")
+                {
+                    // Vector literal: build a runtime vector.
+                    let vector = self.fresh();
+                    self.line(format!("  {vector} = call ptr @nexa_vec_new()"));
+                    for field in fields {
+                        let value = self.operand(field);
+                        match field.ty() {
+                            Ty::Int(int) if *int == nexa_semantic::IntTy::I64 => {
+                                self.line(format!(
+                                    "  call void @nexa_vec_push_i64(ptr {vector}, i64 {value})"
+                                ));
+                            }
+                            Ty::Str => {
+                                self.line(format!(
+                                    "  call void @nexa_vec_push_str(ptr {vector}, ptr {value})"
+                                ));
+                            }
+                            other => {
+                                self.unsupported(&format!("Vector literal of {other}"), span);
+                            }
+                        }
                     }
+                    return vector;
                 }
                 let agg_ty = self.llvm_ty(expected);
                 let mut current = "undef".to_owned();
                 for (index, field) in fields.iter().enumerate() {
                     let value = self.operand(field);
                     let field_ty = self.llvm_ty(field.ty());
+                    if field_ty == "void" {
+                        continue;
+                    }
                     let next = self.fresh();
                     self.line(format!(
                         "  {next} = insertvalue {agg_ty} {current}, {field_ty} {value}, {index}"
@@ -1111,20 +1563,39 @@ impl<'a> Emitter<'a> {
             Rvalue::Len(place) => match &place.ty {
                 Ty::Array { len, .. } => len.unwrap_or(0).to_string(),
                 Ty::Str => {
-                    // strlen via printf-family declaration would need a
-                    // declare; emit a call to strlen declared on demand is
-                    // not possible mid-function, so this is unsupported.
-                    self.unsupported("String length / iteration", span);
-                    "0".to_owned()
+                    let addr = self.place_addr(place);
+                    let text = self.fresh();
+                    self.line(format!("  {text} = load ptr, ptr {addr}"));
+                    let len = self.fresh();
+                    self.line(format!("  {len} = call i64 @nexa_str_len(ptr {text})"));
+                    len
+                }
+                Ty::Named { name, .. } if name == "Vector" => {
+                    let addr = self.place_addr(place);
+                    let vector = self.fresh();
+                    self.line(format!("  {vector} = load ptr, ptr {addr}"));
+                    let len = self.fresh();
+                    self.line(format!("  {len} = call i64 @nexa_vec_len(ptr {vector})"));
+                    len
                 }
                 other => {
                     self.unsupported(&format!("length of {other}"), span);
                     "0".to_owned()
                 }
             },
-            Rvalue::Discriminant(_) => {
-                self.unsupported("enum/Option/Result layout", span);
-                "0".to_owned()
+            Rvalue::Discriminant(place) => {
+                let addr = self.place_addr(place);
+                if place.ty == Ty::Bool {
+                    let byte = self.fresh();
+                    self.line(format!("  {byte} = load i8, ptr {addr}"));
+                    let out = self.fresh();
+                    self.line(format!("  {out} = zext i8 {byte} to i64"));
+                    out
+                } else {
+                    let tag = self.fresh();
+                    self.line(format!("  {tag} = load i64, ptr {addr}"));
+                    tag
+                }
             }
             Rvalue::IterElement { collection, index } => {
                 let mut place = collection.clone();
@@ -1185,6 +1656,15 @@ impl<'a> Emitter<'a> {
                     "fptoui"
                 }
             }
+            (Ty::Int(_), Ty::Char) => {
+                let from_bits = int_bits(&from);
+                match 32u32.cmp(&from_bits) {
+                    std::cmp::Ordering::Greater => "zext",
+                    std::cmp::Ordering::Less => "trunc",
+                    std::cmp::Ordering::Equal => return value,
+                }
+            }
+            (Ty::Char | Ty::Bool, Ty::Float(_)) => "uitofp",
             (Ty::Float(FloatTy::F32), Ty::Float(FloatTy::F64)) => "fpext",
             (Ty::Float(FloatTy::F64), Ty::Float(FloatTy::F32)) => "fptrunc",
             (Ty::Pointer { .. } | Ty::Reference { .. } | Ty::FnPointer { .. }, Ty::Int(_)) => {
@@ -1236,12 +1716,49 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn binary(&mut self, op: BinaryOp, lhs: &Operand, rhs: &Operand, span: Span) -> String {
         let lhs_ty = lhs.ty().clone();
         let rhs_ty = rhs.ty().clone();
         // Pointer arithmetic / difference.
         if lhs_ty.is_pointer() || rhs_ty.is_pointer() {
             return self.pointer_binary(op, lhs, rhs, span);
+        }
+        if lhs_ty == Ty::Str {
+            return self.string_binary(op, lhs, rhs, span);
+        }
+        if matches!(
+            lhs_ty,
+            Ty::Named { .. } | Ty::Tuple(_) | Ty::Array { .. } | Ty::Range(_)
+        ) && !matches!(
+            &lhs_ty,
+            Ty::Named { name, .. } if name == "Channel"
+        ) {
+            self.unsupported(
+                &format!("equality/comparison of aggregate type {lhs_ty}"),
+                span,
+            );
+            return "0".to_owned();
+        }
+        if matches!(
+            lhs_ty,
+            Ty::Reference { .. } | Ty::Fn { .. } | Ty::FnPointer { .. } | Ty::TaskHandle(_)
+        ) {
+            let left = self.operand(lhs);
+            let right = self.operand(rhs);
+            let pred = match op {
+                BinaryOp::Eq => "eq",
+                BinaryOp::NotEq => "ne",
+                _ => {
+                    self.unsupported("ordering comparison of references", span);
+                    return "0".to_owned();
+                }
+            };
+            let cmp = self.fresh();
+            self.line(format!("  {cmp} = icmp {pred} ptr {left}, {right}"));
+            let out = self.fresh();
+            self.line(format!("  {out} = zext i1 {cmp} to i8"));
+            return out;
         }
         let left = self.operand(lhs);
         let right = self.operand(rhs);
@@ -1334,6 +1851,56 @@ impl<'a> Emitter<'a> {
         out
     }
 
+    fn string_binary(&mut self, op: BinaryOp, lhs: &Operand, rhs: &Operand, span: Span) -> String {
+        let left = self.operand(lhs);
+        let right = self.operand(rhs);
+        match op {
+            BinaryOp::Add => {
+                let out = self.fresh();
+                self.line(format!(
+                    "  {out} = call ptr @nexa_str_concat(ptr {left}, ptr {right})"
+                ));
+                out
+            }
+            BinaryOp::Eq | BinaryOp::NotEq => {
+                let equal = self.fresh();
+                self.line(format!(
+                    "  {equal} = call i32 @nexa_str_eq(ptr {left}, ptr {right})"
+                ));
+                let byte = self.fresh();
+                self.line(format!("  {byte} = trunc i32 {equal} to i8"));
+                if op == BinaryOp::Eq {
+                    byte
+                } else {
+                    let out = self.fresh();
+                    self.line(format!("  {out} = xor i8 {byte}, 1"));
+                    out
+                }
+            }
+            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                let compared = self.fresh();
+                self.line(format!(
+                    "  {compared} = call i32 @nexa_str_cmp(ptr {left}, ptr {right})"
+                ));
+                let pred = match op {
+                    BinaryOp::Lt => "slt",
+                    BinaryOp::LtEq => "sle",
+                    BinaryOp::Gt => "sgt",
+                    _ => "sge",
+                };
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp {pred} i32 {compared}, 0"));
+                let out = self.fresh();
+                self.line(format!("  {out} = zext i1 {cmp} to i8"));
+                out
+            }
+            _ => {
+                self.unsupported("this operator on String", span);
+                "0".to_owned()
+            }
+        }
+    }
+
     fn pointer_binary(&mut self, op: BinaryOp, lhs: &Operand, rhs: &Operand, span: Span) -> String {
         match op {
             BinaryOp::Add | BinaryOp::Sub if lhs.ty().is_pointer() && rhs.ty().is_integer() => {
@@ -1421,6 +1988,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn terminator(&mut self, body: &'a Body, terminator: &Terminator) {
         match terminator {
             Terminator::Goto(target) => {
@@ -1460,9 +2028,15 @@ impl<'a> Emitter<'a> {
                 span,
             } => {
                 self.call(func, args, destination, *span);
-                match target {
-                    Some(target) => self.line(format!("  br label %bb{}", target.0)),
-                    None => self.line("  unreachable".to_owned()),
+                if self.diverged {
+                    self.diverged = false;
+                } else {
+                    match target {
+                        Some(target) => {
+                            self.line(format!("  br label %bb{}", target.0));
+                        }
+                        None => self.line("  unreachable".to_owned()),
+                    }
                 }
             }
             Terminator::Return => {
@@ -1796,6 +2370,10 @@ impl<'a> Emitter<'a> {
                     self.runtime_builtin(name, args, destination, span);
                     return;
                 }
+                name if nexa_semantic::intrinsics::lookup(name).is_some() => {
+                    self.intrinsic_call(name, args, destination, span);
+                    return;
+                }
                 "is_null" => {
                     if let Some(arg) = args.first() {
                         let value = self.operand(arg);
@@ -1879,6 +2457,470 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Pointer argument for an intrinsic: `&String`/`&Vector` arguments
+    /// arrive as a pointer to the slot, so load through it; owned
+    /// `String`/`Vector` arguments are already pointers.
+    fn intrinsic_ptr_arg(&mut self, arg: &Operand) -> String {
+        let value = self.operand(arg);
+        if matches!(arg.ty(), Ty::Reference { .. }) {
+            let loaded = self.fresh();
+            self.line(format!("  {loaded} = load ptr, ptr {value}"));
+            loaded
+        } else {
+            value
+        }
+    }
+
+    fn intrinsic_i64_arg(&mut self, arg: &Operand) -> String {
+        let value = self.operand(arg);
+        self.cast_int(&value, arg.ty(), 64)
+    }
+
+    fn store_bool_i32(&mut self, destination: &Place, value: &str) {
+        let byte = self.fresh();
+        self.line(format!("  {byte} = trunc i32 {value} to i8"));
+        self.store_place(destination, &byte);
+    }
+
+    /// Error-string slot for fallible runtime calls: returns the slot
+    /// pointer; the runtime stores a heap error string there on failure.
+    fn error_slot(&mut self) -> String {
+        let slot = self.fresh();
+        self.line(format!("  {slot} = alloca ptr, align 8"));
+        self.line(format!("  store ptr null, ptr {slot}"));
+        slot
+    }
+
+    fn load_error(&mut self, slot: &str) -> String {
+        let error = self.fresh();
+        self.line(format!("  {error} = load ptr, ptr {slot}"));
+        error
+    }
+
+    /// Build a `Result` value from a success flag: tag 0 with the
+    /// payload, or tag 1 with the error string. `payload` is laid out
+    /// as the wider of the two variants (see `build_enum`).
+    fn build_result(
+        &mut self,
+        destination: &Place,
+        ok_cmp: &str,
+        payload_ty: &Ty,
+        payload: &str,
+        error: &str,
+        variant: usize,
+    ) {
+        let tag = self.fresh();
+        self.line(format!("  {tag} = select i1 {ok_cmp}, i64 0, i64 1"));
+        // Payload slot holds either the Ok payload or the error
+        // pointer, both as i64 bits.
+        let payload_bits = if *payload_ty == Ty::Str {
+            let bits = self.fresh();
+            self.line(format!("  {bits} = ptrtoint ptr {payload} to i64"));
+            bits
+        } else if *payload_ty == Ty::Unit {
+            "0".to_owned()
+        } else {
+            payload.to_owned()
+        };
+        let error_bits = self.fresh();
+        self.line(format!("  {error_bits} = ptrtoint ptr {error} to i64"));
+        let selected = self.fresh();
+        self.line(format!(
+            "  {selected} = select i1 {ok_cmp}, i64 {payload_bits}, i64 {error_bits}"
+        ));
+        let value = self.build_enum(
+            &destination.ty.clone(),
+            &tag,
+            variant,
+            &[(Ty::Int(nexa_semantic::IntTy::I64), selected)],
+        );
+        self.store_place(destination, &value);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn intrinsic_call(&mut self, name: &str, args: &[Operand], destination: &Place, span: Span) {
+        let ptr_arg = |emitter: &mut Self, index: usize| -> String {
+            args.get(index)
+                .map_or_else(|| "null".to_owned(), |arg| emitter.intrinsic_ptr_arg(arg))
+        };
+        let i64_arg = |emitter: &mut Self, index: usize| -> String {
+            args.get(index)
+                .map_or_else(|| "0".to_owned(), |arg| emitter.intrinsic_i64_arg(arg))
+        };
+        match name {
+            "__nexa_sleep_ms" => self.runtime_builtin("sleep_ms", args, destination, span),
+            "__nexa_yield_now" => self.runtime_builtin("yield_now", args, destination, span),
+            "__nexa_panic_str" => {
+                let message = ptr_arg(self, 0);
+                self.line(format!("  call void @nexa_panic(ptr {message})"));
+                self.line("  unreachable".to_owned());
+                self.diverged = true;
+            }
+            // ptr -> ptr
+            "__nexa_str_trim" | "__nexa_str_upper" | "__nexa_str_lower" | "__nexa_vec_get_str"
+            | "__nexa_vec_pop_str" => {
+                let runtime = match name {
+                    "__nexa_str_trim" => "nexa_str_trim",
+                    "__nexa_str_upper" => "nexa_str_upper",
+                    "__nexa_str_lower" => "nexa_str_lower",
+                    "__nexa_vec_get_str" => "nexa_vec_get_str",
+                    _ => "nexa_vec_pop_str",
+                };
+                let first = ptr_arg(self, 0);
+                let call = if name == "__nexa_vec_get_str" {
+                    let index = i64_arg(self, 1);
+                    format!("call ptr @{runtime}(ptr {first}, i64 {index})")
+                } else {
+                    format!("call ptr @{runtime}(ptr {first})")
+                };
+                let out = self.fresh();
+                self.line(format!("  {out} = {call}"));
+                self.store_place(destination, &out);
+            }
+            "__nexa_str_concat" | "__nexa_str_split" => {
+                let runtime = if name == "__nexa_str_concat" {
+                    "nexa_str_concat"
+                } else {
+                    "nexa_str_split"
+                };
+                let left = ptr_arg(self, 0);
+                let right = ptr_arg(self, 1);
+                let out = self.fresh();
+                self.line(format!(
+                    "  {out} = call ptr @{runtime}(ptr {left}, ptr {right})"
+                ));
+                self.store_place(destination, &out);
+            }
+            "__nexa_str_substr" => {
+                let text = ptr_arg(self, 0);
+                let start = i64_arg(self, 1);
+                let len = i64_arg(self, 2);
+                let out = self.fresh();
+                self.line(format!(
+                    "  {out} = call ptr @nexa_str_substr(ptr {text}, i64 {start}, i64 {len})"
+                ));
+                self.store_place(destination, &out);
+            }
+            "__nexa_int_to_string" | "__nexa_arg" => {
+                let runtime = if name == "__nexa_arg" {
+                    "nexa_arg"
+                } else {
+                    "nexa_int_to_string"
+                };
+                let value = i64_arg(self, 0);
+                let out = self.fresh();
+                self.line(format!("  {out} = call ptr @{runtime}(i64 {value})"));
+                self.store_place(destination, &out);
+            }
+            "__nexa_float_to_string" => {
+                let value = args
+                    .first()
+                    .map_or_else(|| "0.0".to_owned(), |arg| self.operand(arg));
+                let out = self.fresh();
+                self.line(format!(
+                    "  {out} = call ptr @nexa_float_to_string(double {value})"
+                ));
+                self.store_place(destination, &out);
+            }
+            "__nexa_read_line" => {
+                let out = self.fresh();
+                self.line(format!("  {out} = call ptr @nexa_read_line()"));
+                self.store_place(destination, &out);
+            }
+            "__nexa_vec_new_i64" | "__nexa_vec_new_str" => {
+                let out = self.fresh();
+                self.line(format!("  {out} = call ptr @nexa_vec_new()"));
+                self.store_place(destination, &out);
+            }
+            // ptr,ptr -> i32 bool
+            "__nexa_str_eq"
+            | "__nexa_str_contains"
+            | "__nexa_str_starts_with"
+            | "__nexa_str_ends_with" => {
+                let runtime = match name {
+                    "__nexa_str_eq" => "nexa_str_eq",
+                    "__nexa_str_contains" => "nexa_str_contains",
+                    "__nexa_str_starts_with" => "nexa_str_starts_with",
+                    _ => "nexa_str_ends_with",
+                };
+                let left = ptr_arg(self, 0);
+                let right = ptr_arg(self, 1);
+                let out = self.fresh();
+                self.line(format!(
+                    "  {out} = call i32 @{runtime}(ptr {left}, ptr {right})"
+                ));
+                self.store_bool_i32(destination, &out);
+            }
+            "__nexa_fs_exists" => {
+                let path = ptr_arg(self, 0);
+                let out = self.fresh();
+                self.line(format!("  {out} = call i32 @nexa_fs_exists(ptr {path})"));
+                self.store_bool_i32(destination, &out);
+            }
+            "__nexa_tcp_close" => {
+                let handle = i64_arg(self, 0);
+                let out = self.fresh();
+                self.line(format!("  {out} = call i32 @nexa_tcp_close(i64 {handle})"));
+                self.store_bool_i32(destination, &out);
+            }
+            // -> i64
+            "__nexa_str_len" | "__nexa_vec_len_i64" | "__nexa_vec_len_str"
+            | "__nexa_vec_pop_i64" => {
+                let runtime = match name {
+                    "__nexa_str_len" => "nexa_str_len",
+                    "__nexa_vec_pop_i64" => "nexa_vec_pop_i64",
+                    _ => "nexa_vec_len",
+                };
+                let first = ptr_arg(self, 0);
+                let out = self.fresh();
+                self.line(format!("  {out} = call i64 @{runtime}(ptr {first})"));
+                self.store_place(destination, &out);
+            }
+            "__nexa_str_char_at" | "__nexa_vec_get_i64" => {
+                let runtime = if name == "__nexa_str_char_at" {
+                    "nexa_str_char_at"
+                } else {
+                    "nexa_vec_get_i64"
+                };
+                let first = ptr_arg(self, 0);
+                let index = i64_arg(self, 1);
+                let out = self.fresh();
+                self.line(format!(
+                    "  {out} = call i64 @{runtime}(ptr {first}, i64 {index})"
+                ));
+                self.store_place(destination, &out);
+            }
+            "__nexa_arg_count" | "__nexa_now_ms" => {
+                let runtime = if name == "__nexa_arg_count" {
+                    "nexa_arg_count"
+                } else {
+                    "nexa_now_ms"
+                };
+                let out = self.fresh();
+                self.line(format!("  {out} = call i64 @{runtime}()"));
+                self.store_place(destination, &out);
+            }
+            "__nexa_tcp_local_port" => {
+                let handle = i64_arg(self, 0);
+                let out = self.fresh();
+                self.line(format!(
+                    "  {out} = call i64 @nexa_tcp_local_port(i64 {handle})"
+                ));
+                self.store_place(destination, &out);
+            }
+            // void
+            "__nexa_vec_push_i64" | "__nexa_vec_set_i64" => {
+                let vector = ptr_arg(self, 0);
+                if name == "__nexa_vec_push_i64" {
+                    let value = i64_arg(self, 1);
+                    self.line(format!(
+                        "  call void @nexa_vec_push_i64(ptr {vector}, i64 {value})"
+                    ));
+                } else {
+                    let index = i64_arg(self, 1);
+                    let value = i64_arg(self, 2);
+                    self.line(format!(
+                        "  call void @nexa_vec_set_i64(ptr {vector}, i64 {index}, i64 {value})"
+                    ));
+                }
+            }
+            "__nexa_vec_push_str" | "__nexa_vec_set_str" => {
+                let vector = ptr_arg(self, 0);
+                if name == "__nexa_vec_push_str" {
+                    let value = ptr_arg(self, 1);
+                    self.line(format!(
+                        "  call void @nexa_vec_push_str(ptr {vector}, ptr {value})"
+                    ));
+                } else {
+                    let index = i64_arg(self, 1);
+                    let value = ptr_arg(self, 2);
+                    self.line(format!(
+                        "  call void @nexa_vec_set_str(ptr {vector}, i64 {index}, ptr {value})"
+                    ));
+                }
+            }
+            "__nexa_vec_sort_i64" => {
+                let vector = ptr_arg(self, 0);
+                self.line(format!("  call void @nexa_vec_sort_i64(ptr {vector})"));
+            }
+            "__nexa_print_str" | "__nexa_eprint_str" => {
+                let runtime = if name == "__nexa_print_str" {
+                    "nexa_print_str"
+                } else {
+                    "nexa_eprint_str"
+                };
+                let text = ptr_arg(self, 0);
+                self.line(format!("  call void @{runtime}(ptr {text})"));
+            }
+            // math
+            "__nexa_math_sqrt" | "__nexa_math_floor" | "__nexa_math_ceil" => {
+                let runtime = match name {
+                    "__nexa_math_sqrt" => "nexa_math_sqrt",
+                    "__nexa_math_floor" => "nexa_math_floor",
+                    _ => "nexa_math_ceil",
+                };
+                let value = args
+                    .first()
+                    .map_or_else(|| "0.0".to_owned(), |arg| self.operand(arg));
+                let out = self.fresh();
+                self.line(format!("  {out} = call double @{runtime}(double {value})"));
+                self.store_place(destination, &out);
+            }
+            "__nexa_math_pow" => {
+                let base = args
+                    .first()
+                    .map_or_else(|| "0.0".to_owned(), |arg| self.operand(arg));
+                let exponent = args
+                    .get(1)
+                    .map_or_else(|| "0.0".to_owned(), |arg| self.operand(arg));
+                let out = self.fresh();
+                self.line(format!(
+                    "  {out} = call double @nexa_math_pow(double {base}, double {exponent})"
+                ));
+                self.store_place(destination, &out);
+            }
+            // Option<i64>
+            "__nexa_str_parse_int" => {
+                let text = ptr_arg(self, 0);
+                let slot = self.fresh();
+                self.line(format!("  {slot} = alloca i64, align 8"));
+                self.line(format!("  store i64 0, ptr {slot}"));
+                let ok = self.fresh();
+                self.line(format!(
+                    "  {ok} = call i32 @nexa_str_parse_int(ptr {text}, ptr {slot})"
+                ));
+                let payload = self.fresh();
+                self.line(format!("  {payload} = load i64, ptr {slot}"));
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne i32 {ok}, 0"));
+                let tag = self.fresh();
+                self.line(format!("  {tag} = select i1 {cmp}, i64 0, i64 1"));
+                let value = self.build_enum(
+                    &destination.ty.clone(),
+                    &tag,
+                    0,
+                    &[(Ty::Int(nexa_semantic::IntTy::I64), payload)],
+                );
+                self.store_place(destination, &value);
+            }
+            // Result<String, String>
+            "__nexa_fs_read_file" => {
+                let path = ptr_arg(self, 0);
+                let slot = self.error_slot();
+                let result = self.fresh();
+                self.line(format!(
+                    "  {result} = call ptr @nexa_fs_read_file(ptr {path}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne ptr {result}, null"));
+                self.build_result(destination, &cmp, &Ty::Str, &result, &error, 0);
+            }
+            "__nexa_tcp_recv" => {
+                let handle = i64_arg(self, 0);
+                let max = i64_arg(self, 1);
+                let slot = self.error_slot();
+                let result = self.fresh();
+                self.line(format!(
+                    "  {result} = call ptr @nexa_tcp_recv(i64 {handle}, i64 {max}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne ptr {result}, null"));
+                self.build_result(destination, &cmp, &Ty::Str, &result, &error, 0);
+            }
+            // Result<Unit, String>
+            "__nexa_fs_write_file" => {
+                let path = ptr_arg(self, 0);
+                let content = ptr_arg(self, 1);
+                let slot = self.error_slot();
+                let ok = self.fresh();
+                self.line(format!(
+                    "  {ok} = call i32 @nexa_fs_write_file(ptr {path}, ptr {content}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne i32 {ok}, 0"));
+                self.build_result(destination, &cmp, &Ty::Unit, "0", &error, 1);
+            }
+            "__nexa_tcp_send" => {
+                let handle = i64_arg(self, 0);
+                let data = ptr_arg(self, 1);
+                let slot = self.error_slot();
+                let ok = self.fresh();
+                self.line(format!(
+                    "  {ok} = call i32 @nexa_tcp_send(i64 {handle}, ptr {data}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne i32 {ok}, 0"));
+                self.build_result(destination, &cmp, &Ty::Unit, "0", &error, 1);
+            }
+            // Result<i64, String>
+            "__nexa_tcp_connect" => {
+                let host = ptr_arg(self, 0);
+                let port = i64_arg(self, 1);
+                let slot = self.error_slot();
+                let handle = self.fresh();
+                self.line(format!(
+                    "  {handle} = call i64 @nexa_tcp_connect(ptr {host}, i64 {port}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp sge i64 {handle}, 0"));
+                self.build_result(
+                    destination,
+                    &cmp,
+                    &Ty::Int(nexa_semantic::IntTy::I64),
+                    &handle,
+                    &error,
+                    0,
+                );
+            }
+            "__nexa_tcp_listen" => {
+                let port = i64_arg(self, 0);
+                let slot = self.error_slot();
+                let handle = self.fresh();
+                self.line(format!(
+                    "  {handle} = call i64 @nexa_tcp_listen(i64 {port}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp sge i64 {handle}, 0"));
+                self.build_result(
+                    destination,
+                    &cmp,
+                    &Ty::Int(nexa_semantic::IntTy::I64),
+                    &handle,
+                    &error,
+                    0,
+                );
+            }
+            "__nexa_tcp_accept" => {
+                let listener = i64_arg(self, 0);
+                let slot = self.error_slot();
+                let handle = self.fresh();
+                self.line(format!(
+                    "  {handle} = call i64 @nexa_tcp_accept(i64 {listener}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp sge i64 {handle}, 0"));
+                self.build_result(
+                    destination,
+                    &cmp,
+                    &Ty::Int(nexa_semantic::IntTy::I64),
+                    &handle,
+                    &error,
+                    0,
+                );
+            }
+            other => {
+                self.unsupported(&format!("intrinsic `{other}`"), span);
+            }
+        }
+    }
+
     fn print(&mut self, arg: &Operand, span: Span) {
         let ty = arg.ty().clone();
         let value = self.operand(arg);
@@ -1933,9 +2975,13 @@ impl<'a> Emitter<'a> {
                 ));
             }
             Ty::Char => {
-                let fmt = self.string_global("%c\n");
+                let text = self.fresh();
                 self.line(format!(
-                    "  call i32 (ptr, ...) @printf(ptr {fmt}, i32 {value})"
+                    "  {text} = call ptr @nexa_char_to_string(i32 {value})"
+                ));
+                let fmt = self.string_global("%s\n");
+                self.line(format!(
+                    "  call i32 (ptr, ...) @printf(ptr {fmt}, ptr {text})"
                 ));
             }
             Ty::Pointer { .. } | Ty::Reference { .. } | Ty::FnPointer { .. } => {

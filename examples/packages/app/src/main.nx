@@ -1,0 +1,10 @@
+module main;
+
+use mathlib::add;
+use mathlib::extra::mul;
+
+fn main() -> i32 {
+    print(add(20, 22));
+    print(mul(6, 7));
+    return 0;
+}

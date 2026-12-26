@@ -1091,10 +1091,31 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Whether borrowing this expression borrows an existing place
+    /// (a local, or a field/index/deref of one) rather than a
+    /// temporary value. Variant constructors (`None`, `Sign::Zero`),
+    /// constants and function references are values, not places:
+    /// `&None` borrows a temporary.
+    fn is_place_expr(&self, expr: &AstExpr) -> bool {
+        match &expr.kind {
+            AstExprKind::Path(path) => {
+                path.segments.len() == 1 && self.lookup(path.last()).is_some()
+            }
+            AstExprKind::Field { base, .. } | AstExprKind::Index { base, .. } => {
+                self.is_place_expr(base)
+            }
+            AstExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => self.is_place_expr(operand) || matches!(operand.kind, AstExprKind::Path(_)),
+            _ => false,
+        }
+    }
+
     fn lower_unary(&mut self, op: UnaryOp, operand: &AstExpr, ty: Ty, span: Span) -> Expr {
         match op {
             UnaryOp::Borrow | UnaryOp::BorrowMut => {
-                if is_place_expr(operand) {
+                if self.is_place_expr(operand) {
                     Expr {
                         kind: ExprKind::Borrow {
                             mutable: op == UnaryOp::BorrowMut,
@@ -1414,7 +1435,7 @@ impl Lowerer<'_> {
             if path.segments.len() == 1 {
                 let name = path.last();
                 if self.lookup(name).is_none() {
-                    if matches!(
+                    if (matches!(
                         name,
                         "print"
                             | "panic"
@@ -1423,10 +1444,12 @@ impl Lowerer<'_> {
                             | "yield_now"
                             | "channel"
                             | "channel_bounded"
-                    ) && !matches!(
-                        self.semantic.definitions.get(name),
-                        Some(DefinitionInfo::Function(_))
-                    ) {
+                    ) || nexa_semantic::intrinsics::lookup(name).is_some())
+                        && !matches!(
+                            self.semantic.definitions.get(name),
+                            Some(DefinitionInfo::Function(_))
+                        )
+                    {
                         return Expr {
                             kind: ExprKind::Call {
                                 callee: Callee::Builtin(name.to_owned()),
@@ -1747,6 +1770,11 @@ impl Lowerer<'_> {
                 let index = self.variant_index(&enum_name, ctor).unwrap_or(0);
                 let field_tys = match self.variant_info(&enum_name, ctor) {
                     Some(VariantInfo::Tuple(tys)) => tys.clone(),
+                    // Struct variants match positionally, in
+                    // declaration order.
+                    Some(VariantInfo::Struct(fields)) => {
+                        fields.iter().map(|(_, ty)| ty.clone()).collect()
+                    }
                     _ => Vec::new(),
                 };
                 (enum_name, index, field_tys)
@@ -2038,17 +2066,4 @@ fn parse_float(raw: &str) -> f64 {
         .replace('_', "")
         .parse()
         .unwrap_or(0.0)
-}
-
-fn is_place_expr(expr: &AstExpr) -> bool {
-    matches!(
-        &expr.kind,
-        AstExprKind::Path(_)
-            | AstExprKind::Field { .. }
-            | AstExprKind::Index { .. }
-            | AstExprKind::Unary {
-                op: UnaryOp::Deref,
-                ..
-            }
-    )
 }

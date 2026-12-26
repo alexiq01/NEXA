@@ -1,0 +1,24 @@
+module main;
+
+// Standard library strings (Milestone 9). Run through the driver
+// (nexa-driver) on the VM or the native target; both print the same.
+
+use std::strings;
+use std::collections;
+
+fn main() -> i32 {
+    let text: String = "  Héllo, NEXA  ";
+    print(strings::len(&text));
+    print(strings::trim(&text));
+    print(strings::to_upper(&strings::trim(&text)));
+    print(strings::contains(&text, &"NEXA"));
+    print(strings::substr(&"héllo", 1, 3));
+    match strings::parse_int(&"-42") {
+        Some(value) => print(value),
+        None => print("not a number"),
+    }
+    let parts = strings::split(&"a,b,c", &",");
+    print(collections::len_str(&parts));
+    print(strings::join(&parts, &" | "));
+    return 0;
+}

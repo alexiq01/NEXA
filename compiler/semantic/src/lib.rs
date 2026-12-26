@@ -31,6 +31,7 @@
 //! - `NX0223` `?` used on a non-`Option`/`Result` value or in a function
 //!   that does not return `Option`/`Result`
 //! - `NX0224` wrong number of generic arguments
+//! - `NX0225` definition in the reserved `__nexa_` intrinsic namespace
 //! - `NX0401` unsupported foreign ABI (only `extern "C"`)
 //! - `NX0402` type is not FFI-safe in a foreign signature / `repr(C)` struct
 //! - `NX0403` invalid FFI ownership annotation
@@ -42,13 +43,16 @@
 //!
 //! Documented limits of this milestone:
 //! - `print`, `panic`, `is_null`, `sleep_ms`, `yield_now`, `channel`
-//!   and `channel_bounded` are builtins until the standard library
-//!   lands (Milestone 9); a user function with the same name shadows
-//!   them. `Channel<T>` is a builtin type with `send`/`recv`/`close`/
-//!   `clone` methods, and task handles have `cancel`/`is_done`.
+//!   and `channel_bounded` are builtins; a user function with the same
+//!   name shadows them. `Channel<T>` is a builtin type with
+//!   `send`/`recv`/`close`/`clone` methods, and task handles have
+//!   `cancel`/`is_done`. The reserved `__nexa_` intrinsics
+//!   ([`intrinsics`]) back the standard library (Milestone 9) and
+//!   cannot be defined or shadowed by user code.
 //! - Types and values from other modules (`use` imports, multi-segment
-//!   paths) resolve to `Unknown` without error: cross-module checking
-//!   arrives with the module system.
+//!   paths) resolve to `Unknown` without error in a single file:
+//!   cross-module checking is the driver crate's job (`nexa-driver`),
+//!   which merges modules before analysis.
 //! - Generic inference is local (from argument types at a call site);
 //!   there is no whole-program inference or trait-bound checking yet.
 //! - Match exhaustiveness is checked for enums, `Option`, `Result` and
@@ -62,6 +66,7 @@
 //! [`SemanticResult::type_types`] (resolved type annotations) and
 //! [`SemanticResult::definitions`] / [`SemanticResult::methods`].
 
+pub mod intrinsics;
 mod types;
 
 pub use types::{FloatTy, IntTy, Ty};
@@ -1030,6 +1035,18 @@ impl Analyzer {
     }
 
     fn insert_symbol(&mut self, ident: &Ident, symbol: Symbol) {
+        if intrinsics::is_reserved_name(&ident.name) {
+            self.error_help(
+                "NX0225",
+                format!(
+                    "`{}` is in the reserved `__nexa_` intrinsic namespace",
+                    ident.name
+                ),
+                ident.span,
+                "rename the item; `__nexa_` names belong to compiler intrinsics",
+            );
+            return;
+        }
         if let Some(existing) = self.symbols.get(&ident.name) {
             let first = existing.span();
             self.error_help(
@@ -1862,6 +1879,10 @@ impl Analyzer {
                     Ty::Named { name, args } if name == "Vector" => {
                         args.first().cloned().unwrap_or(Ty::Unknown)
                     }
+                    // String indexing reads the char at a char index
+                    // (bounds-checked at runtime). Strings are not
+                    // assignable through an index.
+                    Ty::Str => Ty::Char,
                     Ty::Unknown => Ty::Unknown,
                     other => {
                         self.error(
@@ -2438,6 +2459,23 @@ impl Analyzer {
         if let ExprKind::Path(path) = &callee.kind {
             if path.segments.len() == 1 {
                 let name = path.last();
+                if let Some(intrinsic) = intrinsics::lookup(name) {
+                    if self.lookup(name).is_none() {
+                        let sig = FnSig::plain(
+                            intrinsic.name.to_owned(),
+                            intrinsic
+                                .params
+                                .iter()
+                                .map(|ty| (String::new(), ty.to_ty(), false))
+                                .collect(),
+                            intrinsic.ret.to_ty(),
+                            false,
+                            Vec::new(),
+                            span,
+                        );
+                        return self.check_call_args(&sig, args, span, 0);
+                    }
+                }
                 if name == "is_null"
                     && !matches!(self.symbols.get(name), Some(Symbol::Fn(_)))
                     && self.lookup(name).is_none()
@@ -3344,9 +3382,12 @@ impl Analyzer {
             | AssignOp::MulAssign
             | AssignOp::DivAssign
             | AssignOp::RemAssign => {
-                let ok = (target_ty.is_numeric()
-                    && got.compatible_with(&target_ty)
-                    && (op != AssignOp::RemAssign || target_ty.is_integer()))
+                let ok = (op == AssignOp::AddAssign
+                    && target_ty == Ty::Str
+                    && got.compatible_with(&target_ty))
+                    || (target_ty.is_numeric()
+                        && got.compatible_with(&target_ty)
+                        && (op != AssignOp::RemAssign || target_ty.is_integer()))
                     || (target_ty.is_pointer()
                         && got.is_integer()
                         && matches!(op, AssignOp::AddAssign | AssignOp::SubAssign));
@@ -3373,7 +3414,9 @@ impl Analyzer {
         span: Span,
     ) -> Ty {
         use BinaryOp as B;
-        if lhs_ty.is_pointer() && rhs_ty.is_integer() {
+        if op == B::Add && lhs_ty == Ty::Str && same {
+            Ty::Str
+        } else if lhs_ty.is_pointer() && rhs_ty.is_integer() {
             self.require_unsafe("pointer arithmetic", span);
             lhs_ty
         } else if op == B::Add && lhs_ty.is_integer() && rhs_ty.is_pointer() {
@@ -3860,13 +3903,18 @@ impl Analyzer {
                         }
                         return match variants.iter().find(|(n, _)| n == ctor) {
                             Some((_, VariantDef::Tuple(tys))) => Some(tys.clone()),
-                            Some(_) => {
-                                self.error(
-                                    "NX0220",
-                                    format!("variant `{enum_name}::{ctor}` is not a tuple variant"),
-                                    span,
-                                );
-                                None
+                            // Qualified unit variant pattern, e.g.
+                            // `Sign::Negative` (the parser produces a
+                            // tuple pattern with no fields). This is
+                            // how other modules' unit variants are
+                            // matched, since bare names only resolve
+                            // against the scrutinee type.
+                            Some((_, VariantDef::Unit)) => Some(Vec::new()),
+                            // Struct variants match positionally:
+                            // `Shape::Rect(w, h)` binds the fields in
+                            // declaration order.
+                            Some((_, VariantDef::Struct(fields))) => {
+                                Some(fields.iter().map(|(_, ty)| ty.clone()).collect())
                             }
                             None => {
                                 self.error(

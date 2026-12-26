@@ -1,0 +1,49 @@
+module math;
+
+// Floating-point math (libm on the native target, Rust f64 on the
+// VM; results agree for the operations here) and absolute values.
+
+pub const PI: f64 = 3.141592653589793;
+pub const E: f64 = 2.718281828459045;
+
+// Panics on the i64 minimum, whose absolute value is not
+// representable.
+pub fn abs_i64(value: i64) -> i64 {
+    if value == -9223372036854775808 {
+        __nexa_panic_str(&"abs_i64 overflow");
+    }
+    if value < 0 {
+        return -value;
+    }
+    return value;
+}
+
+pub fn abs_f64(value: f64) -> f64 {
+    if value == 0.0 {
+        return 0.0;
+    }
+    if value < 0.0 {
+        return -value;
+    }
+    return value;
+}
+
+pub fn sqrt(value: f64) -> f64 {
+    return __nexa_math_sqrt(value);
+}
+
+pub fn pow(base: f64, exponent: f64) -> f64 {
+    return __nexa_math_pow(base, exponent);
+}
+
+pub fn floor(value: f64) -> f64 {
+    return __nexa_math_floor(value);
+}
+
+pub fn ceil(value: f64) -> f64 {
+    return __nexa_math_ceil(value);
+}
+
+pub fn is_nan(value: f64) -> bool {
+    return value != value;
+}

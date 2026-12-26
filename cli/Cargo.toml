@@ -1,0 +1,27 @@
+[package]
+name = "nexa-cli"
+description = "nexac compiler CLI and nexa interactive command for NEXA"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "nexac"
+path = "src/main.rs"
+
+[[bin]]
+name = "nexa"
+path = "src/bin/nexa.rs"
+
+[dependencies]
+nexa-source = { path = "../compiler/source" }
+nexa-parser = { path = "../compiler/parser" }
+nexa-driver = { path = "../compiler/driver" }
+nexa-npmx = { path = "../package-manager" }
+nexa-llvm = { path = "../backend/llvm" }
+nexa-vm = { path = "../vm/engine" }
+
+[lints]
+workspace = true

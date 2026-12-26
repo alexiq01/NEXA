@@ -1,4 +1,4 @@
-//! Stack-based bytecode virtual machine for NEXA (Milestones 7–8).
+//! Stack-based bytecode virtual machine for NEXA (Milestones 7–9).
 //!
 //! Milestone 8 adds the runtime: a cooperative task scheduler
 //! (FIFO ready queue; yield points are `spawn`, `await` on an
@@ -28,21 +28,39 @@
 //! bounds, stack overflow, `panic(message)`, instruction limit) are
 //! structured [`RuntimeError`]s with code `NX0604` and source position
 //! from the bytecode line table — never host panics.
+//!
+//! Milestone 9 intrinsics (`Instruction::Intrinsic`, backing the
+//! standard library) are implemented here in Rust: strings, vectors,
+//! host IO (captured stdout/stderr, configurable stdin lines and
+//! program arguments via [`VmConfig`]), filesystem, math/time, and
+//! blocking TCP networking via `std::net`. A blocking intrinsic
+//! (e.g. `tcp_recv`, `tcp_accept`, real-stdin `read_line`) blocks the
+//! whole VM, not just the calling task — the cooperative scheduler
+//! cannot preempt host IO. That limit is explicit, not hidden.
 
 use nexa_bytecode::{verify, AggregateKind, BinOp, Constant, Instruction, Module, TypeTag, UnOp};
 use nexa_semantic::{FloatTy, IntTy};
 use nexa_source::{Diagnostic, SourceFile};
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs as _};
 use std::rc::Rc;
 use std::time::Instant;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct VmConfig {
     /// Maximum call-frame depth before a stack-overflow runtime error.
     pub max_call_depth: usize,
     /// Maximum executed instructions (guards against infinite loops).
     pub max_instructions: u64,
+    /// Program arguments visible through `std::io::args` (excluding the
+    /// program name, matching the native target's `argv[1..]`).
+    pub args: Vec<String>,
+    /// Lines for `std::io::read_line`. `None` reads the real stdin;
+    /// `Some(lines)` serves lines from the queue (EOF yields `""`),
+    /// which is how tests drive interactive programs.
+    pub stdin: Option<Vec<String>>,
 }
 
 impl Default for VmConfig {
@@ -50,6 +68,8 @@ impl Default for VmConfig {
         Self {
             max_call_depth: 1024,
             max_instructions: 100_000_000,
+            args: Vec::new(),
+            stdin: None,
         }
     }
 }
@@ -57,6 +77,8 @@ impl Default for VmConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOutput {
     pub stdout: String,
+    /// Captured `std::io::eprint`/`eprintln` output.
+    pub stderr: String,
     pub exit_code: i32,
     /// Declared resource contract and what the VM enforced.
     pub resources: nexa_runtime::ResourceReport,
@@ -152,10 +174,18 @@ pub fn run_module(module: &Module, config: VmConfig) -> Result<RunOutput, VmErro
             nexa_source::Span::new(0, 0),
         )])
     })?;
+    let stdin_lines = config.stdin.clone().map(VecDeque::from);
+    let args = config.args.clone();
     let mut vm = Vm {
         module,
         config,
         output: String::new(),
+        stderr: String::new(),
+        stdin_lines,
+        args,
+        tcp_streams: HashMap::new(),
+        tcp_listeners: HashMap::new(),
+        next_tcp_handle: 1,
         tasks: Vec::new(),
         ready: VecDeque::new(),
         current: 0,
@@ -180,6 +210,7 @@ pub fn run_module(module: &Module, config: VmConfig) -> Result<RunOutput, VmErro
     let exit_code = vm.run().map_err(VmError::Runtime)?;
     Ok(RunOutput {
         stdout: vm.output,
+        stderr: vm.stderr,
         exit_code,
         resources: nexa_runtime::ResourceReport::vm(module.resources),
     })
@@ -227,6 +258,8 @@ enum Value {
     Str(Rc<str>),
     Aggregate(Rc<RefCell<Aggregate>>),
     Array(Rc<RefCell<Vec<Cell>>>),
+    /// Growable `Vector<T>` (stdlib intrinsics push/pop/sort it).
+    Vector(Rc<RefCell<Vec<Cell>>>),
     Ref(Cell),
     Fn(u32),
     /// Channel handle (shared queue; clone shares).
@@ -254,7 +287,7 @@ fn value_size(value: &Value, depth: usize) -> u64 {
                 .map(|field| 16 + value_size(&field.borrow(), depth + 1))
                 .sum::<u64>()
         }
-        Value::Array(items) => {
+        Value::Array(items) | Value::Vector(items) => {
             32 + items
                 .borrow()
                 .iter()
@@ -293,6 +326,14 @@ fn deep_clone(value: &Value, depth: usize) -> Result<Value, String> {
             }
             Value::Array(Rc::new(RefCell::new(cloned)))
         }
+        Value::Vector(items) => {
+            let items = items.borrow();
+            let mut cloned = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                cloned.push(cell(deep_clone(&item.borrow(), depth + 1)?));
+            }
+            Value::Vector(Rc::new(RefCell::new(cloned)))
+        }
         other => other.clone(),
     })
 }
@@ -324,7 +365,7 @@ fn values_equal(a: &Value, b: &Value, depth: usize) -> bool {
                     .zip(right.fields.iter())
                     .all(|(f, g)| values_equal(&f.borrow(), &g.borrow(), depth + 1))
         }
-        (Value::Array(left), Value::Array(right)) => {
+        (Value::Array(left), Value::Array(right)) | (Value::Vector(left), Value::Vector(right)) => {
             let (left, right) = (left.borrow(), right.borrow());
             left.len() == right.len()
                 && left
@@ -395,7 +436,7 @@ fn format_value(value: &Value, depth: usize) -> String {
         Value::Fn(_) => "<fn>".to_owned(),
         Value::Channel(_) => "<channel>".to_owned(),
         Value::Task(id) => format!("<task {id}>"),
-        Value::Array(items) => {
+        Value::Array(items) | Value::Vector(items) => {
             let items = items.borrow();
             let parts: Vec<String> = items
                 .iter()
@@ -475,6 +516,12 @@ struct Vm<'a> {
     module: &'a Module,
     config: VmConfig,
     output: String,
+    stderr: String,
+    stdin_lines: Option<VecDeque<String>>,
+    args: Vec<String>,
+    tcp_streams: HashMap<i64, TcpStream>,
+    tcp_listeners: HashMap<i64, TcpListener>,
+    next_tcp_handle: i64,
     tasks: Vec<Task>,
     ready: VecDeque<usize>,
     current: usize,
@@ -950,6 +997,10 @@ impl Vm<'_> {
                         Value::Array(Rc::new(RefCell::new(
                             fields.into_iter().map(cell).collect(),
                         )))
+                    } else if kind == AggregateKind::Vector {
+                        Value::Vector(Rc::new(RefCell::new(
+                            fields.into_iter().map(cell).collect(),
+                        )))
                     } else {
                         let name = match self.module.constants.get(name_const as usize) {
                             Some(Constant::Str(name)) => name.clone(),
@@ -1193,6 +1244,12 @@ impl Vm<'_> {
                     );
                     self.push(Value::Bool(done));
                 }
+                Instruction::Intrinsic(id, arg_count) => {
+                    let args = self.pop_args(arg_count)?;
+                    let value = self.execute_intrinsic(id, &args)?;
+                    self.account_heap(value_size(&value, 0))?;
+                    self.push(value);
+                }
             }
         }
     }
@@ -1324,7 +1381,7 @@ impl Vm<'_> {
     fn element_cell(&self, base: &Value, index: &Value) -> Result<Cell, RuntimeError> {
         let index = self.index_usize(index)?;
         match self.deref_value(base)? {
-            Value::Array(items) => {
+            Value::Array(items) | Value::Vector(items) => {
                 let items = items.borrow();
                 items.get(index).cloned().ok_or_else(|| {
                     self.error(format!(
@@ -1340,7 +1397,7 @@ impl Vm<'_> {
     fn index_value(&self, base: &Value, index: &Value) -> Result<Value, RuntimeError> {
         let index = self.index_usize(index)?;
         match self.deref_value(base)? {
-            Value::Array(items) => {
+            Value::Array(items) | Value::Vector(items) => {
                 let items = items.borrow();
                 items
                     .get(index)
@@ -1364,7 +1421,7 @@ impl Vm<'_> {
 
     fn length_of(&self, value: &Value) -> Result<usize, RuntimeError> {
         match self.deref_value(value)? {
-            Value::Array(items) => Ok(items.borrow().len()),
+            Value::Array(items) | Value::Vector(items) => Ok(items.borrow().len()),
             Value::Str(text) => Ok(text.chars().count()),
             _ => Err(self.error("length of a non-collection value")),
         }
@@ -1623,6 +1680,463 @@ impl Vm<'_> {
             _ => Err(self.error("cast is not supported for this type on the VM")),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Intrinsics (Milestone 9): the Rust implementation behind
+// `Instruction::Intrinsic`. Semantics must match the C runtime
+// (`runtime/native/nexa_runtime.c`) exactly; the differential tests in
+// the driver crate compare the two targets.
+// ---------------------------------------------------------------------------
+
+fn make_variant(name: &str, variant: i32, fields: Vec<Value>) -> Value {
+    Value::Aggregate(Rc::new(RefCell::new(Aggregate {
+        name: name.to_owned(),
+        kind: AggregateKind::Variant,
+        variant,
+        fields: fields.into_iter().map(cell).collect(),
+    })))
+}
+
+fn make_some(value: Value) -> Value {
+    make_variant("Option", 0, vec![value])
+}
+
+fn make_none() -> Value {
+    make_variant("Option", 1, Vec::new())
+}
+
+fn make_ok(value: Value) -> Value {
+    make_variant("Result", 0, vec![value])
+}
+
+fn make_err(message: &str) -> Value {
+    make_variant("Result", 1, vec![Value::Str(Rc::from(message))])
+}
+
+fn make_string(value: &str) -> Value {
+    Value::Str(Rc::from(value))
+}
+
+impl Vm<'_> {
+    fn intrinsic_str(&self, value: &Value) -> Result<String, RuntimeError> {
+        match self.deref_value(value)? {
+            Value::Str(text) => Ok(text.to_string()),
+            _ => Err(self.error("intrinsic expected a String argument")),
+        }
+    }
+
+    fn intrinsic_i64(&self, value: &Value) -> Result<i64, RuntimeError> {
+        match self.deref_value(value)? {
+            Value::Int(v) => i64::try_from(v).map_err(|_| self.error("integer out of i64 range")),
+            Value::UInt(v) => i64::try_from(v).map_err(|_| self.error("integer out of i64 range")),
+            _ => Err(self.error("intrinsic expected an i64 argument")),
+        }
+    }
+
+    fn intrinsic_f64(&self, value: &Value) -> Result<f64, RuntimeError> {
+        match self.deref_value(value)? {
+            Value::Float(v) => Ok(v),
+            _ => Err(self.error("intrinsic expected an f64 argument")),
+        }
+    }
+
+    fn intrinsic_vector(&self, value: &Value) -> Result<Rc<RefCell<Vec<Cell>>>, RuntimeError> {
+        match self.deref_value(value)? {
+            Value::Vector(items) | Value::Array(items) => Ok(items),
+            _ => Err(self.error("intrinsic expected a Vector argument")),
+        }
+    }
+
+    fn tcp_handle(&mut self) -> i64 {
+        let handle = self.next_tcp_handle;
+        self.next_tcp_handle += 1;
+        handle
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_intrinsic(&mut self, id: u16, args: &[Value]) -> Result<Value, RuntimeError> {
+        let intrinsic = nexa_semantic::intrinsics::INTRINSICS
+            .get(usize::from(id))
+            .ok_or_else(|| self.error(format!("unknown intrinsic id {id}")))?;
+        let arg = |index: usize| -> Result<&Value, RuntimeError> {
+            args.get(index)
+                .ok_or_else(|| self.error("intrinsic argument missing"))
+        };
+        let value = match intrinsic.name {
+            // -- strings -------------------------------------------------
+            "__nexa_str_len" => {
+                let text = self.intrinsic_str(arg(0)?)?;
+                Value::Int(i128::try_from(text.chars().count()).unwrap_or(i128::MAX))
+            }
+            "__nexa_str_concat" => {
+                let left = self.intrinsic_str(arg(0)?)?;
+                let right = self.intrinsic_str(arg(1)?)?;
+                make_string(&format!("{left}{right}"))
+            }
+            "__nexa_str_eq" => {
+                Value::Bool(self.intrinsic_str(arg(0)?)? == self.intrinsic_str(arg(1)?)?)
+            }
+            "__nexa_str_contains" => {
+                let text = self.intrinsic_str(arg(0)?)?;
+                let needle = self.intrinsic_str(arg(1)?)?;
+                Value::Bool(text.contains(&needle))
+            }
+            "__nexa_str_starts_with" => {
+                let text = self.intrinsic_str(arg(0)?)?;
+                let prefix = self.intrinsic_str(arg(1)?)?;
+                Value::Bool(text.starts_with(&prefix))
+            }
+            "__nexa_str_ends_with" => {
+                let text = self.intrinsic_str(arg(0)?)?;
+                let suffix = self.intrinsic_str(arg(1)?)?;
+                Value::Bool(text.ends_with(&suffix))
+            }
+            "__nexa_str_trim" => {
+                let text = self.intrinsic_str(arg(0)?)?;
+                make_string(text.trim_matches(|c: char| c.is_ascii_whitespace()))
+            }
+            "__nexa_str_upper" => make_string(&self.intrinsic_str(arg(0)?)?.to_ascii_uppercase()),
+            "__nexa_str_lower" => make_string(&self.intrinsic_str(arg(0)?)?.to_ascii_lowercase()),
+            "__nexa_str_substr" => {
+                let text = self.intrinsic_str(arg(0)?)?;
+                let start = self.intrinsic_i64(arg(1)?)?;
+                let len = self.intrinsic_i64(arg(2)?)?;
+                let start = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
+                let len = usize::try_from(len.max(0)).unwrap_or(usize::MAX);
+                make_string(&text.chars().skip(start).take(len).collect::<String>())
+            }
+            "__nexa_str_char_at" => {
+                let text = self.intrinsic_str(arg(0)?)?;
+                let index = self.intrinsic_i64(arg(1)?)?;
+                let codepoint = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| text.chars().nth(i))
+                    .map_or(-1, |c| i128::from(c as u32));
+                Value::Int(codepoint)
+            }
+            "__nexa_str_parse_int" => {
+                let text = self.intrinsic_str(arg(0)?)?;
+                match parse_int_strict(&text) {
+                    Some(value) => make_some(Value::Int(i128::from(value))),
+                    None => make_none(),
+                }
+            }
+            "__nexa_int_to_string" => make_string(&self.intrinsic_i64(arg(0)?)?.to_string()),
+            "__nexa_float_to_string" => make_string(&format_float_g(self.intrinsic_f64(arg(0)?)?)),
+            "__nexa_str_split" => {
+                let text = self.intrinsic_str(arg(0)?)?;
+                let separator = self.intrinsic_str(arg(1)?)?;
+                let parts: Vec<Value> = if separator.is_empty() {
+                    vec![make_string(&text)]
+                } else {
+                    text.split(&separator).map(make_string).collect()
+                };
+                Value::Vector(Rc::new(RefCell::new(parts.into_iter().map(cell).collect())))
+            }
+            // -- vectors -------------------------------------------------
+            "__nexa_vec_new_i64" | "__nexa_vec_new_str" => {
+                Value::Vector(Rc::new(RefCell::new(Vec::new())))
+            }
+            "__nexa_vec_push_i64" => {
+                let items = self.intrinsic_vector(arg(0)?)?;
+                let value = self.intrinsic_i64(arg(1)?)?;
+                items.borrow_mut().push(cell(Value::Int(i128::from(value))));
+                Value::Unit
+            }
+            "__nexa_vec_push_str" => {
+                let items = self.intrinsic_vector(arg(0)?)?;
+                let value = self.intrinsic_str(arg(1)?)?;
+                items.borrow_mut().push(cell(make_string(&value)));
+                Value::Unit
+            }
+            "__nexa_vec_len_i64" | "__nexa_vec_len_str" => {
+                let items = self.intrinsic_vector(arg(0)?)?;
+                let len = items.borrow().len();
+                Value::Int(i128::try_from(len).unwrap_or(i128::MAX))
+            }
+            "__nexa_vec_get_i64" | "__nexa_vec_get_str" => {
+                let items = self.intrinsic_vector(arg(0)?)?;
+                let index = self.intrinsic_i64(arg(1)?)?;
+                let items = items.borrow();
+                let index = usize::try_from(index)
+                    .ok()
+                    .filter(|i| *i < items.len())
+                    .ok_or_else(|| {
+                        self.error(format!(
+                            "index out of bounds: index {index}, length {}",
+                            items.len()
+                        ))
+                    })?;
+                let value = items[index].borrow().clone();
+                value
+            }
+            "__nexa_vec_set_i64" => {
+                let items = self.intrinsic_vector(arg(0)?)?;
+                let index = self.intrinsic_i64(arg(1)?)?;
+                let value = self.intrinsic_i64(arg(2)?)?;
+                self.vector_set(&items, index, Value::Int(i128::from(value)))?;
+                Value::Unit
+            }
+            "__nexa_vec_set_str" => {
+                let items = self.intrinsic_vector(arg(0)?)?;
+                let index = self.intrinsic_i64(arg(1)?)?;
+                let value = self.intrinsic_str(arg(2)?)?;
+                self.vector_set(&items, index, make_string(&value))?;
+                Value::Unit
+            }
+            "__nexa_vec_pop_i64" | "__nexa_vec_pop_str" => {
+                let items = self.intrinsic_vector(arg(0)?)?;
+                let popped = items.borrow_mut().pop();
+                match popped {
+                    Some(value) => value.borrow().clone(),
+                    None => return Err(self.error("pop from an empty vector")),
+                }
+            }
+            "__nexa_vec_sort_i64" => {
+                let items = self.intrinsic_vector(arg(0)?)?;
+                let mut values: Vec<i64> = Vec::new();
+                for item in items.borrow().iter() {
+                    values.push(self.intrinsic_i64(&item.borrow())?);
+                }
+                values.sort_unstable();
+                let mut items = items.borrow_mut();
+                for (slot, value) in items.iter_mut().zip(values) {
+                    *slot.borrow_mut() = Value::Int(i128::from(value));
+                }
+                Value::Unit
+            }
+            // -- IO ------------------------------------------------------
+            "__nexa_print_str" => {
+                let text = self.intrinsic_str(arg(0)?)?;
+                self.output.push_str(&text);
+                Value::Unit
+            }
+            "__nexa_eprint_str" => {
+                let text = self.intrinsic_str(arg(0)?)?;
+                self.stderr.push_str(&text);
+                Value::Unit
+            }
+            "__nexa_read_line" => {
+                let line = if let Some(lines) = &mut self.stdin_lines {
+                    lines.pop_front().unwrap_or_default()
+                } else {
+                    let mut buffer = String::new();
+                    let _ = std::io::stdin().read_line(&mut buffer);
+                    buffer
+                };
+                make_string(line.trim_end_matches('\n').trim_end_matches('\r'))
+            }
+            "__nexa_arg_count" => Value::Int(i128::try_from(self.args.len()).unwrap_or(i128::MAX)),
+            "__nexa_arg" => {
+                let index = self.intrinsic_i64(arg(0)?)?;
+                let value = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| self.args.get(i).cloned())
+                    .unwrap_or_default();
+                make_string(&value)
+            }
+            "__nexa_panic_str" => {
+                let message = self.intrinsic_str(arg(0)?)?;
+                return Err(self.error(format!("panic: {message}")));
+            }
+            // -- filesystem ----------------------------------------------
+            "__nexa_fs_read_file" => {
+                let path = self.intrinsic_str(arg(0)?)?;
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => make_ok(make_string(&content)),
+                    Err(error) => make_err(&error.to_string()),
+                }
+            }
+            "__nexa_fs_write_file" => {
+                let path = self.intrinsic_str(arg(0)?)?;
+                let content = self.intrinsic_str(arg(1)?)?;
+                match std::fs::write(&path, content) {
+                    Ok(()) => make_ok(Value::Unit),
+                    Err(error) => make_err(&error.to_string()),
+                }
+            }
+            "__nexa_fs_exists" => {
+                let path = self.intrinsic_str(arg(0)?)?;
+                Value::Bool(std::path::Path::new(&path).exists())
+            }
+            // -- math / time ---------------------------------------------
+            "__nexa_math_sqrt" => Value::Float(self.intrinsic_f64(arg(0)?)?.sqrt()),
+            "__nexa_math_pow" => Value::Float(
+                self.intrinsic_f64(arg(0)?)?
+                    .powf(self.intrinsic_f64(arg(1)?)?),
+            ),
+            "__nexa_math_floor" => Value::Float(self.intrinsic_f64(arg(0)?)?.floor()),
+            "__nexa_math_ceil" => Value::Float(self.intrinsic_f64(arg(0)?)?.ceil()),
+            "__nexa_now_ms" => {
+                let millis = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| {
+                        i128::try_from(duration.as_millis()).unwrap_or(i128::MAX)
+                    });
+                Value::Int(millis)
+            }
+            // -- networking (blocking) -----------------------------------
+            "__nexa_tcp_connect" => {
+                let host = self.intrinsic_str(arg(0)?)?;
+                let port = self.intrinsic_i64(arg(1)?)?;
+                match tcp_connect(&host, port) {
+                    Ok(stream) => {
+                        let handle = self.tcp_handle();
+                        self.tcp_streams.insert(handle, stream);
+                        make_ok(Value::Int(i128::from(handle)))
+                    }
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_tcp_send" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let data = self.intrinsic_str(arg(1)?)?;
+                match self.tcp_stream_clone(handle) {
+                    Ok(mut stream) => match stream
+                        .write_all(data.as_bytes())
+                        .and_then(|()| stream.flush())
+                    {
+                        Ok(()) => make_ok(Value::Unit),
+                        Err(error) => make_err(&error.to_string()),
+                    },
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_tcp_recv" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let max = self.intrinsic_i64(arg(1)?)?;
+                match self.tcp_stream_clone(handle) {
+                    Ok(mut stream) => {
+                        let capacity = usize::try_from(max.clamp(0, 16 * 1024 * 1024)).unwrap_or(0);
+                        let mut buffer = vec![0u8; capacity];
+                        match stream.read(&mut buffer) {
+                            Ok(read) => {
+                                buffer.truncate(read);
+                                make_ok(make_string(&String::from_utf8_lossy(&buffer)))
+                            }
+                            Err(error) => make_err(&error.to_string()),
+                        }
+                    }
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_tcp_close" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                if let Some(stream) = self.tcp_streams.remove(&handle) {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    Value::Bool(true)
+                } else {
+                    Value::Bool(self.tcp_listeners.remove(&handle).is_some())
+                }
+            }
+            "__nexa_tcp_listen" => {
+                let port = self.intrinsic_i64(arg(0)?)?;
+                match u16::try_from(port)
+                    .map_err(|_| format!("invalid port {port}"))
+                    .and_then(|port| {
+                        TcpListener::bind(("0.0.0.0", port)).map_err(|e| e.to_string())
+                    }) {
+                    Ok(listener) => {
+                        let handle = self.tcp_handle();
+                        self.tcp_listeners.insert(handle, listener);
+                        make_ok(Value::Int(i128::from(handle)))
+                    }
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_tcp_accept" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let listener = match self.tcp_listeners.get(&handle) {
+                    Some(listener) => listener.try_clone(),
+                    None => {
+                        return Ok(make_err(&format!("invalid listener handle {handle}")));
+                    }
+                };
+                match listener.and_then(|listener| listener.accept()) {
+                    Ok((stream, _peer)) => {
+                        let stream_handle = self.tcp_handle();
+                        self.tcp_streams.insert(stream_handle, stream);
+                        make_ok(Value::Int(i128::from(stream_handle)))
+                    }
+                    Err(error) => make_err(&error.to_string()),
+                }
+            }
+            "__nexa_tcp_local_port" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let port = self
+                    .tcp_listeners
+                    .get(&handle)
+                    .and_then(|listener| listener.local_addr().ok())
+                    .map_or(-1, |addr| i128::from(addr.port()));
+                Value::Int(port)
+            }
+            // Compiled to SleepMs/YieldNow instructions, never here.
+            "__nexa_sleep_ms" | "__nexa_yield_now" => {
+                return Err(self.error("internal: sleep/yield intrinsic reached the VM"));
+            }
+            other => {
+                return Err(self.error(format!("unimplemented intrinsic `{other}`")));
+            }
+        };
+        Ok(value)
+    }
+
+    fn vector_set(
+        &self,
+        items: &Rc<RefCell<Vec<Cell>>>,
+        index: i64,
+        value: Value,
+    ) -> Result<(), RuntimeError> {
+        let items = items.borrow();
+        let index = usize::try_from(index)
+            .ok()
+            .filter(|i| *i < items.len())
+            .ok_or_else(|| {
+                self.error(format!(
+                    "index out of bounds: index {index}, length {}",
+                    items.len()
+                ))
+            })?;
+        *items[index].borrow_mut() = value;
+        Ok(())
+    }
+
+    fn tcp_stream_clone(&self, handle: i64) -> Result<TcpStream, String> {
+        match self.tcp_streams.get(&handle) {
+            Some(stream) => stream.try_clone().map_err(|e| e.to_string()),
+            None => Err(format!("invalid stream handle {handle}")),
+        }
+    }
+}
+
+/// Strict integer parse for `std::strings::parse_int`: optional sign,
+/// ASCII digits only, no whitespace, overflow is `None`. Matches the
+/// C runtime implementation.
+fn parse_int_strict(text: &str) -> Option<i64> {
+    let digits = text
+        .strip_prefix('+')
+        .or_else(|| text.strip_prefix('-'))
+        .unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<i64>().ok()
+}
+
+fn tcp_connect(host: &str, port: i64) -> Result<TcpStream, String> {
+    let port = u16::try_from(port).map_err(|_| format!("invalid port {port}"))?;
+    let mut last_error = format!("could not resolve {host}:{port}");
+    let addresses = (host, port)
+        .to_socket_addrs()
+        .map_err(|error| error.to_string())?;
+    for address in addresses {
+        match TcpStream::connect(address) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    Err(last_error)
 }
 
 fn compare<T: PartialOrd + ?Sized>(op: BinOp, a: &T, b: &T) -> bool {

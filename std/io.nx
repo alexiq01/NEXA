@@ -1,0 +1,50 @@
+module io;
+
+// Standard input/output and program arguments. On the VM, output is
+// captured by the host and stdin/args come from the host config; on
+// the native target these are the real stdout/stderr/stdin/argv.
+
+pub fn print(text: &String) {
+    __nexa_print_str(text);
+}
+
+pub fn println(text: &String) {
+    __nexa_print_str(text);
+    __nexa_print_str(&"\n");
+}
+
+pub fn eprint(text: &String) {
+    __nexa_eprint_str(text);
+}
+
+pub fn eprintln(text: &String) {
+    __nexa_eprint_str(text);
+    __nexa_eprint_str(&"\n");
+}
+
+// Read one line from stdin without the trailing newline. End of
+// input yields "".
+pub fn read_line() -> String {
+    return __nexa_read_line();
+}
+
+// Number of program arguments (excluding the program name).
+pub fn arg_count() -> i64 {
+    return __nexa_arg_count();
+}
+
+// The argument at `index`, or "" when out of range.
+pub fn arg(index: i64) -> String {
+    return __nexa_arg(index);
+}
+
+pub fn args() -> Vector<String> {
+    var out: Vector<String> = __nexa_vec_new_str();
+    var i: i64 = 0;
+    let count = __nexa_arg_count();
+    while i < count {
+        __nexa_vec_push_str(&mut out, __nexa_arg(i));
+        i += 1;
+    }
+    return out;
+}

@@ -32,6 +32,29 @@ task spawn await resource unsafe mut ref move self Self
 true false
 ```
 
+## 1a. Modules and standard library (Milestone 9)
+
+Programs are multi-module. `use std::strings;` imports a module under
+an alias (`strings::len(..)`), `use std::strings::len;` imports one
+item, `use std::strings::len as length;` renames it, and `use std;`
+allows `std::strings::len(..)`. `use helper;` / `use helper::item;`
+load the sibling file `helper.nx` next to the importing file; its
+`module` declaration must match the file name. Package modules are
+supplied to the driver programmatically (name → directory with
+`lib.nx` plus `<mod>.nx` submodules; `use pkg::item;`,
+`use pkg::submod::item;`) until NPMX provides manifests. Only `pub`
+items are visible across modules; import cycles are allowed.
+Module errors are `NX0801`–`NX0807`. The standard library
+(`std::core`, `strings`, `collections`, `io`, `filesystem`, `math`,
+`time`, `concurrency`, `networking`) is specified in
+`docs/stdlib.md`; it is written in NEXA over reserved `__nexa_`
+intrinsics (user definitions in that namespace are `NX0225`) and runs
+on both targets. Generics have no monomorphization yet, so library
+functions use concrete types. Struct variants match positionally
+(`Shape::Rect(w, h)`); qualified unit variants match as
+`Sign::Negative`. String indexing `s[i]` reads the char at a char
+index. Reference arguments to calls are reborrows.
+
 ## 2. Bindings
 
 ```nexa
@@ -262,7 +285,8 @@ meaning once published.
 ## 13. Toolchain
 
 - `nexac` — compiler driver: `init build run check compile test fmt bench
-  doc target version`.
+  doc target version`. (Later Milestone 9 stage; Stage 1 provides the
+  `nexa-driver` library API it will use.)
 - `nexa` — interactive command (REPL, later milestone).
 - `NPMX` — package manager: manifests, dependency resolution, lockfiles,
   integrity verification. No public registry until NPMX itself is stable.

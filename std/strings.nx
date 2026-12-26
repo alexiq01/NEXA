@@ -1,0 +1,110 @@
+module strings;
+
+// String operations. Parameters are borrowed (`&String`) so calling
+// these never moves the caller's string. Length and indices count
+// Unicode scalar values (chars), not bytes. Case conversion and
+// trimming are ASCII-only on both targets.
+
+pub fn len(text: &String) -> i64 {
+    return __nexa_str_len(text);
+}
+
+pub fn is_empty(text: &String) -> bool {
+    return __nexa_str_len(text) == 0;
+}
+
+pub fn concat(left: &String, right: &String) -> String {
+    return __nexa_str_concat(left, right);
+}
+
+pub fn equals(left: &String, right: &String) -> bool {
+    return __nexa_str_eq(left, right);
+}
+
+pub fn contains(text: &String, needle: &String) -> bool {
+    return __nexa_str_contains(text, needle);
+}
+
+pub fn starts_with(text: &String, prefix: &String) -> bool {
+    return __nexa_str_starts_with(text, prefix);
+}
+
+pub fn ends_with(text: &String, suffix: &String) -> bool {
+    return __nexa_str_ends_with(text, suffix);
+}
+
+// Remove leading/trailing ASCII whitespace (space, tab, newline,
+// carriage return, form feed, vertical tab).
+pub fn trim(text: &String) -> String {
+    return __nexa_str_trim(text);
+}
+
+pub fn to_upper(text: &String) -> String {
+    return __nexa_str_upper(text);
+}
+
+pub fn to_lower(text: &String) -> String {
+    return __nexa_str_lower(text);
+}
+
+// Substring by char index. `start` is clamped into the string and a
+// negative `length` yields ""; running past the end is clamped.
+pub fn substr(text: &String, start: i64, length: i64) -> String {
+    return __nexa_str_substr(text, start, length);
+}
+
+// The char at a char index, or None when out of range.
+pub fn char_at(text: &String, index: i64) -> Option<char> {
+    let codepoint = __nexa_str_char_at(text, index);
+    if codepoint < 0 {
+        return None;
+    }
+    return Some(codepoint as char);
+}
+
+// Strict integer parse: optional sign, ASCII digits only, no
+// whitespace. Overflow and malformed input are None.
+pub fn parse_int(text: &String) -> Option<i64> {
+    return __nexa_str_parse_int(text);
+}
+
+pub fn to_string(value: i64) -> String {
+    return __nexa_int_to_string(value);
+}
+
+// Formats like `print` for f64 (C `%g`).
+pub fn float_to_string(value: f64) -> String {
+    return __nexa_float_to_string(value);
+}
+
+// Split on every occurrence of `separator`, keeping empty parts
+// (including a trailing one). An empty separator returns the whole
+// string as the single part.
+pub fn split(text: &String, separator: &String) -> Vector<String> {
+    return __nexa_str_split(text, separator);
+}
+
+pub fn repeat(text: &String, count: i64) -> String {
+    var out: String = "";
+    var i: i64 = 0;
+    while i < count {
+        out = __nexa_str_concat(&out, text);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn join(parts: &Vector<String>, separator: &String) -> String {
+    var out: String = "";
+    var i: i64 = 0;
+    let count = __nexa_vec_len_str(parts);
+    while i < count {
+        if i > 0 {
+            out = __nexa_str_concat(&out, separator);
+        }
+        let part = __nexa_vec_get_str(parts, i);
+        out = __nexa_str_concat(&out, &part);
+        i += 1;
+    }
+    return out;
+}

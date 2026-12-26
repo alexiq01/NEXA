@@ -533,8 +533,8 @@ fn unsupported_backend_construct_is_nx0501() {
     if !have("clang") {
         return;
     }
-    // Enum layout is not supported by the native backend yet (tasks
-    // and channels are, since Milestone 8): it must be a clear NX0501
+    // Generics have no monomorphization yet (enums/Option/Result are
+    // supported since Milestone 9): it must be a clear NX0501
     // diagnostic, never a silent miscompile.
     let dir = temp_dir("unsupported");
     let exe = dir.join("prog");
@@ -542,7 +542,7 @@ fn unsupported_backend_construct_is_nx0501() {
         output: exe,
         ..Default::default()
     };
-    let source = "module main; enum E { A(i64), B } fn main() -> i32 { let e = E::A(1); print(1); return 0; }";
+    let source = "module main; fn id<T>(x: T) -> T { return x; } fn main() -> i32 { print(id(1)); return 0; }";
     let file = SourceFile::new("main.nx", source);
     match compile_source(&file, &options) {
         Err(CompileError::Diagnostics(ds)) => {

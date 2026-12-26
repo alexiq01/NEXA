@@ -45,7 +45,7 @@ is marked honestly; nothing is advertised before it works and is tested.
 | 6 | Polyglot FFI (C, C++, Rust) + minimal LLVM native backend | ✅ Done |
 | 7 | Bytecode + NEXA VM (verified, stack-based) | ✅ Done |
 | 8 | Runtime, tasks, resource enforcement | ✅ Done |
-| 9 | Standard library, `nexac` CLI, NPMX package manager | ⏳ Next |
+| 9 | Standard library, `nexac` CLI, NPMX package manager | ✅ Done |
 | 10 | Benchmarks, security review, v1.0 preparation | Planned |
 
 ## Language at a glance
@@ -67,9 +67,46 @@ is marked honestly; nothing is advertised before it works and is tested.
   `#[ffi(owned, release = "...")]`) — see
   [specs/ffi-spec.md](specs/ffi-spec.md)
 - Diagnostics with file, line, column, stable error codes and source context
+- Multi-module programs (`use std::strings;`, sibling files, package
+  roots) and a standard library written in NEXA — `core`, `strings`,
+  `collections`, `io`, `filesystem`, `math`, `time`, `concurrency`,
+  `networking` (blocking TCP) — running on both targets; see
+  [docs/stdlib.md](docs/stdlib.md) and `examples/stdlib/`
 
 See [specs/language-spec-v1.md](specs/language-spec-v1.md) and
 [specs/grammar.md](specs/grammar.md).
+
+## Quickstart
+
+```sh
+cargo build --workspace        # builds target/debug/nexac and target/debug/nexa
+./target/debug/nexac init demo
+cd demo
+../target/debug/nexac run      # Hello from demo!
+../target/debug/nexac test     # tests/*.nx on the VM
+../target/debug/nexac fmt      # format sources
+../target/debug/nexa           # interactive REPL
+```
+
+`nexac` also works on single files (`nexac run examples/hello.nx`,
+`nexac build --target native examples/hello.nx`). See
+[docs/cli.md](docs/cli.md) for every command.
+
+Projects can depend on other packages by path, resolved by NPMX
+and pinned in `nexa.lock` with SHA-256 checksums:
+
+```toml
+[dependencies]
+mathlib = { path = "../mathlib", version = "^1.2" }
+```
+
+```sh
+./target/debug/nexac run examples/packages/app   # 42, 42
+./target/debug/nexac tree examples/packages/app
+```
+
+Registry dependencies are not available yet and fail with a clear
+diagnostic. See [docs/npmx.md](docs/npmx.md).
 
 ## Building
 
@@ -91,13 +128,17 @@ compiler/semantic/ Name resolution and type checking
 compiler/hir/      Typed, desugared high-level IR
 compiler/mir/      Control-flow-graph MIR and ownership analysis
 compiler/ffi/      FFI ownership validation and target checks
+compiler/driver/   Multi-module loading, stdlib embedding, pipeline driver
+package-manager/   NPMX: manifests, semver, path-dependency resolution, lockfiles
+cli/               nexac CLI + nexa REPL (init/check/build/run/test/fmt/bench/doc/update/tree)
+std/               Standard library sources (.nx, embedded in the driver)
 backend/llvm/      LLVM IR backend + clang driver (native executables)
 backend/bytecode/  Bytecode format, MIR compiler and verifier
 vm/engine/         NEXA VM interpreter (cooperative task scheduler)
 runtime/           nexa-runtime contract model + native C runtime
 specs/             Language specification, grammar, FFI + bytecode specs
-docs/              Architecture, ADRs, FFI guides (C / C++ / Rust)
-examples/          Example .nx programs (ffi/, vm/ and runtime/)
+docs/              Architecture, ADRs, CLI + stdlib references, FFI guides
+examples/          Example .nx programs (ffi/, vm/, runtime/, stdlib/, packages/)
 ```
 
 ## Contributing

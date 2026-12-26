@@ -1,0 +1,24 @@
+module main;
+
+// Standard library filesystem + io: write a file named by the first
+// program argument (default "nexa-example.txt"), read it back.
+
+use std::filesystem;
+use std::io;
+
+fn main() -> i32 {
+    var path: String = io::arg(0);
+    if path == "" {
+        path = "nexa-example.txt";
+    }
+    match filesystem::write_file(&path, &"written by NEXA stdlib") {
+        Ok(_) => io::println(&"written"),
+        Err(message) => io::eprintln(&message),
+    }
+    print(filesystem::exists(&path));
+    match filesystem::read_file(&path) {
+        Ok(content) => print(content),
+        Err(message) => io::eprintln(&message),
+    }
+    return 0;
+}

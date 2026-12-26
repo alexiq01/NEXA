@@ -1,0 +1,21 @@
+[package]
+name = "nexa-driver"
+description = "Multi-module program loading, standard library embedding and pipeline driver for NEXA"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nexa-source = { path = "../source" }
+nexa-parser = { path = "../parser" }
+nexa-semantic = { path = "../semantic" }
+nexa-mir = { path = "../mir" }
+nexa-ffi = { path = "../ffi" }
+nexa-bytecode = { path = "../../backend/bytecode" }
+nexa-llvm = { path = "../../backend/llvm" }
+nexa-vm = { path = "../../vm/engine" }
+
+[lints]
+workspace = true

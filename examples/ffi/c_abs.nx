@@ -10,6 +10,6 @@ extern "C" {
 fn main() -> i32 {
     print(unsafe { abs(-42) });
     print(unsafe { strlen("nexa") });
-    unsafe { puts("from C") };
+    unsafe { puts("from C") }
     return 0;
 }

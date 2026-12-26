@@ -1,0 +1,163 @@
+# NEXA Standard Library
+
+Milestone 9 Stage 1. The standard library is written in NEXA
+(`std/*.nx` in the repository, embedded in the `nexa-driver` crate)
+on top of compiler intrinsics, and every function listed here works
+on **both** targets — the bytecode VM and the native LLVM backend —
+verified by differential tests.
+
+```nexa
+module main;
+
+use std::strings;
+use std::io::println;
+
+fn main() -> i32 {
+    println(&strings::to_upper(&"hello"));
+    return 0;
+}
+```
+
+Import forms: `use std::strings;` then `strings::len(..)`,
+`use std::strings::len;` then `len(..)`,
+`use std::strings::len as length;`, or `use std;` then
+`std::strings::len(..)`. Only `pub` items are visible across modules.
+
+Conventions:
+
+- String/vector parameters are borrowed (`&String`, `&Vector<T>`,
+  `&mut Vector<T>`), so calls never move the caller's value.
+  Returned `String`/`Vector` values are freshly owned.
+- There is no generic monomorphization yet, so functions are
+  concrete: `Vector<i64>` and `Vector<String>` have separate
+  `*_i64` / `*_str` functions.
+- String length and indices count Unicode scalar values (chars),
+  not bytes. Case conversion and trimming are ASCII-only.
+- Error strings from filesystem/networking are OS messages; their
+  exact text may differ between targets and platforms. Do not match
+  on them.
+
+## std::core
+
+| Function | Meaning |
+|---|---|
+| `min_i64(a, b)`, `max_i64(a, b)` | smaller/larger of two `i64` |
+| `clamp_i64(value, low, high)` | clamp into `[low, high]` |
+| `min_f64(a, b)`, `max_f64(a, b)` | smaller/larger of two `f64` (NaN propagates from the second argument of `min_f64`/`max_f64` as documented in source) |
+| `clamp_f64(value, low, high)` | clamp into `[low, high]` |
+| `panic(message: &String)` | abort current task/program with a message |
+| `assert(condition: bool, message: &String)` | abort with `message` when false |
+| `is_some_i64(&Option<i64>)`, `is_none_i64(&Option<i64>)` | variant tests |
+| `unwrap_or_i64(Option<i64>, default)` | value or default |
+| `is_some_str(&Option<String>)`, `is_none_str(&Option<String>)` | variant tests |
+| `unwrap_or_str(Option<String>, default)` | value or default |
+| `is_ok_str(&Result<String, String>)`, `is_err_str(...)` | variant tests |
+
+## std::strings
+
+| Function | Meaning |
+|---|---|
+| `len(&String) -> i64` | length in chars |
+| `is_empty(&String) -> bool` | |
+| `concat(&String, &String) -> String` | also `a + b`, `a += b` |
+| `equals(&String, &String) -> bool` | also `a == b`; `<` etc. compare lexicographically |
+| `contains(&String, &String) -> bool` | substring test (empty needle is true) |
+| `starts_with`, `ends_with` | prefix/suffix tests |
+| `trim(&String) -> String` | strip ASCII whitespace both ends |
+| `to_upper`, `to_lower` | ASCII case conversion |
+| `substr(&String, start, length) -> String` | char indices, clamped; negative length is `""` |
+| `char_at(&String, index) -> Option<char>` | also `s[index]` (panics out of bounds) |
+| `parse_int(&String) -> Option<i64>` | strict: optional sign, digits only, overflow is `None` |
+| `to_string(i64) -> String` | |
+| `float_to_string(f64) -> String` | C `%g` formatting, like `print` |
+| `split(&String, &String) -> Vector<String>` | keeps empty parts incl. trailing; empty separator returns the whole string |
+| `repeat(&String, count) -> String` | |
+| `join(&Vector<String>, &String) -> String` | |
+
+Native limit: strings are NUL-terminated heap strings, so an
+embedded NUL byte truncates native string operations (the VM
+handles embedded NUL). Native strings/vectors are leaked until
+process exit.
+
+## std::collections
+
+`Vector<i64>`: `new_i64`, `push_i64(&mut, value)`,
+`pop_i64(&mut) -> Option<i64>`, `len_i64(&)`,
+`get_i64(&, index) -> Option<i64>`, `set_i64(&mut, index, value) -> bool`,
+`sort_i64(&mut)`, `reverse_i64(&mut)`, `contains_i64(&, needle)`,
+`sum_i64(&)` (checked arithmetic on the VM).
+
+`Vector<String>`: `new_str`, `push_str(&mut, value)`,
+`pop_str(&mut) -> Option<String>`, `len_str(&)`,
+`get_str(&, index) -> Option<String>`,
+`set_str(&mut, index, value) -> bool`, `contains_str(&, &needle)`.
+
+Vector literals work where a `Vector<T>` is expected:
+`var values: Vector<i64> = [10, 20, 30];` Indexing `values[i]` is
+bounds-checked on both targets (panic with index/length).
+
+## std::io
+
+| Function | Meaning |
+|---|---|
+| `print(&String)` | stdout, no newline |
+| `println(&String)` | stdout with newline |
+| `eprint(&String)`, `eprintln(&String)` | stderr |
+| `read_line() -> String` | one stdin line without the newline; EOF is `""` |
+| `arg_count() -> i64` | program arguments, excluding program name |
+| `arg(index) -> String` | argument or `""` when out of range |
+| `args() -> Vector<String>` | all arguments |
+
+On the VM, output is captured by the host and stdin/args come from
+the host config (`VmConfig`); natively these are the real
+stdout/stderr/stdin/`argv[1..]`. The builtin `print(value)` still
+prints any printable value with a newline.
+
+## std::filesystem
+
+| Function | Meaning |
+|---|---|
+| `read_file(&String) -> Result<String, String>` | whole file as text |
+| `write_file(&String, &String) -> Result<Unit, String>` | create/truncate and write |
+| `exists(&String) -> bool` | |
+
+## std::math
+
+Constants `PI`, `E` (`f64`). Functions: `abs_i64` (panics on the
+`i64` minimum), `abs_f64`, `sqrt`, `pow`, `floor`, `ceil`,
+`is_nan`.
+
+## std::time
+
+`now_ms() -> i64` is wall-clock Unix epoch milliseconds on both
+targets. `sleep_ms(milliseconds)` suspends the current task: virtual
+clock on the VM, real sleep natively.
+
+## std::concurrency
+
+`yield_now()` yields to the scheduler (a cancellation checkpoint).
+Tasks and channels are language builtins, documented in the module
+source and spec section 10: `task fn`, `spawn`, `await`,
+`channel()` / `channel_bounded(n)`, `send`/`recv`/`close`/`clone`,
+`handle.cancel()`/`is_done()`.
+
+## std::networking
+
+Blocking TCP. Types `TcpStream` and `TcpListener` (each wraps a
+`pub handle: i64`).
+
+| Function | Meaning |
+|---|---|
+| `connect(host: &String, port) -> Result<TcpStream, String>` | |
+| `send(&TcpStream, &String) -> Result<Unit, String>` | sends all bytes |
+| `recv(&TcpStream, max_bytes) -> Result<String, String>` | blocks; `Ok("")` when the peer closes |
+| `close(&TcpStream) -> bool` | false when already closed |
+| `listen(port) -> Result<TcpListener, String>` | all interfaces; port 0 is ephemeral |
+| `accept(&TcpListener) -> Result<TcpStream, String>` | blocks |
+| `local_port(&TcpListener) -> i64` | bound port (for ephemeral listeners) |
+| `close_listener(&TcpListener) -> bool` | |
+
+Blocking semantics: natively the calling OS thread blocks; on the
+VM the whole VM blocks during host IO and the cooperative scheduler
+cannot preempt it. Received bytes are decoded as UTF-8 lossily (VM)
+and truncated at an embedded NUL (native).

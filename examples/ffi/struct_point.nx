@@ -4,7 +4,10 @@ module main;
 // Pair with a C library exporting point_sum/point_move (see
 // docs/ffi-c.md); link it with #[link(name = "point")].
 #[repr(C)]
-struct Point { x: i32, y: i32 }
+struct Point {
+    x: i32,
+    y: i32,
+}
 
 extern "C" {
     fn point_sum(p: Point) -> i32;
@@ -14,7 +17,7 @@ extern "C" {
 fn main() -> i32 {
     var p = Point { x: 10, y: 32 };
     print(unsafe { point_sum(p) });
-    unsafe { point_move(&mut p as *mut Point, 1, 2) };
+    unsafe { point_move(&mut p as *mut Point, 1, 2) }
     print(p.x);
     print(p.y);
     return 0;

@@ -1,0 +1,17 @@
+module main;
+
+// Standard library io: arguments and a line from stdin.
+
+use std::io;
+use std::collections;
+use std::core;
+
+fn main() -> i32 {
+    print(io::arg_count());
+    let all = io::args();
+    print(core::unwrap_or_str(collections::get_str(&all, 0), "(no arguments)"));
+    io::print(&"name? ");
+    let name = io::read_line();
+    io::println(&("hello, " + name));
+    return 0;
+}
