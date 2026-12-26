@@ -1411,6 +1411,26 @@ impl Lowerer<'_> {
                         };
                     }
                 }
+                if let Some(binding) = self.lookup(name) {
+                    // A local function-typed binding: indirect call.
+                    let callee = Expr {
+                        kind: ExprKind::PlaceRead(Place {
+                            kind: PlaceKind::Local(binding.id),
+                            ty: binding.ty.clone(),
+                            span,
+                        }),
+                        ty: binding.ty,
+                        span,
+                    };
+                    return Expr {
+                        kind: ExprKind::Call {
+                            callee: Callee::Indirect(Box::new(callee)),
+                            args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                        },
+                        ty,
+                        span,
+                    };
+                }
                 return Expr {
                     kind: ExprKind::Call {
                         callee: Callee::Named(name.to_owned()),

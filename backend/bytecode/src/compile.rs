@@ -1,0 +1,816 @@
+//! MIR-to-bytecode compiler.
+//!
+//! Unsupported constructs (native FFI, `spawn`/`await` until the
+//! runtime milestone, raw pointers, generics without monomorphization)
+//! are `NX0601` diagnostics, never silent miscompilation.
+
+use crate::{
+    compute_max_stack, AggregateKind as BcAggregateKind, BinOp, Constant, Function, Instruction,
+    LineEntry, Module, TypeTag, UnOp,
+};
+use nexa_hir::Constant as HirConstant;
+use nexa_mir::{
+    AggregateKind, BlockId, Body, Operand, Place, Program, Projection, Rvalue, StatementKind,
+    Terminator, TypeDef,
+};
+use nexa_parser::ast::{BinaryOp, UnaryOp};
+use nexa_semantic::Ty;
+use nexa_source::{Diagnostic, SourceFile, Span};
+use std::collections::HashMap;
+
+/// Compile a MIR program to a bytecode module.
+///
+/// # Errors
+/// Returns `NX0601` diagnostics for constructs the VM target does not
+/// support yet.
+pub fn compile_mir(mir: &Program, file: &SourceFile) -> Result<Module, Vec<Diagnostic>> {
+    let mut compiler = Compiler {
+        mir,
+        file,
+        constants: Vec::new(),
+        constant_ids: HashMap::new(),
+        function_ids: mir
+            .functions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, body)| u32::try_from(index).ok().map(|i| (body.name.clone(), i)))
+            .collect(),
+        diagnostics: Vec::new(),
+    };
+    for extern_fn in &mir.extern_functions {
+        compiler.unsupported(
+            &format!(
+                "extern function `{}` (native FFI) cannot run on the VM target",
+                extern_fn.name
+            ),
+            extern_fn.span,
+        );
+    }
+    let mut functions = Vec::new();
+    for body in &mir.functions {
+        functions.push(compiler.compile_body(body));
+    }
+    if compiler.diagnostics.is_empty() {
+        Ok(Module {
+            name: mir.module.clone(),
+            constants: compiler.constants,
+            functions,
+            entry: compiler.function_ids.get("main").copied(),
+        })
+    } else {
+        Err(compiler.diagnostics)
+    }
+}
+
+struct Compiler<'a> {
+    mir: &'a Program,
+    file: &'a SourceFile,
+    constants: Vec<Constant>,
+    constant_ids: HashMap<String, u32>,
+    function_ids: HashMap<String, u32>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+struct BodyCompiler<'a, 'b> {
+    compiler: &'b mut Compiler<'a>,
+    body: &'b Body,
+    code: Vec<u8>,
+    lines: Vec<LineEntry>,
+    fixups: Vec<(usize, BlockId)>,
+    block_offsets: HashMap<BlockId, u32>,
+}
+
+impl Compiler<'_> {
+    fn unsupported(&mut self, what: &str, span: Span) {
+        self.diagnostics.push(
+            Diagnostic::error(
+                "NX0601",
+                format!("{what} is not supported on the VM target yet"),
+                span,
+            )
+            .with_help("build with --target native, or remove the construct"),
+        );
+    }
+
+    fn constant(&mut self, constant: Constant) -> u32 {
+        let key = format!("{constant:?}");
+        if let Some(id) = self.constant_ids.get(&key) {
+            return *id;
+        }
+        let id = u32::try_from(self.constants.len()).unwrap_or(u32::MAX);
+        self.constants.push(constant);
+        self.constant_ids.insert(key, id);
+        id
+    }
+
+    fn compile_body(&mut self, body: &Body) -> Function {
+        for local in &body.locals {
+            self.check_ty_supported(&local.ty, local.span);
+        }
+        let mut bc = BodyCompiler {
+            compiler: self,
+            body,
+            code: Vec::new(),
+            lines: Vec::new(),
+            fixups: Vec::new(),
+            block_offsets: HashMap::new(),
+        };
+        for (index, block) in body.blocks.iter().enumerate() {
+            let block_id = BlockId(u32::try_from(index).unwrap_or(u32::MAX));
+            bc.block_offsets
+                .insert(block_id, u32::try_from(bc.code.len()).unwrap_or(u32::MAX));
+            for statement in &block.statements {
+                bc.statement(statement);
+            }
+            bc.terminator(&block.terminator);
+        }
+        for (pos, target) in &bc.fixups {
+            let addr = bc.block_offsets.get(target).copied().unwrap_or(0);
+            bc.code[*pos..*pos + 4].copy_from_slice(&addr.to_le_bytes());
+        }
+        Function {
+            name: body.name.clone(),
+            arity: u16::try_from(body.params.len()).unwrap_or(u16::MAX),
+            locals: u16::try_from(body.locals.len()).unwrap_or(u16::MAX),
+            max_stack: compute_max_stack(&bc.code),
+            code: bc.code,
+            lines: bc.lines,
+        }
+    }
+
+    fn check_ty_supported(&mut self, ty: &Ty, span: Span) {
+        match ty {
+            Ty::Pointer { .. } => self.unsupported("raw pointers", span),
+            Ty::TaskHandle(_) => self.unsupported("task handles (spawn/await)", span),
+            Ty::FnPointer { extern_c: true, .. } => {
+                self.unsupported("extern \"C\" function pointers", span);
+            }
+            Ty::Named { name, args } => {
+                if !matches!(name.as_str(), "Option" | "Result" | "Vector")
+                    && !self.mir.type_defs.contains_key(name)
+                {
+                    self.unsupported(
+                        &format!("generic or unresolved type `{name}` (no monomorphization yet)"),
+                        span,
+                    );
+                }
+                for arg in args {
+                    self.check_ty_supported(arg, span);
+                }
+            }
+            Ty::Reference { inner, .. } | Ty::Array { element: inner, .. } | Ty::Range(inner) => {
+                self.check_ty_supported(inner, span);
+            }
+            Ty::Tuple(items) => {
+                for item in items {
+                    self.check_ty_supported(item, span);
+                }
+            }
+            Ty::Fn { params, ret, .. } | Ty::FnPointer { params, ret, .. } => {
+                for param in params {
+                    self.check_ty_supported(param, span);
+                }
+                self.check_ty_supported(ret, span);
+            }
+            _ => {}
+        }
+    }
+
+    fn is_copy_ty(&self, ty: &Ty, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match ty {
+            Ty::Unit
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Reference { .. }
+            | Ty::Fn { .. }
+            | Ty::FnPointer { .. }
+            | Ty::Pointer { .. } => true,
+            Ty::Str | Ty::TaskHandle(_) | Ty::Unknown => false,
+            Ty::Range(inner) => self.is_copy_ty(inner, depth + 1),
+            Ty::Array { element, .. } => self.is_copy_ty(element, depth + 1),
+            Ty::Tuple(items) => items.iter().all(|t| self.is_copy_ty(t, depth + 1)),
+            Ty::Named { name, args } => match name.as_str() {
+                "Option" | "Result" => args.iter().all(|t| self.is_copy_ty(t, depth + 1)),
+                "Vector" => false,
+                _ => match self.mir.type_defs.get(name) {
+                    Some(TypeDef::Struct { fields, .. }) => {
+                        fields.iter().all(|(_, t)| self.is_copy_ty(t, depth + 1))
+                    }
+                    Some(TypeDef::Enum { variants, .. }) => {
+                        variants.iter().all(|(_, info)| match info {
+                            nexa_semantic::VariantInfo::Unit => true,
+                            nexa_semantic::VariantInfo::Tuple(tys) => {
+                                tys.iter().all(|t| self.is_copy_ty(t, depth + 1))
+                            }
+                            nexa_semantic::VariantInfo::Struct(fields) => {
+                                fields.iter().all(|(_, t)| self.is_copy_ty(t, depth + 1))
+                            }
+                        })
+                    }
+                    None => false,
+                },
+            },
+        }
+    }
+}
+
+fn type_tag(ty: &Ty) -> TypeTag {
+    match ty {
+        Ty::Unit => TypeTag::Unit,
+        Ty::Bool => TypeTag::Bool,
+        Ty::Char => TypeTag::Char,
+        Ty::Str => TypeTag::Str,
+        Ty::Int(int) => TypeTag::Int(*int),
+        Ty::Float(float) => TypeTag::Float(*float),
+        _ => TypeTag::Other,
+    }
+}
+
+fn is_aggregate_like(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Named { .. } | Ty::Array { .. } | Ty::Tuple(_) | Ty::Range(_)
+    )
+}
+
+impl BodyCompiler<'_, '_> {
+    fn emit(&mut self, instr: Instruction, span: Span) {
+        let offset = u32::try_from(self.code.len()).unwrap_or(u32::MAX);
+        let (line, column) = self.compiler.file.line_col(span.start);
+        if self.lines.last().map(|e| (e.line, e.column)) != Some((line, column)) {
+            self.lines.push(LineEntry {
+                offset,
+                line,
+                column,
+            });
+        }
+        instr.encode(&mut self.code);
+    }
+
+    fn emit_jump(&mut self, make: fn(u32) -> Instruction, target: BlockId, span: Span) {
+        let pos = self.code.len() + 1;
+        self.emit(make(0), span);
+        self.fixups.push((pos, target));
+    }
+
+    fn statement(&mut self, statement: &nexa_mir::Statement) {
+        match &statement.kind {
+            StatementKind::Assign { place, rvalue } => {
+                if place.projections.is_empty() {
+                    self.rvalue(rvalue, statement.span);
+                    self.emit(
+                        Instruction::StoreLocal(u16::try_from(place.local.0).unwrap_or(u16::MAX)),
+                        statement.span,
+                    );
+                } else {
+                    self.place_address(place);
+                    self.rvalue(rvalue, statement.span);
+                    self.emit(Instruction::StoreRef, statement.span);
+                }
+            }
+            StatementKind::StorageLive(_)
+            | StatementKind::StorageDead(_)
+            | StatementKind::Drop(_)
+            | StatementKind::Nop => {}
+        }
+    }
+
+    fn terminator(&mut self, terminator: &Terminator) {
+        match terminator {
+            Terminator::Goto(target) => {
+                self.emit_jump(Instruction::Jump, *target, self.body.span);
+            }
+            Terminator::SwitchInt {
+                discr,
+                targets,
+                otherwise,
+            } => {
+                let span = discr.place().map_or(self.body.span, |p| p.span);
+                self.operand(discr);
+                for (value, target) in targets {
+                    self.emit(Instruction::Dup, span);
+                    let constant = self.compiler.constant(Constant::Int {
+                        magnitude: *value,
+                        negative: false,
+                        tag: type_tag(discr.ty()),
+                    });
+                    self.emit(Instruction::Const(constant), span);
+                    self.emit(Instruction::Binary(BinOp::Eq, type_tag(discr.ty())), span);
+                    // Skip the taken-arm jump when not equal.
+                    let skip_pos = self.code.len() + 1;
+                    self.emit(Instruction::JumpIfFalse(0), span);
+                    self.emit(Instruction::Pop, span);
+                    self.emit_jump(Instruction::Jump, *target, span);
+                    let next = u32::try_from(self.code.len()).unwrap_or(u32::MAX);
+                    self.code[skip_pos..skip_pos + 4].copy_from_slice(&next.to_le_bytes());
+                }
+                self.emit(Instruction::Pop, span);
+                self.emit_jump(Instruction::Jump, *otherwise, span);
+            }
+            Terminator::Call {
+                func,
+                args,
+                destination,
+                target,
+                span,
+            } => self.call(func, args, destination, *target, *span),
+            Terminator::Spawn { span, .. } => {
+                self.compiler
+                    .unsupported("spawn (tasks arrive with the runtime milestone)", *span);
+                self.emit(Instruction::Trap, *span);
+            }
+            Terminator::Await { span, .. } => {
+                self.compiler
+                    .unsupported("await (tasks arrive with the runtime milestone)", *span);
+                self.emit(Instruction::Trap, *span);
+            }
+            Terminator::Return => {
+                self.emit(Instruction::LoadLocal(0), self.body.span);
+                self.emit(Instruction::Return, self.body.span);
+            }
+            Terminator::Unreachable => {
+                self.emit(Instruction::Trap, self.body.span);
+            }
+            Terminator::Panic { message, span } => {
+                self.operand(message);
+                self.emit(Instruction::Panic, *span);
+            }
+        }
+    }
+
+    fn call(
+        &mut self,
+        func: &Operand,
+        args: &[Operand],
+        destination: &Place,
+        target: Option<BlockId>,
+        span: Span,
+    ) {
+        if let Operand::Function(name, _) = func {
+            match name.as_str() {
+                "print" => {
+                    if let Some(arg) = args.first() {
+                        let tag = type_tag(arg.ty());
+                        self.operand(arg);
+                        self.emit(Instruction::Print(tag), span);
+                    }
+                    let unit = self.compiler.constant(Constant::Unit);
+                    self.emit(Instruction::Const(unit), span);
+                    self.store_destination(destination, span);
+                    self.jump_target(target, span);
+                    return;
+                }
+                "panic" => {
+                    if let Some(arg) = args.first() {
+                        self.operand(arg);
+                    } else {
+                        let empty = self.compiler.constant(Constant::Str("panic".to_owned()));
+                        self.emit(Instruction::Const(empty), span);
+                    }
+                    self.emit(Instruction::Panic, span);
+                    return;
+                }
+                "is_null" => {
+                    self.compiler
+                        .unsupported("is_null (raw pointers are native-only)", span);
+                    self.emit(Instruction::Trap, span);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !destination.projections.is_empty() {
+            self.place_address(destination);
+        }
+        let arg_count = u8::try_from(args.len()).unwrap_or(u8::MAX);
+        match func {
+            Operand::Function(name, _) => {
+                if let Some(index) = self.compiler.function_ids.get(name).copied() {
+                    for arg in args {
+                        self.operand(arg);
+                    }
+                    self.emit(
+                        Instruction::Call(u16::try_from(index).unwrap_or(u16::MAX), arg_count),
+                        span,
+                    );
+                } else {
+                    self.compiler.unsupported(
+                        &format!("call to unknown or extern function `{name}`"),
+                        span,
+                    );
+                    self.emit(Instruction::Trap, span);
+                    return;
+                }
+            }
+            other => {
+                self.operand(other);
+                for arg in args {
+                    self.operand(arg);
+                }
+                self.emit(Instruction::CallIndirect(arg_count), span);
+            }
+        }
+        self.store_destination(destination, span);
+        self.jump_target(target, span);
+    }
+
+    fn store_destination(&mut self, destination: &Place, span: Span) {
+        if destination.projections.is_empty() {
+            self.emit(
+                Instruction::StoreLocal(u16::try_from(destination.local.0).unwrap_or(u16::MAX)),
+                span,
+            );
+        } else {
+            self.emit(Instruction::StoreRef, span);
+        }
+    }
+
+    fn jump_target(&mut self, target: Option<BlockId>, span: Span) {
+        match target {
+            Some(block) => self.emit_jump(Instruction::Jump, block, span),
+            None => self.emit(Instruction::Trap, span),
+        }
+    }
+
+    fn rvalue(&mut self, rvalue: &Rvalue, span: Span) {
+        match rvalue {
+            Rvalue::Use(operand) => self.operand(operand),
+            Rvalue::Binary(op, lhs, rhs) => {
+                let Some(binop) = convert_binop(*op) else {
+                    self.compiler
+                        .unsupported(&format!("operator {op:?} in MIR"), span);
+                    let unit = self.compiler.constant(Constant::Unit);
+                    self.emit(Instruction::Const(unit), span);
+                    return;
+                };
+                self.operand(lhs);
+                self.operand(rhs);
+                self.emit(Instruction::Binary(binop, type_tag(lhs.ty())), span);
+            }
+            Rvalue::Unary(op, operand) => {
+                let unop = match op {
+                    UnaryOp::Neg => UnOp::Neg,
+                    UnaryOp::Not => UnOp::Not,
+                    UnaryOp::BitNot => UnOp::BitNot,
+                    UnaryOp::Borrow | UnaryOp::BorrowMut | UnaryOp::Deref => {
+                        self.compiler
+                            .unsupported(&format!("unary operator {op:?} in MIR"), span);
+                        let unit = self.compiler.constant(Constant::Unit);
+                        self.emit(Instruction::Const(unit), span);
+                        return;
+                    }
+                };
+                self.operand(operand);
+                self.emit(Instruction::Unary(unop, type_tag(operand.ty())), span);
+            }
+            Rvalue::Borrow { place, .. } => self.place_address(place),
+            Rvalue::Aggregate(kind, fields) => {
+                for field in fields {
+                    self.operand(field);
+                }
+                let (bc_kind, name, variant) = match kind {
+                    AggregateKind::Struct { name } => (BcAggregateKind::Struct, name.clone(), -1),
+                    AggregateKind::Variant {
+                        enum_name, index, ..
+                    } => (
+                        BcAggregateKind::Variant,
+                        enum_name.clone(),
+                        i32::try_from(*index).unwrap_or(-1),
+                    ),
+                    AggregateKind::Array => (BcAggregateKind::Array, String::new(), -1),
+                    AggregateKind::Tuple => (BcAggregateKind::Tuple, String::new(), -1),
+                    AggregateKind::Range { inclusive } => (
+                        if *inclusive {
+                            BcAggregateKind::RangeInclusive
+                        } else {
+                            BcAggregateKind::Range
+                        },
+                        String::new(),
+                        -1,
+                    ),
+                };
+                let name_const = self.compiler.constant(Constant::Str(name));
+                self.emit(
+                    Instruction::MakeAggregate {
+                        kind: bc_kind,
+                        name_const,
+                        variant,
+                        count: u16::try_from(fields.len()).unwrap_or(u16::MAX),
+                    },
+                    span,
+                );
+            }
+            Rvalue::Cast { operand, to } => {
+                let from = type_tag(operand.ty());
+                let target = type_tag(to);
+                if from == TypeTag::Other || target == TypeTag::Other {
+                    self.compiler
+                        .unsupported(&format!("cast from {} to {to}", operand.ty()), span);
+                }
+                self.operand(operand);
+                self.emit(Instruction::Cast(from, target), span);
+            }
+            Rvalue::Len(place) => {
+                self.place_shared(place);
+                self.emit(Instruction::Len, span);
+            }
+            Rvalue::Discriminant(place) => {
+                self.place_shared(place);
+                self.emit(Instruction::Discriminant, span);
+            }
+            Rvalue::IterElement { collection, index } => {
+                self.place_shared(collection);
+                self.operand(index);
+                self.emit(Instruction::IterElement, span);
+            }
+        }
+    }
+
+    fn operand(&mut self, operand: &Operand) {
+        match operand {
+            Operand::Copy(place) => self.place_read(place, false),
+            Operand::Move(place) => self.place_read(place, true),
+            Operand::Constant(constant, ty) => {
+                let span = self.body.span;
+                if let Some(value) = convert_constant(constant, ty) {
+                    let id = self.compiler.constant(value);
+                    self.emit(Instruction::Const(id), span);
+                } else {
+                    self.compiler.unsupported("null raw pointer constant", span);
+                    let unit = self.compiler.constant(Constant::Unit);
+                    self.emit(Instruction::Const(unit), span);
+                }
+            }
+            Operand::Function(name, _) => {
+                let span = self.body.span;
+                if let Some(index) = self.compiler.function_ids.get(name).copied() {
+                    let id = self.compiler.constant(Constant::Function(index));
+                    self.emit(Instruction::Const(id), span);
+                } else {
+                    self.compiler.unsupported(
+                        &format!("function value `{name}` (extern or unknown)"),
+                        span,
+                    );
+                    let unit = self.compiler.constant(Constant::Unit);
+                    self.emit(Instruction::Const(unit), span);
+                }
+            }
+            Operand::ConstRef(name, ty) => {
+                let span = self.body.span;
+                if let Some(value) = self.eval_const_ref(name, ty, 0) {
+                    let id = self.compiler.constant(value);
+                    self.emit(Instruction::Const(id), span);
+                } else {
+                    self.compiler.unsupported(
+                        &format!("constant `{name}` with a non-constant initializer"),
+                        span,
+                    );
+                    let unit = self.compiler.constant(Constant::Unit);
+                    self.emit(Instruction::Const(unit), span);
+                }
+            }
+        }
+    }
+
+    fn eval_const_ref(&mut self, name: &str, ty: &Ty, depth: usize) -> Option<Constant> {
+        if depth > 16 {
+            return None;
+        }
+        let def = self
+            .compiler
+            .mir
+            .constants
+            .iter()
+            .find(|c| c.name == name)?;
+        let expr = def.value.clone();
+        let _ = ty;
+        self.eval_const_expr(&expr, depth)
+    }
+
+    fn eval_const_expr(&mut self, expr: &nexa_hir::Expr, depth: usize) -> Option<Constant> {
+        use nexa_hir::ExprKind;
+        match &expr.kind {
+            ExprKind::Const(constant) => convert_constant(constant, &expr.ty),
+            ExprKind::ConstRef(name) => self.eval_const_ref(name, &expr.ty, depth + 1),
+            ExprKind::Unary { op, operand } => {
+                let value = self.eval_const_expr(operand, depth + 1)?;
+                match (op, value) {
+                    (
+                        UnaryOp::Neg,
+                        Constant::Int {
+                            magnitude,
+                            negative,
+                            tag,
+                        },
+                    ) => Some(Constant::Int {
+                        magnitude,
+                        negative: !negative && magnitude != 0,
+                        tag,
+                    }),
+                    (UnaryOp::Neg, Constant::Float(v)) => Some(Constant::Float(-v)),
+                    (UnaryOp::Not, Constant::Bool(v)) => Some(Constant::Bool(!v)),
+                    _ => None,
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let left = self.eval_const_expr(lhs, depth + 1)?;
+                let right = self.eval_const_expr(rhs, depth + 1)?;
+                eval_const_binary(*op, &left, &right)
+            }
+            _ => None,
+        }
+    }
+
+    /// Push the place's value. `moving` resets a plain local; Copy
+    /// aggregates are deep-cloned so later mutation cannot alias.
+    fn place_read(&mut self, place: &Place, moving: bool) {
+        if place.projections.is_empty() {
+            let local = u16::try_from(place.local.0).unwrap_or(u16::MAX);
+            self.emit(
+                if moving {
+                    Instruction::MoveLocal(local)
+                } else {
+                    Instruction::LoadLocal(local)
+                },
+                place.span,
+            );
+        } else if let Some((base, index)) = string_index(place) {
+            self.place_shared(&base);
+            self.operand(&index);
+            self.emit(Instruction::IndexValue, place.span);
+            return;
+        } else {
+            self.place_address(place);
+            self.emit(Instruction::LoadRef, place.span);
+        }
+        if !moving && is_aggregate_like(&place.ty) && self.compiler.is_copy_ty(&place.ty, 0) {
+            self.emit(Instruction::DeepClone, place.span);
+        }
+    }
+
+    /// Push the place's value sharing aggregates (for len/discriminant/
+    /// iteration, which only read).
+    fn place_shared(&mut self, place: &Place) {
+        if place.projections.is_empty() {
+            self.emit(
+                Instruction::LoadLocal(u16::try_from(place.local.0).unwrap_or(u16::MAX)),
+                place.span,
+            );
+        } else if let Some((base, index)) = string_index(place) {
+            self.place_shared(&base);
+            self.operand(&index);
+            self.emit(Instruction::IndexValue, place.span);
+        } else {
+            self.place_address(place);
+            self.emit(Instruction::LoadRef, place.span);
+        }
+    }
+
+    /// Push a reference to the place's cell.
+    fn place_address(&mut self, place: &Place) {
+        self.emit(
+            Instruction::LocalRef(u16::try_from(place.local.0).unwrap_or(u16::MAX)),
+            place.span,
+        );
+        for projection in &place.projections {
+            match projection {
+                Projection::Field { index, .. } => {
+                    self.emit(
+                        Instruction::FieldRef(u16::try_from(*index).unwrap_or(u16::MAX)),
+                        place.span,
+                    );
+                }
+                Projection::Index(index) => {
+                    self.operand(index);
+                    self.emit(Instruction::IndexRef, place.span);
+                }
+                Projection::Deref => self.emit(Instruction::DerefRef, place.span),
+                Projection::Downcast { index, .. } => {
+                    self.emit(
+                        Instruction::DowncastRef(u16::try_from(*index).unwrap_or(u16::MAX)),
+                        place.span,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `place` is `string[index]` (char access has no cell to reference).
+fn string_index(place: &Place) -> Option<(Place, Operand)> {
+    let (last, rest) = place.projections.split_last()?;
+    if let Projection::Index(index) = last {
+        // The base type is not stored on the place; char result from an
+        // index projection is string indexing in this language version
+        // (arrays of char also produce char, and IndexValue handles
+        // both, so this path is correct either way).
+        if matches!(place.ty, Ty::Char) {
+            let base = Place {
+                local: place.local,
+                projections: rest.to_vec(),
+                ty: Ty::Str,
+                span: place.span,
+            };
+            return Some((base, index.clone()));
+        }
+    }
+    None
+}
+
+fn convert_binop(op: BinaryOp) -> Option<BinOp> {
+    Some(match op {
+        BinaryOp::Add => BinOp::Add,
+        BinaryOp::Sub => BinOp::Sub,
+        BinaryOp::Mul => BinOp::Mul,
+        BinaryOp::Div => BinOp::Div,
+        BinaryOp::Rem => BinOp::Rem,
+        BinaryOp::Eq => BinOp::Eq,
+        BinaryOp::NotEq => BinOp::NotEq,
+        BinaryOp::Lt => BinOp::Lt,
+        BinaryOp::LtEq => BinOp::LtEq,
+        BinaryOp::Gt => BinOp::Gt,
+        BinaryOp::GtEq => BinOp::GtEq,
+        BinaryOp::BitAnd => BinOp::BitAnd,
+        BinaryOp::BitOr => BinOp::BitOr,
+        BinaryOp::BitXor => BinOp::BitXor,
+        BinaryOp::Shl => BinOp::Shl,
+        BinaryOp::Shr => BinOp::Shr,
+        BinaryOp::And | BinaryOp::Or | BinaryOp::Range | BinaryOp::RangeInclusive => return None,
+    })
+}
+
+fn convert_constant(constant: &HirConstant, ty: &Ty) -> Option<Constant> {
+    Some(match constant {
+        HirConstant::Int {
+            magnitude,
+            negative,
+        } => Constant::Int {
+            magnitude: *magnitude,
+            negative: *negative,
+            tag: type_tag(ty),
+        },
+        HirConstant::Float(value) => Constant::Float(*value),
+        HirConstant::String(value) => Constant::Str(value.clone()),
+        HirConstant::Char(c) => Constant::Char(*c),
+        HirConstant::Bool(value) => Constant::Bool(*value),
+        HirConstant::Unit => Constant::Unit,
+        HirConstant::Null => return None,
+    })
+}
+
+fn const_int_value(constant: &Constant) -> Option<i128> {
+    match constant {
+        Constant::Int {
+            magnitude,
+            negative,
+            ..
+        } => {
+            let value = i128::try_from(*magnitude).ok()?;
+            Some(if *negative { -value } else { value })
+        }
+        _ => None,
+    }
+}
+
+fn eval_const_binary(op: BinaryOp, left: &Constant, right: &Constant) -> Option<Constant> {
+    if let (Constant::Float(a), Constant::Float(b)) = (left, right) {
+        let value = match op {
+            BinaryOp::Add => a + b,
+            BinaryOp::Sub => a - b,
+            BinaryOp::Mul => a * b,
+            BinaryOp::Div => a / b,
+            BinaryOp::Rem => a % b,
+            _ => return None,
+        };
+        return Some(Constant::Float(value));
+    }
+    let a = const_int_value(left)?;
+    let b = const_int_value(right)?;
+    let tag = match left {
+        Constant::Int { tag, .. } => *tag,
+        _ => TypeTag::Other,
+    };
+    let value = match op {
+        BinaryOp::Add => a.checked_add(b)?,
+        BinaryOp::Sub => a.checked_sub(b)?,
+        BinaryOp::Mul => a.checked_mul(b)?,
+        BinaryOp::Div => a.checked_div(b)?,
+        BinaryOp::Rem => a.checked_rem(b)?,
+        BinaryOp::BitAnd => a & b,
+        BinaryOp::BitOr => a | b,
+        BinaryOp::BitXor => a ^ b,
+        BinaryOp::Shl => a.checked_shl(u32::try_from(b).ok()?)?,
+        BinaryOp::Shr => a.checked_shr(u32::try_from(b).ok()?)?,
+        _ => return None,
+    };
+    Some(Constant::Int {
+        magnitude: value.unsigned_abs(),
+        negative: value < 0,
+        tag,
+    })
+}

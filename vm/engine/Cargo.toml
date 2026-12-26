@@ -1,0 +1,22 @@
+[package]
+name = "nexa-vm"
+description = "Stack-based bytecode virtual machine for NEXA"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nexa-source = { path = "../../compiler/source" }
+nexa-parser = { path = "../../compiler/parser" }
+nexa-semantic = { path = "../../compiler/semantic" }
+nexa-mir = { path = "../../compiler/mir" }
+nexa-ffi = { path = "../../compiler/ffi" }
+nexa-bytecode = { path = "../../backend/bytecode" }
+
+[dev-dependencies]
+nexa-llvm = { path = "../../backend/llvm" }
+
+[lints]
+workspace = true

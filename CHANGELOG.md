@@ -64,6 +64,21 @@ uses [Semantic Versioning](https://semver.org/).
   with ABI compatibility matrix (`specs/ffi-spec.md`), guides
   (`docs/ffi-c.md`, `docs/ffi-cpp.md`, `docs/ffi-rust.md`), ADR 0003,
   and `examples/ffi/*.nx`. The bytecode VM moves to a later milestone.
+- Bytecode + NEXA VM (Milestone 7): versioned `.nxbc` format with
+  constant pool, function table and line tables (`specs/bytecode.md`),
+  `nexa-bytecode` MIR-to-bytecode compiler and verifier (index bounds,
+  jump boundaries, call arity, stack-depth consistency — `NX0603`),
+  and `nexa-vm` stack interpreter with checked integer arithmetic,
+  bounds-checked indexing, structured runtime errors (`NX0604`),
+  call-depth/instruction limits, and captured `print` output. Enums,
+  `Option`/`Result` and `?` run on the VM; native FFI on the VM is
+  `NX0401` and `spawn`/`await` is `NX0601` until the runtime
+  milestone. Differential tests check VM/native parity on the shared
+  subset. See ADR 0004 and `examples/vm/*.nx`.
+- Fixed `?`/match-arm and block-tail lowering marking pattern bindings
+  dead before the result was assigned (spurious `NX0302`), HIR
+  indirect calls through local function-typed bindings, and semantic
+  assignment through `&mut` field/index places (`self.n += 1`).
 - Example program `examples/hello.nx` (the v0.1.0 acceptance program).
 - CI workflow definition (`.github/workflows/ci.yml`): build, test,
   rustfmt check and Clippy on Linux, Windows and macOS. Note: pushing it
