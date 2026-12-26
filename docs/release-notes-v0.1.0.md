@@ -112,6 +112,7 @@ Apache-2.0.
 | Windows x86_64 | `nexa-v0.1.0-x86_64-pc-windows-msvc.zip` |
 | macOS Intel | `nexa-v0.1.0-x86_64-apple-darwin.tar.gz` |
 | macOS Apple Silicon | `nexa-v0.1.0-aarch64-apple-darwin.tar.gz` |
+| Android/Termux ARM64 | `nexa-v0.1.0-aarch64-linux-android.tar.gz` (added by the updated release workflow; appears from the next release — until then build in Termux from source, see docs/install.md) |
 | Checksums | `SHA256SUMS` |
 
 One-line install (Linux/macOS):

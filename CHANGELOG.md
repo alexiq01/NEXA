@@ -8,6 +8,12 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Android/Termux support: Termux section in `docs/install.md` (build
+  from source in Termux today; Linux-gnu binaries do not run on
+  Android/bionic), `install.sh` detects Termux and selects the
+  `aarch64-linux-android` asset installing into `$PREFIX/bin`, and the
+  release workflow cross-compiles that asset with the Android NDK
+  (build-verified in CI, device-verified in Termux).
 - Installation for every platform: `install.sh` (Linux/macOS) and
   `install.ps1` (Windows) one-line installers with SHA-256 verification,
   `scripts/package.sh` / `scripts/package.ps1` producing

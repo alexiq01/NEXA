@@ -1,31 +1,56 @@
 #!/bin/sh
-# NEXA installer for Linux and macOS.
+# NEXA installer for Linux, macOS, and Android (Termux).
 #
 #   curl -fsSL https://raw.githubusercontent.com/alexiq01/NEXA/main/install.sh | sh
 #
 # Environment overrides:
 #   NEXA_VERSION      release to install, e.g. v0.1.0 (default: latest)
-#   NEXA_INSTALL_DIR  where nexac/nexa go (default: ~/.local/bin)
+#   NEXA_INSTALL_DIR  where nexac/nexa go (default: ~/.local/bin,
+#                     or $PREFIX/bin inside Termux)
 #   NEXA_DOWNLOAD_BASE  base URL or file:// dir containing the assets
 #                       (used by tests and mirrors)
+#   NEXA_OS/NEXA_ARCH   override platform detection (used by tests)
 set -eu
 
 REPO="alexiq01/NEXA"
-INSTALL_DIR="${NEXA_INSTALL_DIR:-$HOME/.local/bin}"
 
-os="$(uname -s)"
-arch="$(uname -m)"
-case "$os/$arch" in
-  Linux/x86_64)            target="x86_64-unknown-linux-gnu" ;;
-  Linux/aarch64|Linux/arm64) target="aarch64-unknown-linux-gnu" ;;
-  Darwin/x86_64)           target="x86_64-apple-darwin" ;;
-  Darwin/arm64)            target="aarch64-apple-darwin" ;;
-  *)
-    echo "error: unsupported platform $os/$arch" >&2
-    echo "Build from source instead: https://github.com/$REPO/blob/main/docs/install.md" >&2
-    exit 1
-    ;;
-esac
+os="${NEXA_OS:-$(uname -s)}"
+arch="${NEXA_ARCH:-$(uname -m)}"
+uname_o="$(uname -o 2>/dev/null || true)"
+
+# Termux on Android: the prebuilt Linux-gnu binaries cannot run there
+# (glibc vs Android's bionic), so select the Android (bionic) asset.
+is_termux=0
+case "${PREFIX:-}" in *com.termux*) is_termux=1 ;; esac
+if [ "$os" = "Android" ] || [ "$uname_o" = "Android" ]; then
+  is_termux=1
+fi
+
+if [ "$is_termux" = 1 ]; then
+  case "$arch" in
+    aarch64|arm64) target="aarch64-linux-android" ;;
+    *)
+      echo "error: unsupported Android architecture $arch (only aarch64 prebuilt)" >&2
+      echo "Build from source in Termux instead: https://github.com/$REPO/blob/main/docs/install.md#android-termux" >&2
+      exit 1
+      ;;
+  esac
+  # $PREFIX/bin is already on PATH in Termux.
+  INSTALL_DIR="${NEXA_INSTALL_DIR:-${PREFIX:-$HOME/.local}/bin}"
+else
+  INSTALL_DIR="${NEXA_INSTALL_DIR:-$HOME/.local/bin}"
+  case "$os/$arch" in
+    Linux/x86_64)            target="x86_64-unknown-linux-gnu" ;;
+    Linux/aarch64|Linux/arm64) target="aarch64-unknown-linux-gnu" ;;
+    Darwin/x86_64)           target="x86_64-apple-darwin" ;;
+    Darwin/arm64)            target="aarch64-apple-darwin" ;;
+    *)
+      echo "error: unsupported platform $os/$arch" >&2
+      echo "Build from source instead: https://github.com/$REPO/blob/main/docs/install.md" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 version="${NEXA_VERSION:-}"
 if [ -z "$version" ] && [ -z "${NEXA_DOWNLOAD_BASE:-}" ]; then

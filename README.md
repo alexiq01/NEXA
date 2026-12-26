@@ -44,6 +44,13 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/alexiq01/NEXA/main/install.ps1 | iex
 ```
 
+Android (Termux): install Termux from F-Droid, then
+`pkg update && pkg install rust clang git`, clone, and
+`cargo install --path cli` — see the
+[Termux section](docs/install.md#android-termux). (Linux-gnu prebuilt
+binaries do not run on Android; an `aarch64-linux-android` prebuilt
+asset joins the releases from the next one.)
+
 Prebuilt binaries for Linux (x86_64/ARM64), Windows x86_64, and macOS
 (Intel/Apple Silicon) are attached to each
 [GitHub Release](https://github.com/alexiq01/NEXA/releases) with SHA-256

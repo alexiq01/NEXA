@@ -1,6 +1,9 @@
 #!/bin/sh
 # Build release binaries and package them as dist/nexa-v<version>-<target>.tar.gz
 # Usage: scripts/package.sh [target-triple]   (default: host)
+# For aarch64-linux-android (Termux) the caller must provide the NDK
+# linker via CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER (see release.yml);
+# the packaging itself is target-generic.
 set -eu
 cd "$(dirname "$0")/.."
 
