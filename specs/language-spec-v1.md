@@ -78,7 +78,8 @@ fn add(a: i64, b: i64) -> i64 {
 - Omitting `-> T` means the function returns `Unit`.
 - The entry point is `fn main() -> i32`; its return value is the exit code.
 - `print(value)` writes a value followed by a newline (standard library,
-  Milestone 9; the VM provides it from Milestone 6 so early programs run).
+  Milestone 9; the native backend provides it from Milestone 6 so early
+  programs run). `is_null(ptr)` is the other current builtin.
 
 ## 5. Control flow
 
@@ -169,11 +170,31 @@ task runs independently of the spawner.
 
 | Target | Backend | Milestone |
 |---|---|---|
-| `vm` | Custom bytecode + NEXA VM (stack-based, verified) | 6 |
-| `native` | LLVM IR → object files → linked executable | 7 |
+| `native` | LLVM IR → object files → linked executable | 6 |
+| `vm` | Custom bytecode + NEXA VM (stack-based, verified) | later |
 
-Both targets implement this specification identically. JIT compilation is a
-future feature and is not advertised until implemented.
+The milestone order was revised in Milestone 6 (see ADR 0003): polyglot
+native interoperability (C, C++, Rust through the C ABI) required a native
+backend first, so a minimal real LLVM backend landed with the FFI and the
+bytecode VM moved later. The native backend supports a documented subset
+of the language and reports `NX0501` for the rest; it never silently
+miscompiles. Native FFI is not available on the VM target: selecting it
+there is diagnostic `NX0401`. JIT compilation is a future feature and is
+not advertised until implemented.
+
+## 11a. Foreign function interface (Milestone 6)
+
+NEXA calls C libraries directly, and C++ and Rust libraries through a
+C ABI bridge — the C ABI is the only stable foreign boundary. Foreign
+functions are declared in `extern "C"` blocks, are callable only inside
+`unsafe`, and may only use FFI-safe types (fixed-width integers, floats,
+one-byte `bool`, raw pointers, `#[repr(C)]` structs, opaque types behind
+pointers, C function pointers, `Unit` as `void`). Ownership across the
+boundary is annotated with `#[ffi(borrowed)]`,
+`#[ffi(owned, release = "...")]` and `#[ffi(nullable)]` and checked by
+the compiler. The full rules, ABI compatibility matrix, error-boundary
+requirements and diagnostics `NX0401`–`NX0408` are specified in
+[ffi-spec.md](ffi-spec.md).
 
 ## 12. Diagnostics
 

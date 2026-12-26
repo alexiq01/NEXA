@@ -19,10 +19,11 @@
 pub mod ast;
 
 use ast::{
-    AssignOp, BinaryOp, Block, ConstDecl, EnumDecl, Expr, ExprKind, Field, FnDecl, FnSignature,
-    GenericKind, GenericParam, Ident, ImplDecl, Item, ItemKind, MatchArm, MatchBody, Param, Path,
-    Pattern, PatternKind, Program, ResourceDecl, ResourceEntry, Stmt, StmtKind, StructDecl,
-    TraitDecl, Type, TypeKind, UnaryOp, UseDecl, Variant, VariantKind,
+    AssignOp, AttrArg, Attribute, BinaryOp, Block, ConstDecl, EnumDecl, Expr, ExprKind,
+    ExternBlock, ExternFn, Field, FnDecl, FnSignature, GenericKind, GenericParam, Ident, ImplDecl,
+    Item, ItemKind, MatchArm, MatchBody, Param, Path, Pattern, PatternKind, Program, ResourceDecl,
+    ResourceEntry, Stmt, StmtKind, StructDecl, TraitDecl, Type, TypeKind, UnaryOp, UseDecl,
+    Variant, VariantKind,
 };
 use nexa_lexer::{lex, Token, TokenKind};
 use nexa_source::{Diagnostic, SourceFile, Span};
@@ -201,6 +202,8 @@ impl Parser {
                 | TokenKind::Const
                 | TokenKind::Use
                 | TokenKind::Resource
+                | TokenKind::Extern
+                | TokenKind::Hash
                 | TokenKind::Eof => return,
                 TokenKind::Semicolon | TokenKind::RBrace => {
                     self.advance();
@@ -329,8 +332,134 @@ impl Parser {
         })
     }
 
+    fn parse_attributes(&mut self) -> PResult<Vec<Attribute>> {
+        let mut attrs = Vec::new();
+        while self.at(&TokenKind::Hash) {
+            let start = self.advance().span.start;
+            self.expect(&TokenKind::LBracket)?;
+            let name = self.parse_ident()?;
+            let mut args = Vec::new();
+            if self.eat(&TokenKind::LParen) {
+                if !self.at(&TokenKind::RParen) {
+                    loop {
+                        match self.kind().clone() {
+                            TokenKind::StringLiteral(v) => {
+                                let span = self.advance().span;
+                                args.push(AttrArg::Str(v, span));
+                            }
+                            TokenKind::Ident(_) => {
+                                let ident = self.parse_ident()?;
+                                if self.eat(&TokenKind::Eq) {
+                                    if let TokenKind::StringLiteral(v) = self.kind().clone() {
+                                        let span = self.advance().span;
+                                        args.push(AttrArg::KeyValue {
+                                            key: ident,
+                                            value: v,
+                                            span,
+                                        });
+                                    } else {
+                                        let span = self.current().span;
+                                        self.error(
+                                            "NX0101",
+                                            "expected a string value in attribute".to_owned(),
+                                            span,
+                                        );
+                                        return Err(());
+                                    }
+                                } else {
+                                    args.push(AttrArg::Ident(ident));
+                                }
+                            }
+                            _ => {
+                                let span = self.current().span;
+                                let found = self.kind().describe();
+                                self.error(
+                                    "NX0101",
+                                    format!("expected an attribute argument, found {found}"),
+                                    span,
+                                );
+                                return Err(());
+                            }
+                        }
+                        if self.eat(&TokenKind::Comma) {
+                            if self.at(&TokenKind::RParen) {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen)?;
+            }
+            let end = self.expect(&TokenKind::RBracket)?.span.end;
+            attrs.push(Attribute {
+                name,
+                args,
+                span: Span::new(start, end),
+            });
+        }
+        Ok(attrs)
+    }
+
+    fn parse_extern_block(&mut self) -> PResult<ExternBlock> {
+        self.expect(&TokenKind::Extern)?;
+        let (abi, abi_span) = if let TokenKind::StringLiteral(v) = self.kind().clone() {
+            let span = self.advance().span;
+            (v, span)
+        } else {
+            let span = self.current().span;
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "NX0101",
+                    "expected an ABI string after `extern`, e.g. `extern \"C\"`".to_owned(),
+                    span,
+                )
+                .with_help("only the C ABI is supported: extern \"C\" { ... }"),
+            );
+            return Err(());
+        };
+        self.expect(&TokenKind::LBrace)?;
+        let mut functions = Vec::new();
+        let mut opaque_types = Vec::new();
+        while !self.at(&TokenKind::RBrace) && !self.at_eof() {
+            let attributes = self.parse_attributes()?;
+            if self.eat(&TokenKind::Struct) {
+                // Opaque foreign type: `struct Foo;`
+                let name = self.parse_ident()?;
+                self.expect(&TokenKind::Semicolon)?;
+                opaque_types.push(name);
+                continue;
+            }
+            let start = self.current().span.start;
+            if self.expect(&TokenKind::Fn).is_err() {
+                self.synchronize_statement();
+                continue;
+            }
+            let name = self.parse_ident()?;
+            let params = self.parse_params()?;
+            let return_type = self.parse_return_type()?;
+            let end = self.expect(&TokenKind::Semicolon)?.span.end;
+            functions.push(ExternFn {
+                attributes,
+                name,
+                params,
+                return_type,
+                span: Span::new(start, end),
+            });
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(ExternBlock {
+            abi,
+            abi_span,
+            functions,
+            opaque_types,
+        })
+    }
+
     fn parse_item(&mut self) -> PResult<Item> {
         let start = self.current().span.start;
+        let attributes = self.parse_attributes()?;
         let public = self.eat(&TokenKind::Pub);
         let kind = match self.kind() {
             TokenKind::Fn | TokenKind::Task => ItemKind::Fn(self.parse_fn_decl()?),
@@ -341,13 +470,14 @@ impl Parser {
             TokenKind::Const => ItemKind::Const(self.parse_const_decl()?),
             TokenKind::Use => ItemKind::Use(self.parse_use_decl()?),
             TokenKind::Resource => ItemKind::Resource(self.parse_resource_decl()?),
+            TokenKind::Extern => ItemKind::ExternBlock(self.parse_extern_block()?),
             _ => {
                 let span = self.current().span;
                 let found = self.kind().describe();
                 self.diagnostics.push(
                     Diagnostic::error("NX0105", format!("expected an item, found {found}"), span)
                         .with_help(
-                        "items are fn, task fn, struct, enum, trait, impl, const, use or resource",
+                        "items are fn, task fn, struct, enum, trait, impl, const, use, resource or extern",
                     ),
                 );
                 return Err(());
@@ -356,6 +486,7 @@ impl Parser {
         let end = self.tokens[self.pos.saturating_sub(1)].span.end;
         Ok(Item {
             public,
+            attributes,
             kind,
             span: Span::new(start, end),
         })
@@ -419,12 +550,14 @@ impl Parser {
         }
         loop {
             let start = self.current().span.start;
+            let attributes = self.parse_attributes()?;
             let mutable = self.eat(&TokenKind::Var);
             let name = self.parse_param_name()?;
             self.expect(&TokenKind::Colon)?;
             let ty = self.parse_type()?;
             let end = ty.span.end;
             params.push(Param {
+                attributes,
                 mutable,
                 name,
                 ty,
@@ -763,6 +896,25 @@ impl Parser {
                     TypeKind::Tuple(elems)
                 }
             }
+            TokenKind::Star => {
+                self.advance();
+                let mutable = if self.eat(&TokenKind::Mut) {
+                    true
+                } else if self.eat(&TokenKind::Const) {
+                    false
+                } else {
+                    let span = self.current().span;
+                    self.error(
+                        "NX0104",
+                        "expected `const` or `mut` after `*` in a pointer type".to_owned(),
+                        span,
+                    );
+                    return Err(());
+                };
+                let inner = Box::new(self.parse_type()?);
+                TypeKind::Pointer { mutable, inner }
+            }
+            TokenKind::Fn | TokenKind::Extern => self.parse_fn_pointer_type(start)?,
             TokenKind::Ident(_) | TokenKind::SelfType => self.parse_named_type()?,
             _ => {
                 let span = self.current().span;
@@ -775,6 +927,52 @@ impl Parser {
         Ok(Type {
             kind,
             span: Span::new(start, end),
+        })
+    }
+
+    fn parse_fn_pointer_type(&mut self, start: u32) -> PResult<TypeKind> {
+        let extern_c = self.eat(&TokenKind::Extern);
+        if extern_c {
+            if matches!(self.kind(), TokenKind::StringLiteral(v) if v == "C") {
+                self.advance();
+            } else {
+                let span = self.current().span;
+                self.error(
+                    "NX0104",
+                    "expected `\"C\"` after `extern` in a function pointer type".to_owned(),
+                    span,
+                );
+                return Err(());
+            }
+        }
+        self.expect(&TokenKind::Fn)?;
+        self.expect(&TokenKind::LParen)?;
+        let mut params = Vec::new();
+        if !self.at(&TokenKind::RParen) {
+            loop {
+                params.push(self.parse_type()?);
+                if self.eat(&TokenKind::Comma) {
+                    if self.at(&TokenKind::RParen) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        let ret = if self.eat(&TokenKind::Arrow) {
+            Box::new(self.parse_type()?)
+        } else {
+            Box::new(Type {
+                kind: TypeKind::Unit,
+                span: Span::new(start, start),
+            })
+        };
+        Ok(TypeKind::FnPointer {
+            extern_c,
+            params,
+            ret,
         })
     }
 
@@ -1065,7 +1263,7 @@ impl Parser {
 
     fn parse_factor(&mut self) -> PResult<Expr> {
         self.parse_binary_level(
-            Self::parse_unary,
+            Self::parse_cast,
             &[
                 (TokenKind::Star, BinaryOp::Mul),
                 (TokenKind::Slash, BinaryOp::Div),
@@ -1097,6 +1295,25 @@ impl Parser {
                 span,
             };
         }
+    }
+
+    /// Casts bind looser than unary operators: `&mut x as *mut i32` casts
+    /// the reference, and `-1 as i64` casts the negated value.
+    fn parse_cast(&mut self) -> PResult<Expr> {
+        let mut expr = self.parse_unary()?;
+        while matches!(self.kind(), TokenKind::As) {
+            self.advance();
+            let ty = self.parse_type()?;
+            let span = expr.span.join(ty.span);
+            expr = Expr {
+                kind: ExprKind::Cast {
+                    value: Box::new(expr),
+                    ty,
+                },
+                span,
+            };
+        }
+        Ok(expr)
     }
 
     fn parse_unary(&mut self) -> PResult<Expr> {

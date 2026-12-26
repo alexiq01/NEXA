@@ -31,6 +31,14 @@
 //! - `NX0223` `?` used on a non-`Option`/`Result` value or in a function
 //!   that does not return `Option`/`Result`
 //! - `NX0224` wrong number of generic arguments
+//! - `NX0401` unsupported foreign ABI (only `extern "C"`)
+//! - `NX0402` type is not FFI-safe in a foreign signature / `repr(C)` struct
+//! - `NX0403` invalid FFI ownership annotation
+//! - `NX0404` unsafe FFI/pointer operation outside an `unsafe` block
+//! - `NX0405` missing external symbol (link-time, reported by the backend)
+//! - `NX0406` unsupported C++ ABI operation (use a C ABI bridge)
+//! - `NX0407` invalid FFI declaration or attribute
+//! - `NX0408` unhandled foreign error boundary
 //!
 //! Documented limits of this milestone:
 //! - `print` and `panic` are builtins until the standard library lands
@@ -56,9 +64,10 @@ mod types;
 pub use types::{FloatTy, IntTy, Ty};
 
 use nexa_parser::ast::{
-    AssignOp, BinaryOp, Block, ConstDecl, EnumDecl, Expr, ExprKind, FnDecl, GenericKind, Ident,
-    ImplDecl, ItemKind, MatchBody, Param, Path, Pattern, PatternKind, Program, ResourceDecl, Stmt,
-    StmtKind, StructDecl, TraitDecl, Type, TypeKind, UnaryOp, VariantKind,
+    AssignOp, AttrArg, Attribute, BinaryOp, Block, ConstDecl, EnumDecl, Expr, ExprKind,
+    ExternBlock, ExternFn, FnDecl, GenericKind, Ident, ImplDecl, Item, ItemKind, MatchBody, Param,
+    Path, Pattern, PatternKind, Program, ResourceDecl, Stmt, StmtKind, StructDecl, TraitDecl, Type,
+    TypeKind, UnaryOp, VariantKind,
 };
 use nexa_source::{Diagnostic, SourceFile, Span};
 use std::collections::HashMap;
@@ -72,12 +81,31 @@ pub struct SymbolInfo {
     pub ty: Option<Ty>,
 }
 
+/// Ownership annotation on an FFI parameter or return value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FfiOwnership {
+    #[default]
+    Unspecified,
+    /// Callee/caller borrows the pointer; ownership does not transfer.
+    Borrowed,
+    /// Ownership transfers; the receiver must call the release function.
+    Owned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FfiAnnotation {
+    pub ownership: FfiOwnership,
+    pub release: Option<String>,
+    pub nullable: bool,
+}
+
 /// One function/method parameter as resolved by semantic analysis.
 #[derive(Debug, Clone)]
 pub struct ParamInfo {
     pub name: String,
     pub ty: Ty,
     pub mutable: bool,
+    pub ffi: FfiAnnotation,
 }
 
 /// A resolved function or method signature.
@@ -89,6 +117,13 @@ pub struct FunctionInfo {
     pub is_task: bool,
     pub generics: Vec<String>,
     pub span: Span,
+    /// Declared in an `extern "C"` block (no NEXA body).
+    pub is_extern: bool,
+    /// Symbol name at link time (rename via `#[ffi(symbol = "...")]`).
+    pub link_name: String,
+    /// Library from `#[link(name = "...")]` on the extern block, if any.
+    pub link_lib: Option<String>,
+    pub ffi_return: FfiAnnotation,
 }
 
 /// A resolved enum variant definition.
@@ -107,6 +142,8 @@ pub enum DefinitionInfo {
         fields: Vec<(String, Ty)>,
         generics: Vec<String>,
         span: Span,
+        repr_c: bool,
+        opaque: bool,
     },
     Enum {
         variants: Vec<(String, VariantInfo)>,
@@ -219,6 +256,36 @@ struct FnSig {
     is_task: bool,
     generics: Vec<String>,
     span: Span,
+    is_extern: bool,
+    link_name: String,
+    link_lib: Option<String>,
+    ffi_params: Vec<FfiAnnotation>,
+    ffi_return: FfiAnnotation,
+}
+
+impl FnSig {
+    fn plain(
+        name: String,
+        params: Vec<(String, Ty, bool)>,
+        ret: Ty,
+        is_task: bool,
+        generics: Vec<String>,
+        span: Span,
+    ) -> Self {
+        Self {
+            link_name: name.clone(),
+            name,
+            params,
+            ret,
+            is_task,
+            generics,
+            span,
+            is_extern: false,
+            link_lib: None,
+            ffi_params: Vec::new(),
+            ffi_return: FfiAnnotation::default(),
+        }
+    }
 }
 
 impl FnSig {
@@ -238,16 +305,22 @@ impl FunctionInfo {
             params: sig
                 .params
                 .iter()
-                .map(|(name, ty, mutable)| ParamInfo {
+                .enumerate()
+                .map(|(i, (name, ty, mutable))| ParamInfo {
                     name: name.clone(),
                     ty: ty.clone(),
                     mutable: *mutable,
+                    ffi: sig.ffi_params.get(i).cloned().unwrap_or_default(),
                 })
                 .collect(),
             ret: sig.ret.clone(),
             is_task: sig.is_task,
             generics: sig.generics.clone(),
             span: sig.span,
+            is_extern: sig.is_extern,
+            link_name: sig.link_name.clone(),
+            link_lib: sig.link_lib.clone(),
+            ffi_return: sig.ffi_return.clone(),
         }
     }
 }
@@ -266,6 +339,8 @@ enum Symbol {
         fields: Vec<(String, Ty)>,
         generics: Vec<String>,
         span: Span,
+        repr_c: bool,
+        opaque: bool,
     },
     Enum {
         variants: Vec<(String, VariantDef)>,
@@ -332,6 +407,7 @@ struct Analyzer {
     self_type: Option<Ty>,
     current_return: Option<Ty>,
     loop_depth: usize,
+    unsafe_depth: usize,
     expr_types: HashMap<(u32, u32), Ty>,
     type_types: HashMap<(u32, u32), Ty>,
 }
@@ -384,10 +460,14 @@ impl Analyzer {
                         fields,
                         generics,
                         span,
+                        repr_c,
+                        opaque,
                     } => DefinitionInfo::Struct {
                         fields: fields.clone(),
                         generics: generics.clone(),
                         span: *span,
+                        repr_c: *repr_c,
+                        opaque: *opaque,
                     },
                     Symbol::Enum {
                         variants,
@@ -428,73 +508,106 @@ impl Analyzer {
 
     // -- pass 1: collect ---------------------------------------------------
 
-    fn collect(&mut self, program: &Program) {
-        // Phase A: register names so items can reference each other
-        // regardless of order.
-        for item in &program.items {
-            let (name, symbol): (Option<&Ident>, Option<Symbol>) = match &item.kind {
-                ItemKind::Fn(decl) => (
-                    Some(&decl.name),
-                    Some(Symbol::Fn(FnSig {
-                        name: decl.name.name.clone(),
-                        params: Vec::new(),
-                        ret: Ty::Unknown,
-                        is_task: decl.is_task,
-                        generics: generic_names(&decl.generics),
-                        span: decl.name.span,
-                    })),
-                ),
-                ItemKind::Struct(decl) => (
-                    Some(&decl.name),
-                    Some(Symbol::Struct {
-                        fields: Vec::new(),
-                        generics: generic_names(&decl.generics),
-                        span: decl.name.span,
-                    }),
-                ),
-                ItemKind::Enum(decl) => (
-                    Some(&decl.name),
-                    Some(Symbol::Enum {
-                        variants: Vec::new(),
-                        generics: generic_names(&decl.generics),
-                        span: decl.name.span,
-                    }),
-                ),
-                ItemKind::Trait(decl) => (
-                    Some(&decl.name),
-                    Some(Symbol::Trait {
-                        methods: Vec::new(),
-                        span: decl.name.span,
-                    }),
-                ),
-                ItemKind::Const(decl) => (
-                    Some(&decl.name),
-                    Some(Symbol::Const {
-                        ty: Ty::Unknown,
-                        span: decl.name.span,
-                    }),
-                ),
-                ItemKind::Resource(decl) => (
-                    Some(&decl.name),
-                    Some(Symbol::Resource {
-                        span: decl.name.span,
-                    }),
-                ),
-                ItemKind::Use(decl) => {
-                    let bound = decl
-                        .alias
-                        .as_ref()
-                        .map_or_else(|| decl.path.segments.last().cloned(), |a| Some(a.clone()));
-                    if let Some(ident) = bound {
-                        self.insert_symbol(&ident, Symbol::Import { span: ident.span });
-                    }
-                    (None, None)
+    /// Phase A of collection: register one item's name so items can
+    /// reference each other regardless of order.
+    fn register_item_name(&mut self, item: &Item) {
+        let (name, symbol): (Option<&Ident>, Option<Symbol>) = match &item.kind {
+            ItemKind::Fn(decl) => (
+                Some(&decl.name),
+                Some(Symbol::Fn(FnSig::plain(
+                    decl.name.name.clone(),
+                    Vec::new(),
+                    Ty::Unknown,
+                    decl.is_task,
+                    generic_names(&decl.generics),
+                    decl.name.span,
+                ))),
+            ),
+            ItemKind::Struct(decl) => (
+                Some(&decl.name),
+                Some(Symbol::Struct {
+                    fields: Vec::new(),
+                    generics: generic_names(&decl.generics),
+                    span: decl.name.span,
+                    repr_c: is_repr_c(&item.attributes),
+                    opaque: false,
+                }),
+            ),
+            ItemKind::Enum(decl) => (
+                Some(&decl.name),
+                Some(Symbol::Enum {
+                    variants: Vec::new(),
+                    generics: generic_names(&decl.generics),
+                    span: decl.name.span,
+                }),
+            ),
+            ItemKind::Trait(decl) => (
+                Some(&decl.name),
+                Some(Symbol::Trait {
+                    methods: Vec::new(),
+                    span: decl.name.span,
+                }),
+            ),
+            ItemKind::Const(decl) => (
+                Some(&decl.name),
+                Some(Symbol::Const {
+                    ty: Ty::Unknown,
+                    span: decl.name.span,
+                }),
+            ),
+            ItemKind::Resource(decl) => (
+                Some(&decl.name),
+                Some(Symbol::Resource {
+                    span: decl.name.span,
+                }),
+            ),
+            ItemKind::Use(decl) => {
+                let bound = decl
+                    .alias
+                    .as_ref()
+                    .map_or_else(|| decl.path.segments.last().cloned(), |a| Some(a.clone()));
+                if let Some(ident) = bound {
+                    self.insert_symbol(&ident, Symbol::Import { span: ident.span });
                 }
-                ItemKind::Impl(_) => (None, None),
-            };
-            if let (Some(ident), Some(symbol)) = (name, symbol) {
-                self.insert_symbol(ident, symbol);
+                (None, None)
             }
+            ItemKind::Impl(_) => (None, None),
+            ItemKind::ExternBlock(block) => {
+                for opaque in &block.opaque_types {
+                    self.insert_symbol(
+                        opaque,
+                        Symbol::Struct {
+                            fields: Vec::new(),
+                            generics: Vec::new(),
+                            span: opaque.span,
+                            repr_c: true,
+                            opaque: true,
+                        },
+                    );
+                }
+                for f in &block.functions {
+                    let mut sig = FnSig::plain(
+                        f.name.name.clone(),
+                        Vec::new(),
+                        Ty::Unknown,
+                        false,
+                        Vec::new(),
+                        f.name.span,
+                    );
+                    sig.is_extern = true;
+                    self.insert_symbol(&f.name, Symbol::Fn(sig));
+                }
+                (None, None)
+            }
+        };
+        if let (Some(ident), Some(symbol)) = (name, symbol) {
+            self.insert_symbol(ident, symbol);
+        }
+    }
+
+    fn collect(&mut self, program: &Program) {
+        for item in &program.items {
+            self.register_item_name(item);
         }
 
         // Phase B: resolve signatures and fields.
@@ -518,7 +631,397 @@ impl Analyzer {
                     }
                 }
                 ItemKind::Impl(decl) => self.collect_impl(decl),
+                ItemKind::ExternBlock(block) => self.collect_extern(item, block),
                 ItemKind::Use(_) | ItemKind::Resource(_) => {}
+            }
+        }
+        self.validate_repr_c_structs();
+    }
+
+    // -- FFI (Milestone 6) --------------------------------------------------
+
+    fn collect_extern(&mut self, item: &Item, block: &ExternBlock) {
+        if block.abi != "C" {
+            let code = if block.abi.starts_with("C++") || block.abi == "cpp" {
+                "NX0406"
+            } else {
+                "NX0401"
+            };
+            self.error_help(
+                code,
+                format!("unsupported foreign ABI `extern \"{}\"`", block.abi),
+                block.abi_span,
+                "only extern \"C\" is supported; C++ and Rust libraries are called through a C ABI bridge",
+            );
+        }
+        let link_lib = self.link_lib_of(item);
+        for f in &block.functions {
+            self.collect_extern_fn(f, link_lib.as_ref());
+        }
+    }
+
+    fn link_lib_of(&mut self, item: &Item) -> Option<String> {
+        let mut link_lib = None;
+        for attr in &item.attributes {
+            match attr.name.name.as_str() {
+                "link" => match attr.value_of("name") {
+                    Some(name) if !name.is_empty() => link_lib = Some(name.to_owned()),
+                    _ => self.error_help(
+                        "NX0407",
+                        "#[link] requires a library name",
+                        attr.span,
+                        "write #[link(name = \"m\")] on the extern block",
+                    ),
+                },
+                other => self.error(
+                    "NX0407",
+                    format!("unknown attribute `#[{other}]` on an extern block"),
+                    attr.span,
+                ),
+            }
+        }
+        link_lib
+    }
+
+    fn collect_extern_fn(&mut self, f: &ExternFn, link_lib: Option<&String>) {
+        {
+            let params: Vec<(String, Ty, bool)> = f
+                .params
+                .iter()
+                .map(|param| {
+                    (
+                        param.name.name.clone(),
+                        self.resolve_type(&param.ty),
+                        param.mutable,
+                    )
+                })
+                .collect();
+            let ret = f
+                .return_type
+                .as_ref()
+                .map_or(Ty::Unit, |t| self.resolve_type(t));
+            let mut sig = FnSig::plain(
+                f.name.name.clone(),
+                params,
+                ret,
+                false,
+                Vec::new(),
+                f.name.span,
+            );
+            sig.is_extern = true;
+            sig.link_lib = link_lib.cloned();
+            // Attributes on the declaration describe the return value and
+            // the link symbol.
+            for attr in &f.attributes {
+                match attr.name.name.as_str() {
+                    "ffi" => {
+                        sig.ffi_return = self.parse_ffi_annotation(attr, true);
+                        if let Some(symbol) = attr.value_of("symbol") {
+                            if symbol.is_empty() {
+                                self.error(
+                                    "NX0407",
+                                    "ffi symbol name must not be empty",
+                                    attr.span,
+                                );
+                            } else {
+                                symbol.clone_into(&mut sig.link_name);
+                            }
+                        }
+                    }
+                    other => self.error(
+                        "NX0407",
+                        format!("unknown attribute `#[{other}]` on an extern function"),
+                        attr.span,
+                    ),
+                }
+            }
+            sig.ffi_params = f
+                .params
+                .iter()
+                .map(|param| {
+                    let mut ann = FfiAnnotation::default();
+                    for attr in &param.attributes {
+                        if attr.name.name == "ffi" {
+                            ann = self.parse_ffi_annotation(attr, false);
+                        } else {
+                            self.error(
+                                "NX0407",
+                                format!(
+                                    "unknown attribute `#[{}]` on an extern parameter",
+                                    attr.name.name
+                                ),
+                                attr.span,
+                            );
+                        }
+                    }
+                    ann
+                })
+                .collect();
+            self.validate_extern_signature(f, &sig);
+            if let Some(Symbol::Fn(slot)) = self.symbols.get_mut(&f.name.name) {
+                *slot = sig;
+            }
+        }
+    }
+
+    /// repr(C) struct fields must themselves be FFI-safe. Runs once after
+    /// collection, when all definitions are known.
+    /// FFI-safety and annotation checks for one extern signature.
+    fn validate_extern_signature(&mut self, f: &ExternFn, sig: &FnSig) {
+        // FFI-safety of every type in the signature.
+        for (param, (_, ty, _)) in f.params.iter().zip(sig.params.iter()) {
+            if *ty == Ty::Unit {
+                self.error(
+                    "NX0402",
+                    format!(
+                        "parameter `{}` of extern function `{}` has type Unit; C has no Unit parameter",
+                        param.name.name, f.name.name
+                    ),
+                    param.ty.span,
+                );
+            } else if let Some(reason) = self.ffi_unsafe_reason(ty, false) {
+                self.error_help(
+                    "NX0402",
+                    format!(
+                        "type {ty} is not FFI-safe in the signature of extern function `{}`: {reason}",
+                        f.name.name
+                    ),
+                    param.ty.span,
+                    "see the ABI compatibility matrix in specs/ffi-spec.md",
+                );
+            }
+        }
+        if sig.ret != Ty::Unit {
+            if let Some(reason) = self.ffi_unsafe_reason(&sig.ret, false) {
+                let span = f.return_type.as_ref().map_or(f.name.span, |t| t.span);
+                self.error_help(
+                    "NX0402",
+                    format!(
+                        "return type {} of extern function `{}` is not FFI-safe: {reason}",
+                        sig.ret, f.name.name
+                    ),
+                    span,
+                    "see the ABI compatibility matrix in specs/ffi-spec.md",
+                );
+            }
+        }
+        // Ownership annotations only make sense on pointers.
+        for (index, (param, ann)) in f.params.iter().zip(sig.ffi_params.iter()).enumerate() {
+            let ty = &sig.params[index].1;
+            if (ann.ownership != FfiOwnership::Unspecified || ann.nullable) && !ty.is_pointer() {
+                self.error(
+                    "NX0403",
+                    format!(
+                        "ffi ownership/nullability annotation on non-pointer parameter `{}`",
+                        param.name.name
+                    ),
+                    param.span,
+                );
+            }
+        }
+        if (sig.ffi_return.ownership != FfiOwnership::Unspecified || sig.ffi_return.nullable)
+            && !sig.ret.is_pointer()
+        {
+            self.error(
+                "NX0403",
+                format!(
+                    "ffi return ownership/nullability annotation on non-pointer return of `{}`",
+                    f.name.name
+                ),
+                f.name.span,
+            );
+        }
+    }
+
+    fn validate_repr_c_structs(&mut self) {
+        type ReprStruct = (String, Vec<(String, Ty)>, Span);
+        let repr_structs: Vec<ReprStruct> = self
+            .symbols
+            .iter()
+            .filter_map(|(name, sym)| match sym {
+                Symbol::Struct {
+                    fields,
+                    span,
+                    repr_c: true,
+                    opaque: false,
+                    ..
+                } => Some((name.clone(), fields.clone(), *span)),
+                _ => None,
+            })
+            .collect();
+        for (name, fields, span) in repr_structs {
+            for (field_name, field_ty) in &fields {
+                if let Some(reason) = self.ffi_unsafe_reason(field_ty, true) {
+                    self.error_help(
+                        "NX0402",
+                        format!(
+                            "field `{field_name}` of #[repr(C)] struct `{name}` has type {field_ty}, which is not FFI-safe: {reason}"
+                        ),
+                        span,
+                        "repr(C) fields must be C-compatible; see specs/ffi-spec.md",
+                    );
+                }
+            }
+        }
+    }
+
+    fn parse_ffi_annotation(&mut self, attr: &Attribute, is_return: bool) -> FfiAnnotation {
+        let mut ann = FfiAnnotation::default();
+        for arg in &attr.args {
+            match arg {
+                AttrArg::Ident(id) => match id.name.as_str() {
+                    "borrowed" => {
+                        if ann.ownership == FfiOwnership::Owned {
+                            self.error(
+                                "NX0403",
+                                "ffi annotation cannot be both borrowed and owned",
+                                id.span,
+                            );
+                        }
+                        ann.ownership = FfiOwnership::Borrowed;
+                    }
+                    "owned" => {
+                        if ann.ownership == FfiOwnership::Borrowed {
+                            self.error(
+                                "NX0403",
+                                "ffi annotation cannot be both borrowed and owned",
+                                id.span,
+                            );
+                        }
+                        ann.ownership = FfiOwnership::Owned;
+                    }
+                    "nullable" => ann.nullable = true,
+                    "throws" => {
+                        self.error_help(
+                            "NX0408",
+                            "foreign exceptions/panics must not cross the FFI boundary unhandled",
+                            id.span,
+                            "catch the exception/panic in the C ABI bridge and return an error code or nullable pointer",
+                        );
+                    }
+                    other => self.error_help(
+                        "NX0403",
+                        format!("unknown ffi annotation `{other}`"),
+                        id.span,
+                        "valid annotations are borrowed, owned, nullable and release = \"fn\"",
+                    ),
+                },
+                AttrArg::KeyValue { key, value, span } => match key.name.as_str() {
+                    "release" => ann.release = Some(value.clone()),
+                    "symbol" if is_return => {}
+                    other => self.error(
+                        "NX0403",
+                        format!("unknown ffi annotation key `{other}`"),
+                        *span,
+                    ),
+                },
+                AttrArg::Str(_, span) => {
+                    self.error("NX0403", "unexpected string in ffi annotation", *span);
+                }
+            }
+        }
+        if is_return && ann.ownership == FfiOwnership::Owned && ann.release.is_none() {
+            self.error_help(
+                "NX0403",
+                "an owned ffi pointer must name its release function",
+                attr.span,
+                "write #[ffi(owned, release = \"free_fn\")]",
+            );
+        }
+        if ann.release.is_some() && ann.ownership != FfiOwnership::Owned {
+            self.error(
+                "NX0403",
+                "ffi release function given without `owned`",
+                attr.span,
+            );
+        }
+        ann
+    }
+
+    /// Why `ty` cannot cross the C ABI, if it cannot. `in_struct` allows
+    /// fixed arrays (C struct members) that are rejected as parameters.
+    fn ffi_unsafe_reason(&self, ty: &Ty, in_struct: bool) -> Option<&'static str> {
+        match ty {
+            Ty::Unknown | Ty::Unit | Ty::Bool | Ty::Float(_) => None,
+            Ty::Int(int) => match int {
+                IntTy::I128 | IntTy::U128 => {
+                    Some("128-bit integers have no portable C ABI in NEXA")
+                }
+                _ => None,
+            },
+            Ty::Char => Some("NEXA char is a Unicode scalar (i32); use i8/u8 for C char"),
+            Ty::Str => Some("String is an owned NEXA type; pass *const u8 for a C string"),
+            Ty::Reference { .. } => {
+                Some("references do not cross the FFI boundary; convert explicitly with `as *const T` inside unsafe")
+            }
+            Ty::Pointer { inner, .. } => match &**inner {
+                Ty::Named { name, args } if args.is_empty() => {
+                    match self.symbols.get(name) {
+                        Some(
+                            Symbol::Struct { opaque: true, .. }
+                            | Symbol::Struct { repr_c: true, .. },
+                        ) => None,
+                        Some(Symbol::Struct { .. }) => {
+                            Some("pointer to a struct without #[repr(C)]")
+                        }
+                        _ => self.ffi_unsafe_reason(inner, true),
+                    }
+                }
+                _ => self.ffi_unsafe_reason(inner, true),
+            },
+            Ty::FnPointer {
+                extern_c,
+                params,
+                ret,
+            } => {
+                if !extern_c {
+                    return Some("callback must be declared extern \"C\" fn(...)");
+                }
+                for param in params {
+                    if let Some(reason) = self.ffi_unsafe_reason(param, false) {
+                        return Some(reason);
+                    }
+                }
+                if **ret == Ty::Unit {
+                    None
+                } else {
+                    self.ffi_unsafe_reason(ret, false)
+                }
+            }
+            Ty::Named { name, args } => {
+                if !args.is_empty() {
+                    return Some("generic types do not cross the FFI boundary");
+                }
+                match self.symbols.get(name) {
+                    Some(Symbol::Struct {
+                        repr_c: true,
+                        opaque: false,
+                        ..
+                    }) => None,
+                    Some(Symbol::Struct { opaque: true, .. }) => {
+                        Some("opaque types may only be used behind a pointer")
+                    }
+                    Some(Symbol::Struct { .. }) => {
+                        Some("struct without #[repr(C)] has no stable C layout")
+                    }
+                    Some(Symbol::Enum { .. }) => {
+                        Some("enums have no C ABI yet; pass an integer discriminant")
+                    }
+                    _ => Some("not a C-compatible type"),
+                }
+            }
+            Ty::Tuple(_) => Some("tuples have no C ABI; use a #[repr(C)] struct"),
+            Ty::Array { element, len } => {
+                if !in_struct {
+                    Some("arrays decay in C; pass a pointer and a length")
+                } else if len.is_none() {
+                    Some("array field needs a fixed length")
+                } else {
+                    self.ffi_unsafe_reason(element, true)
+                }
+            }
+            Ty::Range(_) | Ty::TaskHandle(_) | Ty::Fn { .. } => {
+                Some("not a C-compatible type")
             }
         }
     }
@@ -559,14 +1062,14 @@ impl Analyzer {
                 .return_type
                 .as_ref()
                 .map_or(Ty::Unit, |t| a.resolve_type(t));
-            FnSig {
-                name: decl.name.name.clone(),
+            FnSig::plain(
+                decl.name.name.clone(),
                 params,
                 ret,
-                is_task: decl.is_task,
-                generics: generic_names(&decl.generics),
-                span: decl.name.span,
-            }
+                decl.is_task,
+                generic_names(&decl.generics),
+                decl.name.span,
+            )
         })
     }
 
@@ -636,20 +1139,20 @@ impl Analyzer {
         let methods = self.with_generics(&decl.generics, |a| {
             decl.methods
                 .iter()
-                .map(|m| FnSig {
-                    name: m.name.name.clone(),
-                    params: m
-                        .params
-                        .iter()
-                        .map(|p| (p.name.name.clone(), a.resolve_type(&p.ty), p.mutable))
-                        .collect(),
-                    ret: m
-                        .return_type
-                        .as_ref()
-                        .map_or(Ty::Unit, |t| a.resolve_type(t)),
-                    is_task: false,
-                    generics: Vec::new(),
-                    span: m.name.span,
+                .map(|m| {
+                    FnSig::plain(
+                        m.name.name.clone(),
+                        m.params
+                            .iter()
+                            .map(|p| (p.name.name.clone(), a.resolve_type(&p.ty), p.mutable))
+                            .collect(),
+                        m.return_type
+                            .as_ref()
+                            .map_or(Ty::Unit, |t| a.resolve_type(t)),
+                        false,
+                        Vec::new(),
+                        m.name.span,
+                    )
                 })
                 .collect::<Vec<_>>()
         });
@@ -730,6 +1233,19 @@ impl Analyzer {
                 len: parse_int_literal(len).and_then(|v| u64::try_from(v).ok()),
             },
             TypeKind::Named { path, args } => self.resolve_named_type(path, args, ty.span),
+            TypeKind::Pointer { mutable, inner } => Ty::Pointer {
+                mutable: *mutable,
+                inner: Box::new(self.resolve_type(inner)),
+            },
+            TypeKind::FnPointer {
+                extern_c,
+                params,
+                ret,
+            } => Ty::FnPointer {
+                extern_c: *extern_c,
+                params: params.iter().map(|t| self.resolve_type(t)).collect(),
+                ret: Box::new(self.resolve_type(ret)),
+            },
         }
     }
 
@@ -824,6 +1340,15 @@ impl Analyzer {
             );
         }
     }
+}
+
+fn is_repr_c(attributes: &[Attribute]) -> bool {
+    attributes.iter().any(|a| {
+        a.name.name == "repr"
+            && a.args
+                .iter()
+                .any(|arg| matches!(arg, AttrArg::Ident(id) if id.name == "C"))
+    })
 }
 
 fn generic_names(generics: &[nexa_parser::ast::GenericParam]) -> Vec<String> {
@@ -931,8 +1456,11 @@ impl Analyzer {
                 }
                 ItemKind::Const(decl) => self.check_const(decl),
                 ItemKind::Resource(decl) => self.check_resource(decl),
-                ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::Trait(_) | ItemKind::Use(_) => {
-                }
+                ItemKind::Struct(_)
+                | ItemKind::Enum(_)
+                | ItemKind::Trait(_)
+                | ItemKind::Use(_)
+                | ItemKind::ExternBlock(_) => {}
             }
         }
     }
@@ -1258,7 +1786,16 @@ impl Analyzer {
         match &expr.kind {
             ExprKind::IntLiteral(raw) => self.check_int_literal(raw, expected, false, expr.span),
             ExprKind::FloatLiteral(raw) => self.check_float_literal(raw, expected, expr.span),
-            ExprKind::StringLiteral(_) => Ty::Str,
+            ExprKind::StringLiteral(_) => match expected {
+                // A string literal in a `*const u8` position is a C string.
+                Some(
+                    ty @ Ty::Pointer {
+                        mutable: false,
+                        inner,
+                    },
+                ) if **inner == Ty::Int(IntTy::U8) => ty.clone(),
+                _ => Ty::Str,
+            },
             ExprKind::CharLiteral(_) => Ty::Char,
             ExprKind::BoolLiteral(_) => Ty::Bool,
             ExprKind::Path(path) => self.check_path_expr(path, expected),
@@ -1296,8 +1833,17 @@ impl Analyzer {
                 self.check_struct_literal(path, fields, expr.span)
             }
             ExprKind::Call { callee, args } => self.check_call(callee, args, expected, expr.span),
+            ExprKind::Cast { value, ty } => {
+                let target = self.resolve_type(ty);
+                let from = self.check_expr(value, None);
+                self.check_cast(&from, &target, expr.span);
+                target
+            }
             ExprKind::Index { base, index } => {
                 let base_ty = self.check_expr(base, None);
+                if base_ty.is_pointer() {
+                    self.require_unsafe("indexing a raw pointer", expr.span);
+                }
                 let index_ty = self.check_expr(index, Some(&Ty::Int(IntTy::Usize)));
                 if !index_ty.is_integer() && !index_ty.is_unknown() {
                     self.error(
@@ -1307,6 +1853,8 @@ impl Analyzer {
                     );
                 }
                 match deref_ty(&base_ty) {
+                    // Raw pointer indexing: `ptr[i]` is `*(ptr + i)`.
+                    _ if base_ty.is_pointer() => deref_ty(&base_ty),
                     Ty::Array { element, .. } => (*element).clone(),
                     Ty::Named { name, args } if name == "Vector" => {
                         args.first().cloned().unwrap_or(Ty::Unknown)
@@ -1324,6 +1872,9 @@ impl Analyzer {
             }
             ExprKind::Field { base, name } => {
                 let base_ty = self.check_expr(base, None);
+                if base_ty.is_pointer() {
+                    self.require_unsafe("accessing a field through a raw pointer", expr.span);
+                }
                 self.field_type(&base_ty, name, expr.span)
             }
             ExprKind::Try(inner) => {
@@ -1480,7 +2031,13 @@ impl Analyzer {
             ExprKind::Match { scrutinee, arms } => {
                 self.check_match(scrutinee, arms, expected, expr.span)
             }
-            ExprKind::Block(block) | ExprKind::Unsafe(block) => self.check_block(block, expected),
+            ExprKind::Block(block) => self.check_block(block, expected),
+            ExprKind::Unsafe(block) => {
+                self.unsafe_depth += 1;
+                let ty = self.check_block(block, expected);
+                self.unsafe_depth -= 1;
+                ty
+            }
             ExprKind::Spawn(inner) => self.check_spawn(inner, expr.span),
             ExprKind::Await(inner) => {
                 let inner_ty = self.check_expr(inner, None);
@@ -1596,6 +2153,20 @@ impl Analyzer {
                     return Ty::Unknown;
                 }
                 None => {}
+            }
+            if name == "null" {
+                return match expected {
+                    Some(ty) if ty.is_pointer() => ty.clone(),
+                    _ => {
+                        self.error_help(
+                            "NX0404",
+                            "`null` needs a pointer type from context",
+                            path.span,
+                            "annotate the binding, e.g. `let p: *mut i32 = null;`",
+                        );
+                        Ty::Unknown
+                    }
+                };
             }
             if name == "None" {
                 return match expected {
@@ -1843,7 +2414,7 @@ impl Analyzer {
 
 fn deref_ty(ty: &Ty) -> Ty {
     match ty {
-        Ty::Reference { inner, .. } => deref_ty(inner),
+        Ty::Reference { inner, .. } | Ty::Pointer { inner, .. } => deref_ty(inner),
         other => other.clone(),
     }
 }
@@ -1864,6 +2435,29 @@ impl Analyzer {
         if let ExprKind::Path(path) = &callee.kind {
             if path.segments.len() == 1 {
                 let name = path.last();
+                if name == "is_null"
+                    && !matches!(self.symbols.get(name), Some(Symbol::Fn(_)))
+                    && self.lookup(name).is_none()
+                {
+                    if args.len() != 1 {
+                        self.error(
+                            "NX0206",
+                            format!("`is_null` expects 1 argument, got {}", args.len()),
+                            span,
+                        );
+                    }
+                    for arg in args {
+                        let ty = self.check_expr(arg, None);
+                        if !ty.is_pointer() && !ty.is_unknown() {
+                            self.error(
+                                "NX0404",
+                                format!("is_null expects a raw pointer, found {ty}"),
+                                arg.span,
+                            );
+                        }
+                    }
+                    return Ty::Bool;
+                }
                 // Builtins (shadowed by user definitions).
                 if (name == "print" || name == "panic")
                     && !matches!(self.symbols.get(name), Some(Symbol::Fn(_)))
@@ -1890,6 +2484,9 @@ impl Analyzer {
                     return self.check_constructor(name, args, expected, span);
                 }
                 if let Some(Symbol::Fn(sig)) = self.symbols.get(name).cloned() {
+                    if sig.is_extern {
+                        self.require_unsafe(&format!("calling extern function `{name}`"), span);
+                    }
                     return self.check_call_args(&sig, args, span, 0);
                 }
                 // Bare tuple variant constructor.
@@ -1948,18 +2545,39 @@ impl Analyzer {
         // General callee expression (function-typed binding, etc.).
         let callee_ty = self.check_expr(callee, None);
         match callee_ty {
-            Ty::Fn { params, ret, .. } => {
-                let sig = FnSig {
-                    name: String::new(),
-                    params: params
+            Ty::FnPointer {
+                extern_c,
+                params,
+                ret,
+            } => {
+                if extern_c {
+                    self.require_unsafe("calling a C function pointer", span);
+                }
+                let sig = FnSig::plain(
+                    String::new(),
+                    params
                         .into_iter()
                         .map(|t| (String::new(), t, false))
                         .collect(),
-                    ret: *ret,
-                    is_task: false,
-                    generics: Vec::new(),
+                    *ret,
+                    false,
+                    Vec::new(),
                     span,
-                };
+                );
+                self.check_call_args(&sig, args, span, 0)
+            }
+            Ty::Fn { params, ret, .. } => {
+                let sig = FnSig::plain(
+                    String::new(),
+                    params
+                        .into_iter()
+                        .map(|t| (String::new(), t, false))
+                        .collect(),
+                    *ret,
+                    false,
+                    Vec::new(),
+                    span,
+                );
                 self.check_call_args(&sig, args, span, 0)
             }
             Ty::Unknown => {
@@ -2163,18 +2781,39 @@ impl Analyzer {
         // Field holding a function value?
         let field_ty = self.field_type(&base_ty, name, span);
         match field_ty {
-            Ty::Fn { params, ret, .. } => {
-                let sig = FnSig {
-                    name: name.name.clone(),
-                    params: params
+            Ty::FnPointer {
+                extern_c,
+                params,
+                ret,
+            } => {
+                if extern_c {
+                    self.require_unsafe("calling a C function pointer", span);
+                }
+                let sig = FnSig::plain(
+                    name.name.clone(),
+                    params
                         .into_iter()
                         .map(|t| (String::new(), t, false))
                         .collect(),
-                    ret: *ret,
-                    is_task: false,
-                    generics: Vec::new(),
+                    *ret,
+                    false,
+                    Vec::new(),
                     span,
-                };
+                );
+                self.check_call_args(&sig, args, span, 0)
+            }
+            Ty::Fn { params, ret, .. } => {
+                let sig = FnSig::plain(
+                    name.name.clone(),
+                    params
+                        .into_iter()
+                        .map(|t| (String::new(), t, false))
+                        .collect(),
+                    *ret,
+                    false,
+                    Vec::new(),
+                    span,
+                );
                 self.check_call_args(&sig, args, span, 0)
             }
             Ty::Unknown => {
@@ -2228,6 +2867,76 @@ impl Analyzer {
         Ty::Unknown
     }
 
+    fn require_unsafe(&mut self, what: &str, span: Span) {
+        if self.unsafe_depth == 0 {
+            self.error_help(
+                "NX0404",
+                format!("{what} requires an unsafe block"),
+                span,
+                "wrap it in `unsafe { ... }` after checking the pointer/contract",
+            );
+        }
+    }
+
+    fn check_cast(&mut self, from: &Ty, to: &Ty, span: Span) {
+        if from.contains_unknown() || to.contains_unknown() || from == to {
+            return;
+        }
+        let numeric = |t: &Ty| t.is_numeric() || *t == Ty::Char || *t == Ty::Bool;
+        let ok = (numeric(from) && numeric(to))
+            || (from.is_pointer() && to.is_pointer())
+            || (from.is_pointer() && matches!(to, Ty::Int(IntTy::Usize | IntTy::Isize)))
+            || (matches!(from, Ty::Int(IntTy::Usize | IntTy::Isize)) && to.is_pointer())
+            || (matches!(from, Ty::Reference { .. }) && to.is_pointer())
+            || (matches!(from, Ty::Fn { .. }) && matches!(to, Ty::FnPointer { .. }))
+            || (matches!(from, Ty::FnPointer { .. }) && to.is_pointer())
+            || (from.is_pointer() && matches!(to, Ty::FnPointer { .. }));
+        if !ok {
+            self.error("NX0208", format!("cannot cast {from} to {to}"), span);
+            return;
+        }
+        if from.is_pointer() || to.is_pointer() || matches!(from, Ty::Reference { .. }) {
+            self.require_unsafe("a raw pointer cast", span);
+        }
+    }
+
+    fn check_neg(&mut self, operand: &Expr, expected: Option<&Ty>, span: Span) -> Ty {
+        if let ExprKind::IntLiteral(raw) = &operand.kind {
+            let ty = self.check_int_literal(raw, expected, true, operand.span);
+            if let Ty::Int(int) = ty {
+                if !int.is_signed() {
+                    self.error(
+                        "NX0208",
+                        format!(
+                            "cannot negate an unsigned value of type {int}",
+                            int = int.name()
+                        ),
+                        span,
+                    );
+                }
+            }
+            return ty;
+        }
+        let ty = self.check_expr(operand, expected);
+        if ty.is_numeric() || ty.is_unknown() {
+            if matches!(ty, Ty::Int(i) if !i.is_signed()) {
+                self.error(
+                    "NX0208",
+                    format!("cannot negate an unsigned value of type {ty}"),
+                    span,
+                );
+            }
+            ty
+        } else {
+            self.error(
+                "NX0208",
+                format!("unary `-` requires a numeric operand, found {ty}"),
+                span,
+            );
+            Ty::Unknown
+        }
+    }
+
     fn check_unary(
         &mut self,
         op: UnaryOp,
@@ -2236,42 +2945,7 @@ impl Analyzer {
         span: Span,
     ) -> Ty {
         match op {
-            UnaryOp::Neg => {
-                if let ExprKind::IntLiteral(raw) = &operand.kind {
-                    let ty = self.check_int_literal(raw, expected, true, operand.span);
-                    if let Ty::Int(int) = ty {
-                        if !int.is_signed() {
-                            self.error(
-                                "NX0208",
-                                format!(
-                                    "cannot negate an unsigned value of type {int}",
-                                    int = int.name()
-                                ),
-                                span,
-                            );
-                        }
-                    }
-                    return ty;
-                }
-                let ty = self.check_expr(operand, expected);
-                if ty.is_numeric() || ty.is_unknown() {
-                    if matches!(ty, Ty::Int(i) if !i.is_signed()) {
-                        self.error(
-                            "NX0208",
-                            format!("cannot negate an unsigned value of type {ty}"),
-                            span,
-                        );
-                    }
-                    ty
-                } else {
-                    self.error(
-                        "NX0208",
-                        format!("unary `-` requires a numeric operand, found {ty}"),
-                        span,
-                    );
-                    Ty::Unknown
-                }
-            }
+            UnaryOp::Neg => self.check_neg(operand, expected, span),
             UnaryOp::Not => {
                 let ty = self.check_expr(operand, Some(&Ty::Bool));
                 if ty != Ty::Bool && !ty.is_unknown() {
@@ -2322,6 +2996,10 @@ impl Analyzer {
                 let ty = self.check_expr(operand, None);
                 match ty {
                     Ty::Reference { inner, .. } => *inner,
+                    Ty::Pointer { inner, .. } => {
+                        self.require_unsafe("dereferencing a raw pointer", span);
+                        *inner
+                    }
                     Ty::Unknown => Ty::Unknown,
                     other => {
                         self.error(
@@ -2358,6 +3036,11 @@ impl Analyzer {
             }
             ExprKind::Field { base, name } => {
                 let (base_ty, base_mutable) = self.check_place(base);
+                if let Ty::Pointer { mutable, .. } = base_ty {
+                    self.require_unsafe("accessing a field through a raw pointer", expr.span);
+                    let ty = self.field_type(&base_ty, name, expr.span);
+                    return (ty, mutable);
+                }
                 let ty = self.field_type(&base_ty, name, expr.span);
                 (ty, base_mutable)
             }
@@ -2371,7 +3054,15 @@ impl Analyzer {
                         index.span,
                     );
                 }
+                if base_ty.is_pointer() {
+                    self.require_unsafe("indexing a raw pointer", expr.span);
+                }
+                let pointer_mutable = match &base_ty {
+                    Ty::Pointer { mutable, .. } => Some(*mutable),
+                    _ => None,
+                };
                 let ty = match deref_ty(&base_ty) {
+                    _ if base_ty.is_pointer() => deref_ty(&base_ty),
                     Ty::Array { element, .. } => *element,
                     Ty::Named { name, args } if name == "Vector" => {
                         args.first().cloned().unwrap_or(Ty::Unknown)
@@ -2386,7 +3077,7 @@ impl Analyzer {
                         Ty::Unknown
                     }
                 };
-                (ty, base_mutable)
+                (ty, pointer_mutable.unwrap_or(base_mutable))
             }
             ExprKind::Unary {
                 op: UnaryOp::Deref,
@@ -2395,6 +3086,10 @@ impl Analyzer {
                 let ty = self.check_expr(operand, None);
                 match ty {
                     Ty::Reference { mutable, inner } => (*inner, mutable),
+                    Ty::Pointer { mutable, inner } => {
+                        self.require_unsafe("dereferencing a raw pointer", expr.span);
+                        (*inner, mutable)
+                    }
                     Ty::Unknown => (Ty::Unknown, true),
                     other => {
                         self.error(
@@ -2436,9 +3131,12 @@ impl Analyzer {
             | AssignOp::MulAssign
             | AssignOp::DivAssign
             | AssignOp::RemAssign => {
-                let ok = target_ty.is_numeric()
+                let ok = (target_ty.is_numeric()
                     && got.compatible_with(&target_ty)
-                    && (op != AssignOp::RemAssign || target_ty.is_integer());
+                    && (op != AssignOp::RemAssign || target_ty.is_integer()))
+                    || (target_ty.is_pointer()
+                        && got.is_integer()
+                        && matches!(op, AssignOp::AddAssign | AssignOp::SubAssign));
                 if !ok && !target_ty.is_unknown() && !got.is_unknown() {
                     self.error(
                         "NX0208",
@@ -2453,6 +3151,68 @@ impl Analyzer {
         Ty::Unit
     }
 
+    fn check_add_sub(
+        &mut self,
+        op: BinaryOp,
+        lhs_ty: Ty,
+        rhs_ty: Ty,
+        same: bool,
+        span: Span,
+    ) -> Ty {
+        use BinaryOp as B;
+        if lhs_ty.is_pointer() && rhs_ty.is_integer() {
+            self.require_unsafe("pointer arithmetic", span);
+            lhs_ty
+        } else if op == B::Add && lhs_ty.is_integer() && rhs_ty.is_pointer() {
+            self.require_unsafe("pointer arithmetic", span);
+            rhs_ty
+        } else if op == B::Sub && lhs_ty.is_pointer() && same {
+            self.require_unsafe("pointer arithmetic", span);
+            Ty::Int(IntTy::Isize)
+        } else if lhs_ty.is_numeric() && same {
+            lhs_ty
+        } else if lhs_ty.is_unknown() || rhs_ty.is_unknown() {
+            if lhs_ty.is_unknown() {
+                rhs_ty
+            } else {
+                lhs_ty
+            }
+        } else {
+            self.operand_error(op, &lhs_ty, &rhs_ty, span)
+        }
+    }
+
+    /// `ptr == null` / `null != ptr`: null adopts the pointer type.
+    /// Returns Some(Bool) when the comparison is a null comparison.
+    fn check_null_compare(
+        &mut self,
+        op: BinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> Option<Ty> {
+        use BinaryOp as B;
+        // `ptr == null` / `null != ptr`: null adopts the pointer type.
+        let is_null = |e: &Expr| {
+            matches!(&e.kind, ExprKind::Path(p) if p.segments.len() == 1 && p.last() == "null")
+                && self.lookup("null").is_none()
+        };
+        if matches!(op, B::Eq | B::NotEq) && (is_null(lhs) || is_null(rhs)) {
+            let (ptr_expr, null_expr) = if is_null(lhs) { (rhs, lhs) } else { (lhs, rhs) };
+            let ptr_ty = self.check_expr(ptr_expr, None);
+            if !ptr_ty.is_pointer() && !ptr_ty.is_unknown() {
+                self.error(
+                    "NX0404",
+                    format!("cannot compare {ptr_ty} with null; only raw pointers are nullable"),
+                    span,
+                );
+            }
+            self.check_expr(null_expr, Some(&ptr_ty));
+            return Some(Ty::Bool);
+        }
+        None
+    }
+
     fn check_binary(
         &mut self,
         op: BinaryOp,
@@ -2462,6 +3222,9 @@ impl Analyzer {
         span: Span,
     ) -> Ty {
         use BinaryOp as B;
+        if let Some(ty) = self.check_null_compare(op, lhs, rhs, span) {
+            return ty;
+        }
         // Literal adoption: an unsuffixed literal takes the other
         // operand's type (or the expected type) instead of defaulting.
         let (lhs_ty, rhs_ty) = if is_unsuffixed_literal(lhs) && !is_unsuffixed_literal(rhs) {
@@ -2481,7 +3244,8 @@ impl Analyzer {
 
         let same = lhs_ty.compatible_with(&rhs_ty) && rhs_ty.compatible_with(&lhs_ty);
         match op {
-            B::Add | B::Sub | B::Mul | B::Div => {
+            B::Add | B::Sub => self.check_add_sub(op, lhs_ty, rhs_ty, same, span),
+            B::Mul | B::Div => {
                 if lhs_ty.is_numeric() && same {
                     lhs_ty
                 } else if lhs_ty.is_unknown() || rhs_ty.is_unknown() {

@@ -7,6 +7,8 @@ members = [
     "compiler/semantic",
     "compiler/hir",
     "compiler/mir",
+    "compiler/ffi",
+    "backend/llvm",
 ]
 
 [workspace.package]

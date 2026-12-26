@@ -32,9 +32,46 @@ pub struct Program {
     pub span: Span,
 }
 
+/// A `#[name]` / `#[name(args)]` attribute. Arguments are idents,
+/// `key = "value"` pairs, or string literals (FFI link/ownership/repr).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attribute {
+    pub name: Ident,
+    pub args: Vec<AttrArg>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttrArg {
+    Ident(Ident),
+    KeyValue {
+        key: Ident,
+        value: String,
+        span: Span,
+    },
+    Str(String, Span),
+}
+
+impl Attribute {
+    #[must_use]
+    pub fn has_arg(&self, name: &str) -> bool {
+        self.args
+            .iter()
+            .any(|a| matches!(a, AttrArg::Ident(id) if id.name == name))
+    }
+    #[must_use]
+    pub fn value_of(&self, key: &str) -> Option<&str> {
+        self.args.iter().find_map(|a| match a {
+            AttrArg::KeyValue { key: k, value, .. } if k.name == key => Some(value.as_str()),
+            _ => None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     pub public: bool,
+    pub attributes: Vec<Attribute>,
     pub kind: ItemKind,
     pub span: Span,
 }
@@ -49,6 +86,26 @@ pub enum ItemKind {
     Const(ConstDecl),
     Use(UseDecl),
     Resource(ResourceDecl),
+    ExternBlock(ExternBlock),
+}
+
+/// `extern "C" { ... }`: foreign declarations behind an unsafe boundary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternBlock {
+    /// ABI string as written, e.g. `"C"`. Only `"C"` is supported.
+    pub abi: String,
+    pub abi_span: Span,
+    pub functions: Vec<ExternFn>,
+    pub opaque_types: Vec<Ident>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternFn {
+    pub attributes: Vec<Attribute>,
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub return_type: Option<Type>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +122,7 @@ pub enum GenericKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
+    pub attributes: Vec<Attribute>,
     pub mutable: bool,
     pub name: Ident,
     pub ty: Type,
@@ -196,6 +254,17 @@ pub enum TypeKind {
     },
     Tuple(Vec<Type>),
     Unit,
+    /// Raw pointer `*const T` / `*mut T`. Dereferencing is unsafe.
+    Pointer {
+        mutable: bool,
+        inner: Box<Type>,
+    },
+    /// Function pointer `fn(A) -> B` or `extern "C" fn(A) -> B`.
+    FnPointer {
+        extern_c: bool,
+        params: Vec<Type>,
+        ret: Box<Type>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -296,6 +365,11 @@ pub enum ExprKind {
     Unsafe(Block),
     Spawn(Box<Expr>),
     Await(Box<Expr>),
+    /// `expr as Type` explicit conversion.
+    Cast {
+        value: Box<Expr>,
+        ty: Type,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

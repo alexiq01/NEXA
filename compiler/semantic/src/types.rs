@@ -161,6 +161,18 @@ pub enum Ty {
         ret: Box<Ty>,
         is_task: bool,
     },
+    /// Raw pointer `*const T` / `*mut T` (FFI). Copy, nullable, and only
+    /// dereferenceable inside `unsafe`.
+    Pointer {
+        mutable: bool,
+        inner: Box<Ty>,
+    },
+    /// Function pointer value, optionally with the C ABI.
+    FnPointer {
+        extern_c: bool,
+        params: Vec<Ty>,
+        ret: Box<Ty>,
+    },
 }
 
 impl Ty {
@@ -177,11 +189,12 @@ impl Ty {
             Self::Unknown => true,
             Self::Named { args, .. } => args.iter().any(Self::contains_unknown),
             Self::Reference { inner, .. }
+            | Self::Pointer { inner, .. }
             | Self::Array { element: inner, .. }
             | Self::Range(inner)
             | Self::TaskHandle(inner) => inner.contains_unknown(),
             Self::Tuple(items) => items.iter().any(Self::contains_unknown),
-            Self::Fn { params, ret, .. } => {
+            Self::Fn { params, ret, .. } | Self::FnPointer { params, ret, .. } => {
                 params.iter().any(Self::contains_unknown) || ret.contains_unknown()
             }
             _ => false,
@@ -206,13 +219,21 @@ impl Ty {
     /// Types that may appear on both sides of `==` / `!=`.
     #[must_use]
     pub const fn is_equatable(&self) -> bool {
-        !matches!(self, Self::Fn { .. } | Self::Range(_) | Self::TaskHandle(_))
+        !matches!(self, Self::Range(_) | Self::TaskHandle(_))
+    }
+
+    #[must_use]
+    pub const fn is_pointer(&self) -> bool {
+        matches!(self, Self::Pointer { .. })
     }
 
     /// Types that may be ordered with `<`, `<=`, `>`, `>=`.
     #[must_use]
     pub const fn is_orderable(&self) -> bool {
-        matches!(self, Self::Int(_) | Self::Float(_) | Self::Char | Self::Str)
+        matches!(
+            self,
+            Self::Int(_) | Self::Float(_) | Self::Char | Self::Str | Self::Pointer { .. }
+        )
     }
 
     /// Compatibility for assignment/argument/return checking. There are no
@@ -234,6 +255,33 @@ impl Ty {
                     inner: b,
                 },
             ) => a.compatible_with(b),
+            // A NEXA function item coerces to a function pointer with the
+            // same signature (callback support); `*mut T` coerces to
+            // `*const T`; any pointer coerces to/from `*const Unit` /
+            // `*mut Unit` (the C `void*` spelling) only via explicit cast,
+            // so that is deliberately NOT implicit here.
+            (
+                Self::Fn {
+                    params: a, ret: ra, ..
+                },
+                Self::FnPointer {
+                    params: b, ret: rb, ..
+                },
+            ) => {
+                a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|(x, y)| x.compatible_with(y))
+                    && ra.compatible_with(rb)
+            }
+            (
+                Self::Pointer {
+                    mutable: true,
+                    inner: a,
+                },
+                Self::Pointer {
+                    mutable: false,
+                    inner: b,
+                },
+            ) => a == b,
             (
                 Self::Array {
                     element: a,
@@ -262,6 +310,19 @@ impl Ty {
             Self::Reference { mutable, inner } => Self::Reference {
                 mutable: *mutable,
                 inner: Box::new(inner.substitute(map)),
+            },
+            Self::Pointer { mutable, inner } => Self::Pointer {
+                mutable: *mutable,
+                inner: Box::new(inner.substitute(map)),
+            },
+            Self::FnPointer {
+                extern_c,
+                params,
+                ret,
+            } => Self::FnPointer {
+                extern_c: *extern_c,
+                params: params.iter().map(|t| t.substitute(map)).collect(),
+                ret: Box::new(ret.substitute(map)),
             },
             Self::Tuple(items) => Self::Tuple(items.iter().map(|t| t.substitute(map)).collect()),
             Self::Array { element, len } => Self::Array {
@@ -331,6 +392,30 @@ impl fmt::Display for Ty {
             },
             Self::Range(inner) => write!(f, "Range<{inner}>"),
             Self::TaskHandle(inner) => write!(f, "Task<{inner}>"),
+            Self::Pointer { mutable, inner } => {
+                if *mutable {
+                    write!(f, "*mut {inner}")
+                } else {
+                    write!(f, "*const {inner}")
+                }
+            }
+            Self::FnPointer {
+                extern_c,
+                params,
+                ret,
+            } => {
+                if *extern_c {
+                    write!(f, "extern \"C\" ")?;
+                }
+                write!(f, "fn(")?;
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{p}")?;
+                }
+                write!(f, ") -> {ret}")
+            }
             Self::Fn { params, ret, .. } => {
                 write!(f, "fn(")?;
                 for (i, p) in params.iter().enumerate() {

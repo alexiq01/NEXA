@@ -42,6 +42,28 @@ uses [Semantic Versioning](https://semver.org/).
   non-lexical borrow liveness, reinitialization and dangling-reference
   checks — diagnostics `NX0301`–`NX0308`. Includes the full front-end
   `check_source` pipeline with stage short-circuiting. See ADR 0002.
+- Polyglot native interoperability (Milestone 6, reordered — see
+  ADR 0003): `extern "C"` blocks with `#[link]`, opaque types, raw
+  pointers, `#[repr(C)]` structs, `extern "C" fn` callbacks, `as`
+  casts, contextual `null` and `is_null`; FFI-safe type checking and
+  ownership annotations (`borrowed`/`owned`/`nullable`) with diagnostics
+  `NX0401`–`NX0408`. C is called directly; C++ and Rust through C ABI
+  bridges with exceptions/panics caught at the boundary.
+- `nexa-ffi` crate: owned-pointer discharge validation (leak, double
+  release, wrong release) and target checks (native FFI on the VM
+  target is `NX0401`).
+- `nexa-llvm` crate (`backend/llvm`): minimal real native backend —
+  MIR to LLVM IR text, clang compile/link driver with library/include
+  options, System V struct coercion (`byval`/`sret` for large structs),
+  missing-symbol mapping to `NX0405`, and `NX0501` for unsupported
+  constructs. `examples/hello.nx` compiles natively and prints
+  `NEXA is running!` / `300`.
+- FFI integration tests compiling real C, C++ and Rust fixture
+  libraries (static and dynamic linking, struct by value/pointer,
+  callbacks, ownership transfer, null handling), FFI specification
+  with ABI compatibility matrix (`specs/ffi-spec.md`), guides
+  (`docs/ffi-c.md`, `docs/ffi-cpp.md`, `docs/ffi-rust.md`), ADR 0003,
+  and `examples/ffi/*.nx`. The bytecode VM moves to a later milestone.
 - Example program `examples/hello.nx` (the v0.1.0 acceptance program).
 - CI workflow definition (`.github/workflows/ci.yml`): build, test,
   rustfmt check and Clippy on Linux, Windows and macOS. Note: pushing it

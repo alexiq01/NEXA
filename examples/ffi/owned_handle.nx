@@ -1,0 +1,22 @@
+module main;
+
+// Ownership across the boundary: buf_new returns an owned pointer that
+// must be released with buf_free; forgetting is a compile error (NX0403).
+// Pair with a C library exporting these symbols (see docs/ffi-c.md).
+extern "C" {
+    struct Buf;
+    #[ffi(owned, release = "buf_free", nullable)]
+    fn buf_new() -> *mut Buf;
+    fn buf_len(#[ffi(borrowed)] b: *mut Buf) -> i32;
+    fn buf_free(#[ffi(owned)] b: *mut Buf);
+}
+
+fn main() -> i32 {
+    let b = unsafe { buf_new() };
+    if is_null(b) {
+        return 1;
+    }
+    print(unsafe { buf_len(b) });
+    unsafe { buf_free(b) };
+    return 0;
+}
