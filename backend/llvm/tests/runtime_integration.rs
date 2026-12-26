@@ -14,12 +14,9 @@ use nexa_source::SourceFile;
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 fn have_clang() -> bool {
-    // The native runtime is POSIX/pthread-based; the native target is
-    // unsupported on Windows (the CLI reports NX0501 there).
-    if cfg!(windows) {
-        eprintln!("skipping: native target unsupported on Windows");
-        return false;
-    }
+    // Runs on Windows too: the runtime has a Win32 shim (SRWLOCK /
+    // CONDITION_VARIABLE / CreateThread / Winsock2). This suite is
+    // the Windows smoke test for it.
     let ok = Command::new("clang")
         .arg("--version")
         .output()
@@ -35,7 +32,7 @@ fn compile_and_run(source: &str) -> (String, String, i32) {
     let dir: PathBuf =
         std::env::temp_dir().join(format!("nexa-runtime-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let exe = dir.join("prog");
+    let exe = dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
     let file = SourceFile::new("main.nx", source);
     let options = CompileOptions {
         output: exe.clone(),

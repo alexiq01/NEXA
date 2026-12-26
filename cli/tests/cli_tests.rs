@@ -60,7 +60,6 @@ fn write(path: &Path, contents: &str) {
     std::fs::write(path, contents).expect("write file");
 }
 
-#[cfg(not(windows))]
 fn clang_available() -> bool {
     Command::new("clang")
         .arg("--version")
@@ -162,25 +161,40 @@ fn build_native_and_run() {
 
 #[test]
 #[cfg(windows)]
-fn native_target_on_windows_is_clear_diagnostic() {
-    // The native runtime is POSIX/pthread-based; on Windows the CLI
-    // must say so (NX0501) instead of surfacing a raw clang error.
+fn native_target_on_windows_builds_and_runs() {
+    // The native runtime has a Win32 shim (SRWLOCK/CONDITION_VARIABLE/
+    // CreateThread/Winsock2), so the native target must build and run
+    // on Windows instead of reporting NX0501. Skipped only when clang
+    // is unavailable, like the POSIX native test.
+    if !clang_available() {
+        eprintln!("skipping native test: clang unavailable");
+        return;
+    }
     let dir = temp_dir("native-windows");
     write(&dir.join("io_main.nx"), IO_PROGRAM);
-    for args in [
-        vec!["build", "--target", "native", "io_main.nx"],
-        vec!["run", "--target", "native", "io_main.nx"],
-    ] {
-        let out = nexac(&dir, &args);
-        assert_eq!(out.code, 1, "args {args:?} stderr: {}", out.stderr);
-        assert!(
-            out.stderr.contains("NX0501")
-                && out.stderr.contains("not supported on Windows")
-                && out.stderr.contains("--target vm"),
-            "args {args:?} stderr: {}",
-            out.stderr
-        );
-    }
+    let exe = dir.join("io_main_native.exe");
+    let out = nexac(
+        &dir,
+        &[
+            "build",
+            "--target",
+            "native",
+            "-o",
+            exe.to_str().expect("utf8 path"),
+            "io_main.nx",
+        ],
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(!out.stderr.contains("NX0501"), "stderr: {}", out.stderr);
+    assert!(exe.is_file());
+    let out = run_bin(
+        exe.to_str().expect("utf8 path"),
+        &dir,
+        &["one", "two"],
+        "Daj\n",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout, "2\none\nhello, Daj\n");
 }
 
 #[test]

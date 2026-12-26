@@ -1,7 +1,7 @@
 //! MIR-to-bytecode compiler.
 //!
-//! Unsupported constructs (native FFI, raw pointers, generics without
-//! monomorphization) are `NX0601` diagnostics, never silent
+//! Unsupported constructs (native FFI, raw pointers, unresolved
+//! generic types) are `NX0601` diagnostics, never silent
 //! miscompilation. Tasks, channels and resource contracts are
 //! supported since Milestone 8: `spawn`/`await` compile to scheduler
 //! instructions and the merged resource contract is stored in the
@@ -171,10 +171,7 @@ impl Compiler<'_> {
                 if !matches!(name.as_str(), "Option" | "Result" | "Vector" | "Channel")
                     && !self.mir.type_defs.contains_key(name)
                 {
-                    self.unsupported(
-                        &format!("generic or unresolved type `{name}` (no monomorphization yet)"),
-                        span,
-                    );
+                    self.unsupported(&format!("generic or unresolved type `{name}`"), span);
                 }
                 for arg in args {
                     self.check_ty_supported(arg, span);

@@ -1,0 +1,63 @@
+module main;
+
+// Count lines, words and characters, like a tiny `wc`.
+//
+//   nexac run examples/word_count.nx -- some-file.txt
+//   printf 'hello world\nsecond line\n' | nexac run examples/word_count.nx
+//
+// With a file argument the whole file is read; without one, lines
+// are read from stdin until end of input (an empty line also ends
+// stdin mode, since read_line reports EOF as ""). Words are runs
+// separated by spaces, tabs or newlines. Characters are Unicode
+// scalar values (chars), not bytes.
+
+use std::collections;
+use std::core;
+use std::filesystem;
+use std::io;
+use std::strings;
+
+fn count(text: &String) {
+    var lines: i64 = 0;
+    if !strings::is_empty(text) {
+        lines = collections::len_str(&strings::split(text, &"\n"));
+        if strings::ends_with(text, &"\n") {
+            lines -= 1;
+        }
+    }
+    let flat = strings::replace(&strings::replace(&strings::replace(text, &"\n", &" "), &"\t", &" "), &"\r", &" ");
+    let parts = strings::split(&flat, &" ");
+    var words: i64 = 0;
+    var i: i64 = 0;
+    while i < collections::len_str(&parts) {
+        let part = core::unwrap_or_str(collections::get_str(&parts, i), "");
+        if !strings::is_empty(&part) {
+            words += 1;
+        }
+        i += 1;
+    }
+    print("lines: " + strings::to_string(lines));
+    print("words: " + strings::to_string(words));
+    print("chars: " + strings::to_string(strings::len(text)));
+}
+
+fn main() -> i32 {
+    if io::arg_count() >= 1 {
+        let path = io::arg(0);
+        match filesystem::read_file(&path) {
+            Ok(content) => count(&content),
+            Err(_) => print("error: cannot read " + path),
+        }
+        return 0;
+    }
+    var text: String = "";
+    while true {
+        let line = io::read_line();
+        if strings::is_empty(&line) {
+            break;
+        }
+        text = text + line + "\n";
+    }
+    count(&text);
+    return 0;
+}

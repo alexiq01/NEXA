@@ -28,9 +28,13 @@ Conventions:
 - String/vector parameters are borrowed (`&String`, `&Vector<T>`,
   `&mut Vector<T>`), so calls never move the caller's value.
   Returned `String`/`Vector` values are freshly owned.
-- There is no generic monomorphization yet, so functions are
-  concrete: `Vector<i64>` and `Vector<String>` have separate
-  `*_i64` / `*_str` functions.
+- Generic functions/structs/enums are monomorphized per concrete
+  instantiation on both targets (since v0.2.0). The Option helpers
+  in `std::core` come in generic form (`is_some<T>`, `unwrap_or<T>`);
+  comparisons and `Vector` helpers stay concrete (`*_i64` / `*_str`)
+  because operators do not apply to a bare type parameter and the
+  vector intrinsics are per element type. `Vector<T>` for other
+  element types is not supported natively (`NX0501`).
 - String length and indices count Unicode scalar values (chars),
   not bytes. Case conversion and trimming are ASCII-only.
 - Error strings from filesystem/networking are OS messages; their
@@ -52,6 +56,8 @@ Conventions:
 | `is_some_str(&Option<String>)`, `is_none_str(&Option<String>)` | variant tests |
 | `unwrap_or_str(Option<String>, default)` | value or default |
 | `is_ok_str(&Result<String, String>)`, `is_err_str(...)` | variant tests |
+| `is_some<T>(&Option<T>)`, `is_none<T>(&Option<T>)` | generic variant tests |
+| `unwrap_or<T>(Option<T>, default)` | generic unwrap with default |
 
 ## std::strings
 
@@ -73,11 +79,14 @@ Conventions:
 | `split(&String, &String) -> Vector<String>` | keeps empty parts incl. trailing; empty separator returns the whole string |
 | `repeat(&String, count) -> String` | |
 | `join(&Vector<String>, &String) -> String` | |
+| `replace(&String, &String, &String) -> String` | replace every non-overlapping occurrence, left to right; empty `from` returns a copy |
 
 Native limit: strings are NUL-terminated heap strings, so an
 embedded NUL byte truncates native string operations (the VM
-handles embedded NUL). Native strings/vectors are leaked until
-process exit.
+handles embedded NUL). Native strings/vectors (including nested
+ones, queued channel elements, and un-awaited task results) are
+freed at scope exit/drop since v0.2.0; values still live when a
+panic unwinds are not dropped.
 
 ## std::collections
 
@@ -90,7 +99,9 @@ process exit.
 `Vector<String>`: `new_str`, `push_str(&mut, value)`,
 `pop_str(&mut) -> Option<String>`, `len_str(&)`,
 `get_str(&, index) -> Option<String>`,
-`set_str(&mut, index, value) -> bool`, `contains_str(&, &needle)`.
+`set_str(&mut, index, value) -> bool`, `contains_str(&, &needle)`,
+`sort_str(&mut)` (ascending lexicographic; insertion sort, O(n^2)),
+`reverse_str(&mut)`.
 
 Vector literals work where a `Vector<T>` is expected:
 `var values: Vector<i64> = [10, 20, 30];` Indexing `values[i]` is
@@ -124,8 +135,9 @@ prints any printable value with a newline.
 ## std::math
 
 Constants `PI`, `E` (`f64`). Functions: `abs_i64` (panics on the
-`i64` minimum), `abs_f64`, `sqrt`, `pow`, `floor`, `ceil`,
-`is_nan`.
+`i64` minimum), `abs_f64`, `min_i64`/`max_i64`, `min_f64`/`max_f64`
+(same semantics as `std::core`), `sqrt`, `pow`, `pow_i64` (integer
+power; panics on a negative exponent), `floor`, `ceil`, `is_nan`.
 
 ## std::time
 

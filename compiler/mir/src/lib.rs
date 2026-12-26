@@ -6,6 +6,10 @@
 //! A body is a graph of [`BasicBlock`]s over typed [`LocalDecl`]s;
 //! `_0` is always the return place.
 //!
+//! [`mono`] monomorphizes generic functions/structs/enums into
+//! concrete clones after ownership analysis, so both backends see
+//! the same monomorphic program.
+//!
 //! [`ownership`] runs a dataflow analysis over the CFG: move/copy
 //! tracking at field granularity, borrow exclusivity with
 //! last-use (non-lexical) liveness, reinitialization, loop fixpoints
@@ -18,6 +22,7 @@
 //! multi-module) program, for the driver crate.
 
 mod lower;
+pub mod mono;
 pub mod ownership;
 
 pub use lower::lower;
@@ -97,6 +102,10 @@ pub struct LocalDecl {
 pub struct Body {
     pub name: String,
     pub is_task: bool,
+    /// Generic parameter names; empty for concrete bodies. Generic
+    /// bodies are replaced by monomorphic clones (see `mono`) before
+    /// either backend sees the program.
+    pub generics: Vec<String>,
     pub params: Vec<LocalId>,
     pub locals: Vec<LocalDecl>,
     pub blocks: Vec<BasicBlock>,
@@ -389,6 +398,22 @@ pub fn check_program(program: &nexa_parser::ast::Program) -> PipelineResult {
     let hir = nexa_hir::lower(program, &semantic);
     let mir = lower(&hir);
     let mut diagnostics = ownership::analyze(&mir);
+    // Monomorphize after ownership analysis: generic bodies are
+    // ownership-checked once in generic form (generic parameters are
+    // move types, which is conservative for every instantiation),
+    // then replaced by concrete clones for both backends.
+    let mir = match mono::monomorphize(mir) {
+        Ok(mir) => mir,
+        Err(mono_diagnostics) => {
+            diagnostics.extend(mono_diagnostics);
+            diagnostics.sort_by_key(|d| d.span.start);
+            return PipelineResult {
+                diagnostics,
+                hir: Some(hir),
+                mir: None,
+            };
+        }
+    };
     diagnostics.sort_by_key(|d| d.span.start);
     PipelineResult {
         diagnostics,

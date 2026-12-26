@@ -1,7 +1,9 @@
 //! The `nexa` interactive command (REPL).
 //!
-//! Input is read line by line; a chunk is complete when its braces
-//! balance (so multi-line `fn` declarations work). Each chunk is one
+//! Input is read line by line; a chunk is complete when its
+//! delimiters (`{}`, `()`, `[]`) balance and it does not end with a
+//! binary operator (so multi-line `fn` declarations and wrapped
+//! expressions work). Each chunk is one
 //! of:
 //!
 //! * a declaration (`fn`, `task fn`, `pub ...`, `struct`, `enum`,
@@ -36,7 +38,8 @@ nexa — interactive NEXA
 
 Type a declaration (fn/struct/enum/const/use/...), a statement
 (let/var/assignment/call;), or an expression to evaluate it.
-Multi-line input continues while braces are unbalanced.
+Multi-line input continues while delimiters are unbalanced
+or the line ends with an operator.
 
 Commands:
     :help    this text
@@ -255,16 +258,20 @@ fn contains_top_level_assignment(text: &str) -> bool {
     false
 }
 
-/// Net `{` minus `}` outside strings and line comments.
-fn brace_balance(text: &str) -> i32 {
+/// Net open delimiters (`{[( ` minus `}])`) outside strings, char
+/// literals and comments (`//` line and nested `/* */` block).
+/// Positive means the chunk is incomplete; negative is left for the
+/// parser to report.
+fn delimiter_balance(text: &str) -> i32 {
     let bytes = text.as_bytes();
     let mut balance = 0_i32;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'"' => {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
                 i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
+                while i < bytes.len() && bytes[i] != quote {
                     if bytes[i] == b'\\' {
                         i += 1;
                     }
@@ -277,13 +284,52 @@ fn brace_balance(text: &str) -> i32 {
                 }
                 continue;
             }
-            b'{' => balance += 1,
-            b'}' => balance -= 1,
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let mut depth = 1_i32;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 1;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'(' | b'[' | b'{' => balance += 1,
+            b')' | b']' | b'}' => balance -= 1,
             _ => {}
         }
         i += 1;
     }
     balance
+}
+
+/// True when the chunk ends with an operator that needs a right-hand
+/// side on the next line (`40 +`, `x ==`, `fn f() ->`, ...).
+fn ends_with_operator(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    // A trailing line comment hides the operator; keep it simple and
+    // only look at code when there is no `//` on the last line.
+    let last_line = trimmed.rsplit('\n').next().unwrap_or("");
+    if last_line.contains("//") {
+        return false;
+    }
+    [
+        "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "+", "-",
+        "*", "/", "%", "=", "<", ">", ",", ".",
+    ]
+    .iter()
+    .any(|op| trimmed.ends_with(op))
+}
+
+/// A chunk needs more input while delimiters are open or it ends
+/// with an operator.
+fn is_incomplete(text: &str) -> bool {
+    delimiter_balance(text) > 0 || ends_with_operator(text)
 }
 
 /// Run the REPL over `input`, writing to `output`. Prompts are shown
@@ -308,7 +354,7 @@ pub fn run_repl(input: &mut dyn BufRead, output: &mut dyn Write, interactive: bo
             Ok(_) => {}
         }
         pending.push_str(&line);
-        if brace_balance(&pending) > 0 {
+        if is_incomplete(&pending) {
             continue;
         }
         let chunk = pending.trim().to_owned();
@@ -377,6 +423,31 @@ mod tests {
         assert!(output.contains("error"), "{output}");
         assert!(output.contains("2\n"), "{output}");
         assert!(!output.contains("6\n"), "{output}");
+    }
+
+    #[test]
+    fn multiline_delimiters_and_operators() {
+        let output = repl(
+            "let x = (40 +\n2);\nx\nfn add(a: i64,\n       b: i64) -> i64 {\n    return a + b;\n}\nadd(x,\n    1)\n40 +\n2\n",
+        );
+        assert_eq!(output, "42\n43\n42\n");
+    }
+
+    #[test]
+    fn braces_in_strings_chars_and_comments_do_not_continue() {
+        let output = repl("print(\"{\");\nlet c = '}';\nprint(c);\n// {\n1 + 1\n");
+        assert_eq!(output, "{\n}\n2\n");
+    }
+
+    #[test]
+    fn help_and_quit_commands() {
+        let output = repl(":help\n:quit\n1 + 1\n");
+        assert!(output.contains(":help"), "{output}");
+        assert!(output.contains(":quit"), "{output}");
+        assert!(!output.contains("\n2\n"), "{output}");
+        let output = repl(":bogus\n:exit\n1 + 1\n");
+        assert!(output.contains("unknown command"), "{output}");
+        assert!(!output.contains("\n2\n"), "{output}");
     }
 
     #[test]

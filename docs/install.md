@@ -11,16 +11,17 @@
 
 ## Status — read this first
 
-NEXA v0.1.0 is the first release. Prebuilt binaries are produced by the
-release workflow (`.github/workflows/release.yml`) and attached to the
-GitHub Release. The Linux x86_64 package and the Unix installer are
-tested locally; Windows and macOS packages are built and smoke-tested
-by CI. The Android/Termux asset (`aarch64-linux-android`) is added by
-the updated release workflow and appears from the next release after
-that workflow update is in place — until then, Termux users build from
-source (see the Termux section below), which works today. Note that
+NEXA v0.2.0 is the current release (v0.1.0 was the first). Prebuilt
+binaries are produced by the release workflow
+(`.github/workflows/release.yml`) and attached to the GitHub Release:
+Linux x86_64/ARM64, Windows x86_64, macOS Intel/Apple Silicon, and
+Android/Termux ARM64 (`aarch64-linux-android`, cross-compiled with the
+Android NDK; build-verified in CI, device-verified in Termux). The
+Linux x86_64 package and the Unix installer are tested locally;
+Windows and macOS packages are built and smoke-tested by CI. Note that
 the prebuilt Linux-gnu binaries do **not** run on Android/Termux
-(glibc vs Android's bionic libc); do not download those for a phone.
+(glibc vs Android's bionic libc); do not download those for a phone —
+use the Android asset or build from source (Termux section below).
 
 ## One-line installers
 
@@ -45,7 +46,7 @@ from GitHub Releases, verify its SHA-256 checksum against the published
   installer detects Termux and picks the `aarch64-linux-android` asset)
 - Windows: `%LOCALAPPDATA%\NEXA\bin` (override with `$env:NEXA_INSTALL_DIR`)
 
-Pin a version with `NEXA_VERSION=v0.1.0`. If the install directory is not
+Pin a version with `NEXA_VERSION=v0.2.0`. If the install directory is not
 on your `PATH`, the installer prints the exact line to add.
 
 ## Prebuilt binaries (manual download)
@@ -54,12 +55,12 @@ From the [Releases page](https://github.com/alexiq01/NEXA/releases):
 
 | System | Asset |
 |---|---|
-| Linux x86_64 | `nexa-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux ARM64 | `nexa-v0.1.0-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows x86_64 | `nexa-v0.1.0-x86_64-pc-windows-msvc.zip` |
-| macOS Intel | `nexa-v0.1.0-x86_64-apple-darwin.tar.gz` |
-| macOS Apple Silicon | `nexa-v0.1.0-aarch64-apple-darwin.tar.gz` |
-| Android/Termux ARM64 | `nexa-v0.1.0-aarch64-linux-android.tar.gz` (from the next release; see Termux section) |
+| Linux x86_64 | `nexa-v0.2.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 | `nexa-v0.2.0-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows x86_64 | `nexa-v0.2.0-x86_64-pc-windows-msvc.zip` |
+| macOS Intel | `nexa-v0.2.0-x86_64-apple-darwin.tar.gz` |
+| macOS Apple Silicon | `nexa-v0.2.0-aarch64-apple-darwin.tar.gz` |
+| Android/Termux ARM64 | `nexa-v0.2.0-aarch64-linux-android.tar.gz` (see Termux section) |
 | Checksums | `SHA256SUMS` |
 
 Each archive contains `nexac`, `nexa`, `README.md`, `LICENSE`, and
@@ -67,13 +68,13 @@ Each archive contains `nexac`, `nexa`, `README.md`, `LICENSE`, and
 
 ```sh
 # Linux / macOS
-tar -xzf nexa-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf nexa-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
 mkdir -p ~/.local/bin && cp nexac nexa ~/.local/bin/
 ```
 
 ```powershell
 # Windows
-Expand-Archive nexa-v0.1.0-x86_64-pc-windows-msvc.zip -DestinationPath $env:LOCALAPPDATA\NEXA\bin
+Expand-Archive nexa-v0.2.0-x86_64-pc-windows-msvc.zip -DestinationPath $env:LOCALAPPDATA\NEXA\bin
 ```
 
 Verify the download before extracting:
@@ -87,7 +88,7 @@ shasum -a 256 -c SHA256SUMS
 
 ```powershell
 # Windows: compare with the line for your asset in SHA256SUMS
-Get-FileHash nexa-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-FileHash nexa-v0.2.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 ```
 
 ## Android (Termux)
@@ -95,8 +96,8 @@ Get-FileHash nexa-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 > **بالعربي:** على التلفون استخدم Termux من F-Droid. الطريقة المضمونة
 > اليوم هي البناء من المصدر بالأوامر جوّه (تاخذ وقت أول مرة). ملفات
 > Linux الجاهزة ما تشتغل على أندرويد، فلا تنزّلها للتلفون. حزمة
-> أندرويد جاهزة (`aarch64-linux-android`) تنضاف بالإصدار الجاي،
-> وبعدها نفس أمر التثبيت بسطر واحد يشتغل داخل Termux.
+> أندرويد جاهزة (`aarch64-linux-android`) موجودة بالإصدار الحالي،
+> ونفس أمر التثبيت بسطر واحد يشتغل داخل Termux.
 
 Install Termux from [F-Droid](https://f-droid.org/packages/com.termux/)
 — the Google Play build is outdated and its package repositories are
@@ -134,10 +135,10 @@ The VM target needs nothing extra. The native target uses the Termux
 `clang` you installed above and produces an Android (bionic) executable
 that runs in Termux.
 
-### Route 2: prebuilt Android asset (from the next release)
+### Route 2: prebuilt Android asset
 
 The release workflow cross-compiles `nexa-v<version>-aarch64-linux-android.tar.gz`
-with the Android NDK. Once a release containing it is published, the
+with the Android NDK, and it is attached to the v0.2.0 release. The
 one-line installer works inside Termux — it detects Termux, downloads
 the Android asset (not the Linux-gnu one), verifies the checksum, and
 installs into `$PREFIX/bin`:
@@ -177,7 +178,7 @@ Prerequisites:
 | All | Rust stable via [rustup](https://rustup.rs), Git |
 | Linux | a C compiler; `clang` for the native target |
 | macOS | Xcode Command Line Tools (`xcode-select --install`, provides clang) |
-| Windows | Visual Studio Build Tools (MSVC) for Rust. VM target only: the native target is not supported on Windows yet (POSIX/pthread runtime; `NX0501`) |
+| Windows | Visual Studio Build Tools (MSVC) for Rust; `clang` for the native target (Win32 runtime shim; syntax-checked, not yet verified on a real Windows machine) |
 | Android/Termux | `pkg install rust clang git` (Termux from F-Droid) — see Termux section |
 
 ```sh
@@ -195,7 +196,7 @@ nexac version
 
 | | VM target (default) | Native target |
 |---|---|---|
-| Extra software | none | `clang` on PATH (links the executable); not supported on Windows yet |
+| Extra software | none | `clang` on PATH (links the executable), including on Windows |
 | FFI (C/C++/Rust libraries) | refused with a clear diagnostic | supported; link libraries via `#[link]` / manifest |
 | Startup | in-process | standalone executable |
 
@@ -231,7 +232,7 @@ UI (**Add file → Create new file**):
    binaries), smoke-tests the others, and attaches them plus
    `SHA256SUMS` to the GitHub Release
 
-Then publish the release (tag `v0.1.0`); the workflow fills in the
+Then publish the release (tag `v0.2.0`); the workflow fills in the
 downloadable assets automatically, and the one-line installers start
 working against them. When `release.yml` itself changes (e.g. the
 Android asset), update it through the web UI the same way and cut a

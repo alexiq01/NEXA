@@ -108,9 +108,10 @@ payload. Construction, discriminant reads, downcast field access,
 match (including nested patterns), and `?` all work natively;
 `NX0501` no longer applies to enums. Aggregate equality/comparison
 (structs, enums, vectors, tuples, arrays) is still `NX0501`
-natively — match instead. Generics still have no monomorphization,
-so the standard library uses concrete types (`Vector<i64>`,
-`Vector<String>`, `Option<i64>`, …) and says so.
+natively — match instead. (Update, v0.2.0: generics are now
+monomorphized in MIR per concrete instantiation on both targets;
+the standard library API remains concrete — `Vector<i64>`,
+`Vector<String>`, `Option<i64>`, … — and says so.)
 
 ### Standard library in NEXA
 
@@ -124,9 +125,10 @@ targets are exposed.
 
 ### Honest limits
 
-- Native strings are NUL-terminated heap strings and native
-  strings/vectors are **leaked until process exit** (MIR `Drop` does
-  not free them yet). Embedded NUL bytes truncate native string
+- Native strings are NUL-terminated heap strings. (Update,
+  v0.2.0: native strings/vectors are freed at scope exit/drop via
+  MIR `Drop` and per-type drop glue; values live across a panic are
+  not dropped.) Embedded NUL bytes truncate native string
   operations; the VM handles them. Received TCP bytes are decoded
   lossily as UTF-8 on the VM and truncated at NUL natively.
 - String length/indices count Unicode scalar values; case

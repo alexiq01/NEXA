@@ -1,9 +1,22 @@
-/* NEXA native runtime (Milestone 8). See nexa_runtime.h. */
+/* NEXA native runtime (Milestone 8, Windows shim v0.2.0).
+ * See nexa_runtime.h.
+ *
+ * Platform layer: POSIX (pthread mutex/condvar/thread, sched_yield,
+ * nanosleep, clock_gettime, BSD sockets) and Windows (SRWLOCK,
+ * CONDITION_VARIABLE, CreateThread, SwitchToThread, Sleep,
+ * GetSystemTimeAsFileTime, Winsock2). All platform differences are
+ * confined to the `nx_*` wrappers below and the socket section at
+ * the bottom; the rest of the runtime is portable C11. The Windows
+ * branch has not run on a real Windows machine yet (no Windows host
+ * or mingw cross-compiler in the development environment); it is
+ * syntax-checked against faithful Win32/Winsock declarations and
+ * must be smoke-tested on Windows CI before being called verified.
+ */
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "nexa_runtime.h"
 
-#include <pthread.h>
-#include <sched.h>
 #include <setjmp.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -11,21 +24,277 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <io.h>
+#else
+#include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/resource.h>
 #endif
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Platform wrappers                                                   */
+/* ------------------------------------------------------------------ */
+
+#if defined(_WIN32)
+typedef SRWLOCK nx_mutex;
+#define NX_MUTEX_INIT SRWLOCK_INIT
+typedef CONDITION_VARIABLE nx_cond;
+typedef HANDLE nx_thread;
+#define NX_THREAD_LOCAL __declspec(thread)
+#else
+typedef pthread_mutex_t nx_mutex;
+#define NX_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+typedef pthread_cond_t nx_cond;
+typedef pthread_t nx_thread;
+#define NX_THREAD_LOCAL _Thread_local
+#endif
+
+static void nx_mutex_init(nx_mutex *mutex) {
+#if defined(_WIN32)
+    InitializeSRWLock(mutex);
+#else
+    pthread_mutex_init(mutex, NULL);
+#endif
+}
+
+static void nx_mutex_lock(nx_mutex *mutex) {
+#if defined(_WIN32)
+    AcquireSRWLockExclusive(mutex);
+#else
+    pthread_mutex_lock(mutex);
+#endif
+}
+
+static void nx_mutex_unlock(nx_mutex *mutex) {
+#if defined(_WIN32)
+    ReleaseSRWLockExclusive(mutex);
+#else
+    pthread_mutex_unlock(mutex);
+#endif
+}
+
+static void nx_mutex_destroy(nx_mutex *mutex) {
+#if defined(_WIN32)
+    (void)mutex; /* SRWLOCK needs no teardown */
+#else
+    pthread_mutex_destroy(mutex);
+#endif
+}
+
+static void nx_cond_init(nx_cond *cond) {
+#if defined(_WIN32)
+    InitializeConditionVariable(cond);
+#else
+    pthread_cond_init(cond, NULL);
+#endif
+}
+
+static void nx_cond_signal(nx_cond *cond) {
+#if defined(_WIN32)
+    WakeConditionVariable(cond);
+#else
+    pthread_cond_signal(cond);
+#endif
+}
+
+static void nx_cond_broadcast(nx_cond *cond) {
+#if defined(_WIN32)
+    WakeAllConditionVariable(cond);
+#else
+    pthread_cond_broadcast(cond);
+#endif
+}
+
+static void nx_cond_destroy(nx_cond *cond) {
+#if defined(_WIN32)
+    (void)cond; /* CONDITION_VARIABLE needs no teardown */
+#else
+    pthread_cond_destroy(cond);
+#endif
+}
+
+/* Wait on `cond` (releasing `mutex`) for at most `ms` milliseconds.
+ * Spurious wakeups are possible on both platforms; callers loop. */
+static void nx_cond_timedwait_ms(nx_cond *cond, nx_mutex *mutex, int64_t ms) {
+#if defined(_WIN32)
+    SleepConditionVariableSRW(cond, mutex, (DWORD)ms, 0);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_nsec -= 1000000000L;
+        ts.tv_sec += 1;
+    }
+    pthread_cond_timedwait(cond, mutex, &ts);
+#endif
+}
+
+#if defined(_WIN32)
+typedef struct {
+    void *(*fn)(void *);
+    void *arg;
+} NxThreadPack;
+
+static DWORD WINAPI nx_thread_trampoline(LPVOID param) {
+    NxThreadPack *pack = (NxThreadPack *)param;
+    void *(*fn)(void *) = pack->fn;
+    void *arg = pack->arg;
+    free(pack);
+    fn(arg);
+    return 0;
+}
+#endif
+
+/* Start a joinable thread running `fn(arg)`; 0 on success. */
+static int nx_thread_create(nx_thread *thread, void *(*fn)(void *), void *arg) {
+#if defined(_WIN32)
+    NxThreadPack *pack = (NxThreadPack *)malloc(sizeof(NxThreadPack));
+    if (!pack) {
+        return -1;
+    }
+    pack->fn = fn;
+    pack->arg = arg;
+    HANDLE handle = CreateThread(NULL, 0, nx_thread_trampoline, pack, 0, NULL);
+    if (!handle) {
+        free(pack);
+        return -1;
+    }
+    *thread = handle;
+    return 0;
+#else
+    return pthread_create(thread, NULL, fn, arg) == 0 ? 0 : -1;
+#endif
+}
+
+static void nx_thread_join(nx_thread thread) {
+#if defined(_WIN32)
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+#else
+    pthread_join(thread, NULL);
+#endif
+}
+
+static void nx_thread_detach(nx_thread thread) {
+#if defined(_WIN32)
+    CloseHandle(thread); /* thread keeps running, handle released */
+#else
+    pthread_detach(thread);
+#endif
+}
+
+static void nx_sleep_ms_raw(int64_t ms) {
+    if (ms <= 0) {
+        return;
+    }
+#if defined(_WIN32)
+    while (ms > 0) {
+        DWORD chunk = ms > 3600000 ? 3600000 : (DWORD)ms;
+        Sleep(chunk);
+        ms -= chunk;
+    }
+#else
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0) {
+        /* interrupted: `ts` now holds the remaining time */
+    }
+#endif
+}
+
+static void nx_yield(void) {
+#if defined(_WIN32)
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
+/* Wall-clock Unix epoch milliseconds. */
+static int64_t nx_now_ms_epoch(void) {
+#if defined(_WIN32)
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    /* 100 ns ticks since 1601-01-01; epoch offset in ticks. */
+    return (int64_t)((ticks - 116444736000000000ULL) / 10000ULL);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000L;
+#endif
+}
+
+static int nx_file_exists(const char *path) {
+#if defined(_WIN32)
+    return _access(path, 0) == 0;
+#else
+    return access(path, F_OK) == 0;
+#endif
+}
+
+/* Apply a process memory limit; returns 1 when enforced.
+ * Linux: setrlimit(RLIMIT_AS). Windows: a job object with
+ * JOB_OBJECT_LIMIT_PROCESS_MEMORY assigned to this process, which
+ * caps its committed memory; allocations past the cap fail and
+ * nexa_alloc reports NX0701. If the process cannot be assigned to
+ * a job (already in an incompatible job), this returns 0 and the
+ * caller warns that the limit is not enforced. The job handle is
+ * intentionally kept open for the process lifetime. Other
+ * platforms: not enforced (0). */
+static int nx_apply_memory_limit(int64_t memory_bytes) {
+#if defined(_WIN32)
+    static HANDLE job = NULL;
+    if (job) {
+        return 1;
+    }
+    HANDLE created = CreateJobObjectA(NULL, NULL);
+    if (!created) {
+        return 0;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+    memset(&info, 0, sizeof(info));
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    info.ProcessMemoryLimit = (SIZE_T)memory_bytes;
+    if (!SetInformationJobObject(created, JobObjectExtendedLimitInformation,
+                                 &info, sizeof(info)) ||
+        !AssignProcessToJobObject(created, GetCurrentProcess())) {
+        CloseHandle(created);
+        return 0;
+    }
+    job = created;
+    return 1;
+#elif defined(__linux__)
+    struct rlimit limit;
+    limit.rlim_cur = (rlim_t)memory_bytes;
+    limit.rlim_max = (rlim_t)memory_bytes;
+    return setrlimit(RLIMIT_AS, &limit) == 0;
+#else
+    (void)memory_bytes;
+    return 0;
+#endif
+}
 
 /* ------------------------------------------------------------------ */
 /* Resource enforcement                                                */
 /* ------------------------------------------------------------------ */
 
+static void nexa_alloc_stats_atexit(void);
+
 static void *nexa_watchdog(void *arg) {
     int64_t timeout_ms = (int64_t)(intptr_t)arg;
-    struct timespec ts;
-    ts.tv_sec = timeout_ms / 1000;
-    ts.tv_nsec = (timeout_ms % 1000) * 1000000L;
-    nanosleep(&ts, NULL);
+    nx_sleep_ms_raw(timeout_ms);
     fprintf(stderr,
             "error[NX0701]: resource limit exceeded: timeout %lld ms "
             "(declared in `resource` contract, enforced by native watchdog)\n",
@@ -38,34 +307,106 @@ static void *nexa_watchdog(void *arg) {
 void nexa_runtime_init(int64_t timeout_ms, int64_t memory_bytes,
                        int64_t cpu_cores) {
     (void)cpu_cores; /* declared parallelism; OS schedules threads */
-    if (memory_bytes > 0) {
-#if defined(__linux__)
-        struct rlimit limit;
-        limit.rlim_cur = (rlim_t)memory_bytes;
-        limit.rlim_max = (rlim_t)memory_bytes;
-        if (setrlimit(RLIMIT_AS, &limit) != 0) {
-            fprintf(stderr,
-                    "nexa: warning: memory limit %lld bytes declared but "
-                    "setrlimit failed; not enforced\n",
-                    (long long)memory_bytes);
+    if (getenv("NEXA_ALLOC_STATS")) {
+        static int stats_registered = 0;
+        if (!stats_registered) {
+            stats_registered = 1;
+            atexit(nexa_alloc_stats_atexit);
         }
-#else
+    }
+    if (memory_bytes > 0 && !nx_apply_memory_limit(memory_bytes)) {
         fprintf(stderr,
                 "nexa: warning: memory limit %lld bytes declared but not "
                 "enforced on this platform\n",
                 (long long)memory_bytes);
-#endif
     }
     if (timeout_ms > 0) {
-        pthread_t thread;
-        if (pthread_create(&thread, NULL, nexa_watchdog,
-                           (void *)(intptr_t)timeout_ms) == 0) {
-            pthread_detach(thread);
+        nx_thread thread;
+        if (nx_thread_create(&thread, nexa_watchdog,
+                             (void *)(intptr_t)timeout_ms) == 0) {
+            nx_thread_detach(thread);
         }
     }
 }
 
 void *nexa_alloc(int64_t size);
+void nexa_free_owned(void *ptr);
+
+/* ------------------------------------------------------------------ */
+/* Allocation registry                                                 */
+/*                                                                     */
+/* Every allocation made through nexa_alloc is registered here.     */
+/* Generated drop glue frees owned strings/vectors/channels/tasks   */
+/* through nexa_free_owned, which only frees registered pointers:   */
+/* string literals (static storage), FFI pointers and NULL are       */
+/* ignored, and a second free of the same pointer is a no-op. That  */
+/* makes drop glue idempotent and safe for values that may hold a   */
+/* literal on one path and a heap string on another. The live count */
+/* backs the NEXA_ALLOC_STATS debugging output and leak tests.      */
+/* ------------------------------------------------------------------ */
+
+static nx_mutex nexa_alloc_mutex = NX_MUTEX_INIT;
+static void **nexa_alloc_table = NULL;
+static size_t nexa_alloc_capacity = 0;
+static size_t nexa_alloc_live = 0;
+static int64_t nexa_alloc_total = 0;
+
+static size_t nexa_alloc_hash(void *ptr) {
+    uintptr_t value = (uintptr_t)ptr;
+    value ^= value >> 16;
+    value *= (uintptr_t)0x9E3779B97F4A7C15ULL;
+    value ^= value >> 29;
+    return (size_t)value;
+}
+
+/* Caller holds nexa_alloc_mutex. */
+static void nexa_alloc_register_locked(void *ptr) {
+    if (!nexa_alloc_table || (nexa_alloc_live + 1) * 2 >= nexa_alloc_capacity) {
+        size_t grown = nexa_alloc_capacity ? nexa_alloc_capacity * 2 : 1024;
+        void **table = (void **)calloc(grown, sizeof(void *));
+        if (!table) {
+            fprintf(stderr, "error[NX0701]: allocation registry out of memory\n");
+            _Exit(124);
+        }
+        for (size_t i = 0; i < nexa_alloc_capacity; i++) {
+            void *entry = nexa_alloc_table[i];
+            if (entry) {
+                size_t slot = nexa_alloc_hash(entry) & (grown - 1);
+                while (table[slot]) {
+                    slot = (slot + 1) & (grown - 1);
+                }
+                table[slot] = entry;
+            }
+        }
+        free(nexa_alloc_table);
+        nexa_alloc_table = table;
+        nexa_alloc_capacity = grown;
+    }
+    size_t slot = nexa_alloc_hash(ptr) & (nexa_alloc_capacity - 1);
+    while (nexa_alloc_table[slot]) {
+        if (nexa_alloc_table[slot] == ptr) {
+            return;
+        }
+        slot = (slot + 1) & (nexa_alloc_capacity - 1);
+    }
+    nexa_alloc_table[slot] = ptr;
+    nexa_alloc_live++;
+    nexa_alloc_total++;
+}
+
+int64_t nexa_live_allocations(void) {
+    nx_mutex_lock(&nexa_alloc_mutex);
+    int64_t live = (int64_t)nexa_alloc_live;
+    nx_mutex_unlock(&nexa_alloc_mutex);
+    return live;
+}
+
+static void nexa_alloc_stats_atexit(void) {
+    nx_mutex_lock(&nexa_alloc_mutex);
+    fprintf(stderr, "nexa-alloc-stats: live=%zu total=%lld\n",
+            nexa_alloc_live, (long long)nexa_alloc_total);
+    nx_mutex_unlock(&nexa_alloc_mutex);
+}
 
 /* Checked array allocation: count * elem_size must not overflow.
  * A wrapped product would under-allocate and corrupt the heap when
@@ -98,7 +439,59 @@ void *nexa_alloc(int64_t size) {
                 (long long)size);
         _Exit(124);
     }
+    nx_mutex_lock(&nexa_alloc_mutex);
+    nexa_alloc_register_locked(ptr);
+    nx_mutex_unlock(&nexa_alloc_mutex);
     return ptr;
+}
+
+/* Free a pointer allocated by nexa_alloc. NULL, static storage
+ * (string literals), foreign FFI pointers and already-freed
+ * pointers are ignored, so generated drop glue can call this
+ * unconditionally on any owned String/Vector/channel/task slot. */
+void nexa_free_owned(void *ptr) {
+    if (!ptr) {
+        return;
+    }
+    nx_mutex_lock(&nexa_alloc_mutex);
+    int found = 0;
+    if (nexa_alloc_table) {
+        size_t mask = nexa_alloc_capacity - 1;
+        size_t slot = nexa_alloc_hash(ptr) & mask;
+        while (nexa_alloc_table[slot]) {
+            if (nexa_alloc_table[slot] == ptr) {
+                found = 1;
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        if (found) {
+            /* Backward-shift deletion keeps probe chains intact. */
+            size_t hole = slot;
+            size_t cursor = slot;
+            for (;;) {
+                cursor = (cursor + 1) & mask;
+                void *entry = nexa_alloc_table[cursor];
+                if (!entry) {
+                    break;
+                }
+                size_t home = nexa_alloc_hash(entry) & mask;
+                int in_range = hole < cursor
+                                   ? (home > hole && home <= cursor)
+                                   : (home > hole || home <= cursor);
+                if (!in_range) {
+                    nexa_alloc_table[hole] = entry;
+                    hole = cursor;
+                }
+            }
+            nexa_alloc_table[hole] = NULL;
+            nexa_alloc_live--;
+        }
+    }
+    nx_mutex_unlock(&nexa_alloc_mutex);
+    if (found) {
+        free(ptr);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -108,18 +501,37 @@ void *nexa_alloc(int64_t size) {
 enum { TASK_RUNNING = 0, TASK_DONE = 1, TASK_PANICKED = 2, TASK_CANCELLED = 3 };
 
 typedef struct {
-    pthread_t thread;
+    nx_thread thread;
     atomic_int state;
     atomic_int cancel_requested;
+    /* Reference count: one for the handle, one for the thread.
+     * Whichever side drops last frees the task, its argument block
+     * and (when the handle was dropped without awaiting) the result
+     * value via result_glue. */
+    atomic_int refs;
     void *(*trampoline)(void *);
     void *args;
     void *result;
+    void (*result_glue)(void *);
+    int64_t result_offset;
     char panic_message[256];
     jmp_buf jump;
     int jump_set;
 } NexaTask;
 
-static _Thread_local NexaTask *nexa_current_task = NULL;
+static void nexa_task_drop_ref(NexaTask *task, int drop_result) {
+    if (atomic_fetch_sub(&task->refs, 1) != 1) {
+        return;
+    }
+    if (drop_result && atomic_load(&task->state) == TASK_DONE &&
+        task->result_glue && task->args) {
+        task->result_glue((char *)task->args + task->result_offset);
+    }
+    nexa_free_owned(task->args);
+    nexa_free_owned(task);
+}
+
+static NX_THREAD_LOCAL NexaTask *nexa_current_task = NULL;
 
 static void nexa_checkpoint(void) {
     NexaTask *task = nexa_current_task;
@@ -143,16 +555,21 @@ static void *nexa_task_main(void *arg) {
         atomic_store(&task->state, TASK_CANCELLED);
     }
     nexa_current_task = NULL;
+    nexa_task_drop_ref(task, 1);
     return NULL;
 }
 
-void *nexa_task_spawn(void *(*trampoline)(void *), void *args) {
+void *nexa_task_spawn(void *(*trampoline)(void *), void *args,
+                      void (*result_glue)(void *), int64_t result_offset) {
     NexaTask *task = (NexaTask *)nexa_alloc(sizeof(NexaTask));
     task->trampoline = trampoline;
     task->args = args;
+    task->result_glue = result_glue;
+    task->result_offset = result_offset;
     atomic_init(&task->state, TASK_RUNNING);
     atomic_init(&task->cancel_requested, 0);
-    if (pthread_create(&task->thread, NULL, nexa_task_main, task) != 0) {
+    atomic_init(&task->refs, 2);
+    if (nx_thread_create(&task->thread, nexa_task_main, task) != 0) {
         fprintf(stderr, "error[NX0702]: failed to spawn task thread\n");
         _Exit(101);
     }
@@ -164,7 +581,7 @@ void *nexa_task_await(void *handle) {
     /* Awaiting is a cancellation checkpoint for the awaiting task,
      * checked before blocking in join. */
     nexa_checkpoint();
-    pthread_join(task->thread, NULL);
+    nx_thread_join(task->thread);
     int state = atomic_load(&task->state);
     if (state == TASK_PANICKED) {
         fprintf(stderr, "error[NX0702]: task panicked: %s\n",
@@ -177,9 +594,34 @@ void *nexa_task_await(void *handle) {
         fflush(stderr);
         _Exit(101);
     }
-    void *result = task->result;
-    free(task);
-    return result;
+    /* The result value lives in the argument block. The caller
+     * loads it, then calls nexa_task_await_finish to free the
+     * block and the task. */
+    return (char *)task->args + task->result_offset;
+}
+
+void nexa_task_await_finish(void *handle) {
+    NexaTask *task = (NexaTask *)handle;
+    if (task) {
+        nexa_task_drop_ref(task, 0);
+    }
+}
+
+/* Drop a task handle without awaiting: detach a still-running
+ * thread (it frees the task/result when it finishes) or join a
+ * finished one, then drop the handle reference. The result value
+ * is dropped by whichever side drops the last reference. */
+void nexa_task_release(void *handle) {
+    NexaTask *task = (NexaTask *)handle;
+    if (!task) {
+        return;
+    }
+    if (atomic_load(&task->state) == TASK_RUNNING) {
+        nx_thread_detach(task->thread);
+    } else {
+        nx_thread_join(task->thread);
+    }
+    nexa_task_drop_ref(task, 1);
 }
 
 int nexa_task_cancel(void *handle) {
@@ -198,7 +640,7 @@ int nexa_task_is_done(void *handle) {
 
 void nexa_yield_now(void) {
     nexa_checkpoint();
-    sched_yield();
+    nx_yield();
     nexa_checkpoint();
 }
 
@@ -206,8 +648,7 @@ void nexa_sleep_ms(int64_t ms) {
     /* Sleep in 1 ms slices so cancellation is observed promptly. */
     for (int64_t elapsed = 0; elapsed < ms; elapsed++) {
         nexa_checkpoint();
-        struct timespec ts = {0, 1000000L};
-        nanosleep(&ts, NULL);
+        nx_sleep_ms_raw(1);
     }
     nexa_checkpoint();
 }
@@ -217,10 +658,12 @@ void nexa_panic(const char *message) {
     if (task && task->jump_set) {
         snprintf(task->panic_message, sizeof(task->panic_message), "%s",
                  message ? message : "panic");
+        nexa_free_owned((void *)message);
         longjmp(task->jump, 1);
     }
     printf("%s\n", message ? message : "panic");
     fflush(stdout);
+    nexa_free_owned((void *)message);
     _Exit(101);
 }
 
@@ -229,9 +672,9 @@ void nexa_panic(const char *message) {
 /* ------------------------------------------------------------------ */
 
 typedef struct {
-    pthread_mutex_t mutex;
-    pthread_cond_t not_empty;
-    pthread_cond_t not_full;
+    nx_mutex mutex;
+    nx_cond not_empty;
+    nx_cond not_full;
     unsigned char *slots;
     size_t elem_size;
     size_t capacity; /* 0 = unbounded (growable) */
@@ -244,9 +687,9 @@ typedef struct {
 
 void *nexa_channel_new(int64_t elem_size, int64_t capacity) {
     NexaChannel *channel = (NexaChannel *)nexa_alloc(sizeof(NexaChannel));
-    pthread_mutex_init(&channel->mutex, NULL);
-    pthread_cond_init(&channel->not_empty, NULL);
-    pthread_cond_init(&channel->not_full, NULL);
+    nx_mutex_init(&channel->mutex);
+    nx_cond_init(&channel->not_empty);
+    nx_cond_init(&channel->not_full);
     channel->elem_size = elem_size > 0 ? (size_t)elem_size : 1;
     channel->capacity = capacity > 0 ? (size_t)capacity : 0;
     channel->allocated = channel->capacity ? channel->capacity : 16;
@@ -269,30 +712,23 @@ static int nexa_channel_cancelled(void) {
 
 /* Wait with a 1 ms timeout so cancellation is observed while blocked.
  * Returns 1 if the caller should abandon the operation (cancelled). */
-static int nexa_channel_wait(pthread_cond_t *cond, pthread_mutex_t *mutex) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_nsec += 1000000L;
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_nsec -= 1000000000L;
-        ts.tv_sec += 1;
-    }
-    pthread_cond_timedwait(cond, mutex, &ts);
+static int nexa_channel_wait(nx_cond *cond, nx_mutex *mutex) {
+    nx_cond_timedwait_ms(cond, mutex, 1);
     return nexa_channel_cancelled();
 }
 
 int nexa_channel_send(void *handle, const void *value) {
     NexaChannel *channel = (NexaChannel *)handle;
-    pthread_mutex_lock(&channel->mutex);
+    nx_mutex_lock(&channel->mutex);
     while (!channel->closed && channel->capacity &&
            channel->count >= channel->capacity) {
         if (nexa_channel_wait(&channel->not_full, &channel->mutex)) {
-            pthread_mutex_unlock(&channel->mutex);
+            nx_mutex_unlock(&channel->mutex);
             nexa_checkpoint(); /* longjmps */
         }
     }
     if (channel->closed) {
-        pthread_mutex_unlock(&channel->mutex);
+        nx_mutex_unlock(&channel->mutex);
         return 0;
     }
     if (channel->count == channel->allocated) {
@@ -305,7 +741,7 @@ int nexa_channel_send(void *handle, const void *value) {
                    channel->slots + from * channel->elem_size,
                    channel->elem_size);
         }
-        free(channel->slots);
+        nexa_free_owned(channel->slots);
         channel->slots = slots;
         channel->allocated = grown;
         channel->head = 0;
@@ -314,40 +750,65 @@ int nexa_channel_send(void *handle, const void *value) {
     memcpy(channel->slots + tail * channel->elem_size, value,
            channel->elem_size);
     channel->count++;
-    pthread_cond_signal(&channel->not_empty);
-    pthread_mutex_unlock(&channel->mutex);
+    nx_cond_signal(&channel->not_empty);
+    nx_mutex_unlock(&channel->mutex);
     return 1;
 }
 
 int nexa_channel_recv(void *handle, void *out) {
     NexaChannel *channel = (NexaChannel *)handle;
-    pthread_mutex_lock(&channel->mutex);
+    nx_mutex_lock(&channel->mutex);
     while (channel->count == 0 && !channel->closed) {
         if (nexa_channel_wait(&channel->not_empty, &channel->mutex)) {
-            pthread_mutex_unlock(&channel->mutex);
+            nx_mutex_unlock(&channel->mutex);
             nexa_checkpoint(); /* longjmps */
         }
     }
     if (channel->count == 0) {
-        pthread_mutex_unlock(&channel->mutex);
+        nx_mutex_unlock(&channel->mutex);
         return 0;
     }
     memcpy(out, channel->slots + channel->head * channel->elem_size,
            channel->elem_size);
     channel->head = (channel->head + 1) % channel->allocated;
     channel->count--;
-    pthread_cond_signal(&channel->not_full);
-    pthread_mutex_unlock(&channel->mutex);
+    nx_cond_signal(&channel->not_full);
+    nx_mutex_unlock(&channel->mutex);
     return 1;
 }
 
 void nexa_channel_close(void *handle) {
     NexaChannel *channel = (NexaChannel *)handle;
-    pthread_mutex_lock(&channel->mutex);
+    nx_mutex_lock(&channel->mutex);
     channel->closed = 1;
-    pthread_cond_broadcast(&channel->not_empty);
-    pthread_cond_broadcast(&channel->not_full);
-    pthread_mutex_unlock(&channel->mutex);
+    nx_cond_broadcast(&channel->not_empty);
+    nx_cond_broadcast(&channel->not_full);
+    nx_mutex_unlock(&channel->mutex);
+}
+
+/* Drop one channel reference. The last reference drops any queued
+ * elements with the element drop glue generated by the backend
+ * (NULL for element types that own nothing), then frees the queue
+ * and the channel. Clones share the queue and keep it alive. */
+void nexa_channel_release(void *handle, void (*elem_glue)(void *)) {
+    NexaChannel *channel = (NexaChannel *)handle;
+    if (!channel) {
+        return;
+    }
+    if (atomic_fetch_sub(&channel->refs, 1) != 1) {
+        return;
+    }
+    if (elem_glue) {
+        for (size_t i = 0; i < channel->count; i++) {
+            size_t at = (channel->head + i) % channel->allocated;
+            elem_glue(channel->slots + at * channel->elem_size);
+        }
+    }
+    nexa_free_owned(channel->slots);
+    nx_mutex_destroy(&channel->mutex);
+    nx_cond_destroy(&channel->not_empty);
+    nx_cond_destroy(&channel->not_full);
+    nexa_free_owned(channel);
 }
 
 /* ------------------------------------------------------------------ */
@@ -357,8 +818,8 @@ void nexa_channel_close(void *handle) {
 /* semantics match the VM implementation in vm/engine exactly (the     */
 /* driver differential tests compare them). Strings are owned,         */
 /* NUL-terminated heap allocations; vectors are heap structs.          */
-/* Generated code does not free them yet: allocations leak until       */
-/* process exit (documented in docs/adr/0006). Embedded NUL bytes in   */
+/* Generated drop glue frees them at scope exit via the allocation   */
+/* registry (nexa_free_owned). Embedded NUL bytes in                    */
 /* a String therefore truncate native string operations, unlike the    */
 /* VM. Length/indexing count Unicode scalar values; case conversion   */
 /* and trimming are ASCII-only on both targets.                        */
@@ -367,10 +828,12 @@ void nexa_channel_close(void *handle) {
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#if !defined(_WIN32)
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#endif
 
 static char *nexa_str_dup_range(const char *start, size_t len) {
     char *out = (char *)nexa_alloc((int64_t)(len + 1));
@@ -648,7 +1111,7 @@ static void nexa_vec_reserve(NexaVector *vector, size_t elem_size) {
         void *data = nexa_alloc_array((size_t)grown, elem_size);
         if (vector->data) {
             memcpy(data, vector->data, (size_t)vector->len * elem_size);
-            free(vector->data);
+            nexa_free_owned(vector->data);
         }
         vector->data = data;
         vector->cap = grown;
@@ -661,10 +1124,13 @@ void nexa_vec_push_i64(void *handle, int64_t value) {
     ((int64_t *)vector->data)[vector->len++] = value;
 }
 
+/* Takes ownership of `value` (the caller moved it in); the vector
+ * frees it on drop/set/pop-transfer. A string literal is stored
+ * as-is and ignored by the registry on free. */
 void nexa_vec_push_str(void *handle, const char *value) {
     NexaVector *vector = (NexaVector *)handle;
     nexa_vec_reserve(vector, sizeof(char *));
-    ((char **)vector->data)[vector->len++] = nexa_str_dup(value);
+    ((char **)vector->data)[vector->len++] = (char *)value;
 }
 
 int64_t nexa_vec_len(void *handle) {
@@ -689,10 +1155,15 @@ void nexa_vec_set_i64(void *handle, int64_t index, int64_t value) {
     ((int64_t *)vector->data)[index] = value;
 }
 
+/* Takes ownership of `value`; the replaced element is freed. */
 void nexa_vec_set_str(void *handle, int64_t index, const char *value) {
     NexaVector *vector = (NexaVector *)handle;
     nexa_bounds_check(index, vector->len);
-    ((char **)vector->data)[index] = nexa_str_dup(value);
+    char **slot = &((char **)vector->data)[index];
+    if (*slot != value) {
+        nexa_free_owned(*slot);
+    }
+    *slot = (char *)value;
 }
 
 int64_t nexa_vec_pop_i64(void *handle) {
@@ -703,12 +1174,37 @@ int64_t nexa_vec_pop_i64(void *handle) {
     return ((int64_t *)vector->data)[--vector->len];
 }
 
+/* Transfers ownership of the popped element to the caller. */
 char *nexa_vec_pop_str(void *handle) {
     NexaVector *vector = (NexaVector *)handle;
     if (vector->len == 0) {
         nexa_panic("pop from an empty vector");
     }
-    return nexa_str_dup(((char **)vector->data)[--vector->len]);
+    char **slot = &((char **)vector->data)[--vector->len];
+    char *value = *slot;
+    *slot = NULL;
+    return value;
+}
+
+void nexa_vec_drop_i64(void *handle) {
+    NexaVector *vector = (NexaVector *)handle;
+    if (!vector) {
+        return;
+    }
+    nexa_free_owned(vector->data);
+    nexa_free_owned(vector);
+}
+
+void nexa_vec_drop_str(void *handle) {
+    NexaVector *vector = (NexaVector *)handle;
+    if (!vector) {
+        return;
+    }
+    for (int64_t i = 0; i < vector->len; i++) {
+        nexa_free_owned(((char **)vector->data)[i]);
+    }
+    nexa_free_owned(vector->data);
+    nexa_free_owned(vector);
 }
 
 static int nexa_compare_i64(const void *left, const void *right) {
@@ -736,7 +1232,7 @@ void nexa_vec_check(void *handle, int64_t index) {
 void *nexa_str_split(const char *text, const char *separator) {
     void *vector = nexa_vec_new();
     if (!separator || !*separator) {
-        nexa_vec_push_str(vector, text ? text : "");
+        nexa_vec_push_str(vector, nexa_str_dup(text ? text : ""));
         return vector;
     }
     const char *cursor = text ? text : "";
@@ -744,7 +1240,7 @@ void *nexa_str_split(const char *text, const char *separator) {
     for (;;) {
         const char *found = strstr(cursor, separator);
         if (!found) {
-            nexa_vec_push_str(vector, cursor);
+            nexa_vec_push_str(vector, nexa_str_dup(cursor));
             return vector;
         }
         char *part = nexa_str_dup_range(cursor, (size_t)(found - cursor));
@@ -766,19 +1262,34 @@ void nexa_eprint_str(const char *text) {
 }
 
 char *nexa_read_line(void) {
-    char *line = NULL;
-    size_t capacity = 0;
-    ssize_t read = getline(&line, &capacity, stdin);
-    if (read < 0) {
-        free(line);
-        return nexa_str_dup("");
+    /* Portable line reader (getline is POSIX-only): accumulate
+     * fgets chunks until newline or EOF. Strips trailing CR/LF;
+     * EOF with nothing read yields "". */
+    size_t len = 0;
+    size_t cap = 128;
+    char *buffer = (char *)nexa_alloc((int64_t)cap);
+    buffer[0] = '\0';
+    for (;;) {
+        if (len + 128 + 1 > cap) {
+            size_t grown = cap * 2;
+            char *next = (char *)nexa_alloc((int64_t)grown);
+            memcpy(next, buffer, len + 1);
+            nexa_free_owned(buffer);
+            buffer = next;
+            cap = grown;
+        }
+        if (!fgets(buffer + len, (int)(cap - len), stdin)) {
+            break; /* EOF or error: return what we have ("" at EOF) */
+        }
+        len += strlen(buffer + len);
+        if (len > 0 && buffer[len - 1] == '\n') {
+            break;
+        }
     }
-    while (read > 0 && (line[read - 1] == '\n' || line[read - 1] == '\r')) {
-        line[--read] = '\0';
+    while (len > 0 && (buffer[len - 1] == '\n' || buffer[len - 1] == '\r')) {
+        buffer[--len] = '\0';
     }
-    char *out = nexa_str_dup(line);
-    free(line);
-    return out;
+    return buffer;
 }
 
 static int nexa_argc = 0;
@@ -815,7 +1326,7 @@ char *nexa_fs_read_file(const char *path, char **error_out) {
         if (len + 4096 + 1 > cap) {
             char *grown = (char *)nexa_alloc((int64_t)(cap * 2));
             memcpy(grown, buffer, len);
-            free(buffer);
+            nexa_free_owned(buffer);
             buffer = grown;
             cap *= 2;
         }
@@ -824,6 +1335,7 @@ char *nexa_fs_read_file(const char *path, char **error_out) {
         if (read < 4096) {
             if (ferror(file)) {
                 *error_out = nexa_str_dup(strerror(errno));
+                nexa_free_owned(buffer);
                 fclose(file);
                 return NULL;
             }
@@ -856,7 +1368,7 @@ int nexa_fs_write_file(const char *path, const char *content,
 }
 
 int nexa_fs_exists(const char *path) {
-    return access(path ? path : "", F_OK) == 0;
+    return nx_file_exists(path ? path : "");
 }
 
 /* -- math / time ----------------------------------------------------- */
@@ -868,18 +1380,79 @@ double nexa_math_pow(double base, double exponent) {
 double nexa_math_floor(double value) { return floor(value); }
 double nexa_math_ceil(double value) { return ceil(value); }
 
-int64_t nexa_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000L;
+int64_t nexa_now_ms(void) { return nx_now_ms_epoch(); }
+
+/* -- networking (blocking sockets: BSD on POSIX, Winsock2 on
+ * Windows) ------------------------------------------------------- */
+
+#if defined(_WIN32)
+typedef SOCKET nx_socket;
+#define NX_INVALID_SOCKET INVALID_SOCKET
+typedef int nx_socklen;
+#else
+typedef int nx_socket;
+#define NX_INVALID_SOCKET (-1)
+typedef socklen_t nx_socklen;
+#endif
+
+/* Winsock needs one WSAStartup before any socket call. */
+static void nx_socket_init(void) {
+#if defined(_WIN32)
+    static nx_mutex init_mutex = NX_MUTEX_INIT;
+    static int started = 0;
+    nx_mutex_lock(&init_mutex);
+    if (!started) {
+        WSADATA data;
+        if (WSAStartup(MAKEWORD(2, 2), &data) == 0) {
+            started = 1;
+        }
+    }
+    nx_mutex_unlock(&init_mutex);
+#endif
 }
 
-/* -- networking (blocking POSIX sockets) ----------------------------- */
+static void nx_socket_close(nx_socket sock) {
+#if defined(_WIN32)
+    closesocket(sock);
+#else
+    close(sock);
+#endif
+}
+
+/* Last socket error as an owned string. */
+static char *nx_socket_error(void) {
+#if defined(_WIN32)
+    int code = WSAGetLastError();
+    char buffer[256];
+    DWORD written = FormatMessageA(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL,
+        (DWORD)code, 0, buffer, sizeof(buffer), NULL);
+    if (written == 0) {
+        snprintf(buffer, sizeof(buffer), "winsock error %d", code);
+    } else {
+        while (written > 0 &&
+               (buffer[written - 1] == '\n' || buffer[written - 1] == '\r')) {
+            buffer[--written] = '\0';
+        }
+    }
+    return nexa_str_dup(buffer);
+#else
+    return nexa_str_dup(strerror(errno));
+#endif
+}
+
+static int nx_socket_interrupted(void) {
+#if defined(_WIN32)
+    return WSAGetLastError() == WSAEINTR;
+#else
+    return errno == EINTR;
+#endif
+}
 
 enum { NEXA_TCP_STREAM = 1, NEXA_TCP_LISTENER = 2 };
 
 typedef struct {
-    int fd;
+    nx_socket sock;
     int kind;
     int used;
 } NexaTcpEntry;
@@ -887,10 +1460,10 @@ typedef struct {
 static NexaTcpEntry *nexa_tcp_entries = NULL;
 static size_t nexa_tcp_count = 0;
 static size_t nexa_tcp_capacity = 0;
-static pthread_mutex_t nexa_tcp_mutex = PTHREAD_MUTEX_INITIALIZER;
+static nx_mutex nexa_tcp_mutex = NX_MUTEX_INIT;
 
-static int64_t nexa_tcp_register(int fd, int kind) {
-    pthread_mutex_lock(&nexa_tcp_mutex);
+static int64_t nexa_tcp_register(nx_socket sock, int kind) {
+    nx_mutex_lock(&nexa_tcp_mutex);
     if (nexa_tcp_count == nexa_tcp_capacity) {
         size_t grown = nexa_tcp_capacity ? nexa_tcp_capacity * 2 : 16;
         NexaTcpEntry *entries = (NexaTcpEntry *)nexa_alloc_array(
@@ -898,30 +1471,30 @@ static int64_t nexa_tcp_register(int fd, int kind) {
         if (nexa_tcp_entries) {
             memcpy(entries, nexa_tcp_entries,
                    nexa_tcp_count * sizeof(NexaTcpEntry));
-            free(nexa_tcp_entries);
+            nexa_free_owned(nexa_tcp_entries);
         }
         nexa_tcp_entries = entries;
         nexa_tcp_capacity = grown;
     }
     size_t index = nexa_tcp_count++;
-    nexa_tcp_entries[index].fd = fd;
+    nexa_tcp_entries[index].sock = sock;
     nexa_tcp_entries[index].kind = kind;
     nexa_tcp_entries[index].used = 1;
-    pthread_mutex_unlock(&nexa_tcp_mutex);
+    nx_mutex_unlock(&nexa_tcp_mutex);
     return (int64_t)index + 1;
 }
 
-static int nexa_tcp_fd(int64_t handle, int kind) {
-    pthread_mutex_lock(&nexa_tcp_mutex);
-    int fd = -1;
+static nx_socket nexa_tcp_socket(int64_t handle, int kind) {
+    nx_mutex_lock(&nexa_tcp_mutex);
+    nx_socket sock = NX_INVALID_SOCKET;
     if (handle >= 1 && (size_t)handle <= nexa_tcp_count) {
         NexaTcpEntry *entry = &nexa_tcp_entries[handle - 1];
         if (entry->used && entry->kind == kind) {
-            fd = entry->fd;
+            sock = entry->sock;
         }
     }
-    pthread_mutex_unlock(&nexa_tcp_mutex);
-    return fd;
+    nx_mutex_unlock(&nexa_tcp_mutex);
+    return sock;
 }
 
 int64_t nexa_tcp_connect(const char *host, int64_t port, char **error_out) {
@@ -932,6 +1505,7 @@ int64_t nexa_tcp_connect(const char *host, int64_t port, char **error_out) {
         *error_out = nexa_str_dup(message);
         return -1;
     }
+    nx_socket_init();
     char port_text[16];
     snprintf(port_text, sizeof(port_text), "%lld", (long long)port);
     struct addrinfo hints;
@@ -944,32 +1518,35 @@ int64_t nexa_tcp_connect(const char *host, int64_t port, char **error_out) {
         *error_out = nexa_str_dup(gai_strerror(status));
         return -1;
     }
-    int fd = -1;
-    int saved_errno = ECONNREFUSED;
+    nx_socket sock = NX_INVALID_SOCKET;
+    char *last_error = NULL;
     for (struct addrinfo *entry = results; entry; entry = entry->ai_next) {
-        fd = socket(entry->ai_family, entry->ai_socktype, entry->ai_protocol);
-        if (fd < 0) {
-            saved_errno = errno;
+        sock = socket(entry->ai_family, entry->ai_socktype, entry->ai_protocol);
+        if (sock == NX_INVALID_SOCKET) {
+            nexa_free_owned(last_error);
+            last_error = nx_socket_error();
             continue;
         }
-        if (connect(fd, entry->ai_addr, entry->ai_addrlen) == 0) {
+        if (connect(sock, entry->ai_addr, (nx_socklen)entry->ai_addrlen) == 0) {
             break;
         }
-        saved_errno = errno;
-        close(fd);
-        fd = -1;
+        nexa_free_owned(last_error);
+        last_error = nx_socket_error();
+        nx_socket_close(sock);
+        sock = NX_INVALID_SOCKET;
     }
     freeaddrinfo(results);
-    if (fd < 0) {
-        *error_out = nexa_str_dup(strerror(saved_errno));
+    if (sock == NX_INVALID_SOCKET) {
+        *error_out = last_error ? last_error : nexa_str_dup("connect failed");
         return -1;
     }
-    return nexa_tcp_register(fd, NEXA_TCP_STREAM);
+    nexa_free_owned(last_error);
+    return nexa_tcp_register(sock, NEXA_TCP_STREAM);
 }
 
 int nexa_tcp_send(int64_t handle, const char *data, char **error_out) {
-    int fd = nexa_tcp_fd(handle, NEXA_TCP_STREAM);
-    if (fd < 0) {
+    nx_socket sock = nexa_tcp_socket(handle, NEXA_TCP_STREAM);
+    if (sock == NX_INVALID_SOCKET) {
         char message[64];
         snprintf(message, sizeof(message), "invalid stream handle %lld",
                  (long long)handle);
@@ -979,12 +1556,18 @@ int nexa_tcp_send(int64_t handle, const char *data, char **error_out) {
     const char *cursor = data ? data : "";
     size_t remaining = strlen(cursor);
     while (remaining > 0) {
-        ssize_t sent = send(fd, cursor, remaining, 0);
+#if defined(_WIN32)
+        int chunk = remaining > 65536 ? 65536 : (int)remaining;
+        int sent = send(sock, cursor, chunk, 0);
+        if (sent == SOCKET_ERROR) {
+#else
+        ssize_t sent = send(sock, cursor, remaining, 0);
         if (sent < 0) {
-            if (errno == EINTR) {
+#endif
+            if (nx_socket_interrupted()) {
                 continue;
             }
-            *error_out = nexa_str_dup(strerror(errno));
+            *error_out = nx_socket_error();
             return 0;
         }
         cursor += sent;
@@ -994,8 +1577,8 @@ int nexa_tcp_send(int64_t handle, const char *data, char **error_out) {
 }
 
 char *nexa_tcp_recv(int64_t handle, int64_t max, char **error_out) {
-    int fd = nexa_tcp_fd(handle, NEXA_TCP_STREAM);
-    if (fd < 0) {
+    nx_socket sock = nexa_tcp_socket(handle, NEXA_TCP_STREAM);
+    if (sock == NX_INVALID_SOCKET) {
         char message[64];
         snprintf(message, sizeof(message), "invalid stream handle %lld",
                  (long long)handle);
@@ -1009,12 +1592,21 @@ char *nexa_tcp_recv(int64_t handle, int64_t max, char **error_out) {
         max = 16 * 1024 * 1024;
     }
     char *buffer = (char *)nexa_alloc(max + 1);
+#if defined(_WIN32)
+    int read;
+    do {
+        read = recv(sock, buffer, (int)max, 0);
+    } while (read == SOCKET_ERROR && nx_socket_interrupted());
+    if (read == SOCKET_ERROR) {
+#else
     ssize_t read;
     do {
-        read = recv(fd, buffer, (size_t)max, 0);
-    } while (read < 0 && errno == EINTR);
+        read = recv(sock, buffer, (size_t)max, 0);
+    } while (read < 0 && nx_socket_interrupted());
     if (read < 0) {
-        *error_out = nexa_str_dup(strerror(errno));
+#endif
+        *error_out = nx_socket_error();
+        nexa_free_owned(buffer);
         return NULL;
     }
     buffer[read] = '\0';
@@ -1022,17 +1614,17 @@ char *nexa_tcp_recv(int64_t handle, int64_t max, char **error_out) {
 }
 
 int nexa_tcp_close(int64_t handle) {
-    pthread_mutex_lock(&nexa_tcp_mutex);
+    nx_mutex_lock(&nexa_tcp_mutex);
     int closed = 0;
     if (handle >= 1 && (size_t)handle <= nexa_tcp_count) {
         NexaTcpEntry *entry = &nexa_tcp_entries[handle - 1];
         if (entry->used) {
             entry->used = 0;
-            close(entry->fd);
+            nx_socket_close(entry->sock);
             closed = 1;
         }
     }
-    pthread_mutex_unlock(&nexa_tcp_mutex);
+    nx_mutex_unlock(&nexa_tcp_mutex);
     return closed;
 }
 
@@ -1044,55 +1636,60 @@ int64_t nexa_tcp_listen(int64_t port, char **error_out) {
         *error_out = nexa_str_dup(message);
         return -1;
     }
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        *error_out = nexa_str_dup(strerror(errno));
+    nx_socket_init();
+    nx_socket sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock == NX_INVALID_SOCKET) {
+        *error_out = nx_socket_error();
         return -1;
     }
+#if !defined(_WIN32)
+    /* SO_REUSEADDR on Windows would let another process hijack the
+     * bound address, so it is only set on POSIX. */
     int reuse = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#endif
     struct sockaddr_in address;
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
-        listen(fd, 128) != 0) {
-        *error_out = nexa_str_dup(strerror(errno));
-        close(fd);
+    if (bind(sock, (struct sockaddr *)&address, sizeof(address)) != 0 ||
+        listen(sock, 128) != 0) {
+        *error_out = nx_socket_error();
+        nx_socket_close(sock);
         return -1;
     }
-    return nexa_tcp_register(fd, NEXA_TCP_LISTENER);
+    return nexa_tcp_register(sock, NEXA_TCP_LISTENER);
 }
 
 int64_t nexa_tcp_accept(int64_t handle, char **error_out) {
-    int fd = nexa_tcp_fd(handle, NEXA_TCP_LISTENER);
-    if (fd < 0) {
+    nx_socket sock = nexa_tcp_socket(handle, NEXA_TCP_LISTENER);
+    if (sock == NX_INVALID_SOCKET) {
         char message[64];
         snprintf(message, sizeof(message), "invalid listener handle %lld",
                  (long long)handle);
         *error_out = nexa_str_dup(message);
         return -1;
     }
-    int accepted;
+    nx_socket accepted;
     do {
-        accepted = accept(fd, NULL, NULL);
-    } while (accepted < 0 && errno == EINTR);
-    if (accepted < 0) {
-        *error_out = nexa_str_dup(strerror(errno));
+        accepted = accept(sock, NULL, NULL);
+    } while (accepted == NX_INVALID_SOCKET && nx_socket_interrupted());
+    if (accepted == NX_INVALID_SOCKET) {
+        *error_out = nx_socket_error();
         return -1;
     }
     return nexa_tcp_register(accepted, NEXA_TCP_STREAM);
 }
 
 int64_t nexa_tcp_local_port(int64_t handle) {
-    int fd = nexa_tcp_fd(handle, NEXA_TCP_LISTENER);
-    if (fd < 0) {
+    nx_socket sock = nexa_tcp_socket(handle, NEXA_TCP_LISTENER);
+    if (sock == NX_INVALID_SOCKET) {
         return -1;
     }
     struct sockaddr_in address;
-    socklen_t len = sizeof(address);
-    if (getsockname(fd, (struct sockaddr *)&address, &len) != 0) {
+    nx_socklen len = sizeof(address);
+    if (getsockname(sock, (struct sockaddr *)&address, &len) != 0) {
         return -1;
     }
     return ntohs(address.sin_port);

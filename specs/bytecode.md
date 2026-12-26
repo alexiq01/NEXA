@@ -127,9 +127,11 @@ Not supported yet, each a clear diagnostic, never silent:
 
 - native FFI on the VM target — `NX0401` (the VM does not load native
   libraries);
-- raw pointers and `is_null`, generics without monomorphization —
-  `NX0601`. (`spawn`/`await`/channels run since Milestone 8.)
+- raw pointers and `is_null` — `NX0601`. (`spawn`/`await`/channels
+  run since Milestone 8; generics are monomorphized in MIR before
+  either backend since v0.2.0.)
 
 The native backend supports the complementary subset (FFI, pointers,
-callbacks, structs/arrays) and rejects enum/`Option`/`Result` layout
-with `NX0501`; the VM is currently the only target that runs enums.
+callbacks, structs/arrays, enums/`Option`/`Result`) and rejects
+aggregate equality and `Vector<T>` element types other than
+`i64`/`String` with `NX0501`.

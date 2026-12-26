@@ -3,7 +3,9 @@
  * Linked into native executables by the LLVM backend driver when a
  * program uses tasks, channels, sleep/yield, a resource contract, or
  * standard-library intrinsics.
- * Tasks are OS threads (pthread); cancellation is cooperative and is
+ * Tasks are OS threads (pthread on POSIX, CreateThread on Windows,
+ * where mutexes/condition variables are SRWLOCK/CONDITION_VARIABLE
+ * and sockets are Winsock2); cancellation is cooperative and is
  * observed at yield/sleep/channel/await checkpoints — a compute loop
  * that never reaches a checkpoint cannot be cancelled. A task panic
  * is caught at the thread boundary (setjmp/longjmp) and reported at
@@ -20,19 +22,35 @@ extern "C" {
 
 /* Apply the declared resource contract (0 = no limit). Timeout is
  * enforced by a watchdog thread (exit code 124, NX0701 on stderr).
- * Memory uses setrlimit(RLIMIT_AS) on Linux and is reported as
- * unenforced on other platforms. cpu_cores is declared parallelism;
- * threads are scheduled by the OS and are not pinned. */
+ * Memory uses setrlimit(RLIMIT_AS) on Linux and a job-object
+ * process memory limit on Windows (reported as unenforced when
+ * neither applies or assignment fails). cpu_cores is declared
+ * parallelism; threads are scheduled by the OS and are not pinned. */
 void nexa_runtime_init(int64_t timeout_ms, int64_t memory_bytes,
                        int64_t cpu_cores);
 
 void *nexa_alloc(int64_t size);
 
+/* Free a nexa_alloc allocation. NULL, static storage (string
+ * literals), foreign FFI pointers and already-freed pointers are
+ * ignored (allocation registry), so generated drop glue calls this
+ * unconditionally on owned slots. */
+void nexa_free_owned(void *ptr);
+/* Live registered allocations; backs NEXA_ALLOC_STATS leak checks. */
+int64_t nexa_live_allocations(void);
+
 /* Task lifecycle. The trampoline receives the argument block and
- * returns a pointer to the result slot (or NULL for Unit). */
-void *nexa_task_spawn(void *(*trampoline)(void *), void *args);
-/* Join; on panic/cancellation prints NX0702/NX0703 and exits 101. */
+ * stores its result at result_offset inside it. result_glue drops
+ * an un-awaited result value when the handle is released. */
+void *nexa_task_spawn(void *(*trampoline)(void *), void *args,
+                      void (*result_glue)(void *), int64_t result_offset);
+/* Join; on panic/cancellation prints NX0702/NX0703 and exits 101.
+ * Returns a pointer to the result slot; the caller loads the
+ * result, then calls nexa_task_await_finish with the handle. */
 void *nexa_task_await(void *task);
+void nexa_task_await_finish(void *task);
+/* Drop a handle without awaiting (detach or join, drop result). */
+void nexa_task_release(void *task);
 int nexa_task_cancel(void *task);
 int nexa_task_is_done(void *task);
 
@@ -52,12 +70,16 @@ int nexa_channel_send(void *channel, const void *value);
 int nexa_channel_recv(void *channel, void *out);
 void nexa_channel_close(void *channel);
 void *nexa_channel_clone(void *channel);
+/* Drop one reference; the last drops queued elements with
+ * elem_glue (may be NULL) and frees the channel. */
+void nexa_channel_release(void *channel, void (*elem_glue)(void *));
 
 /* Standard-library intrinsics (Milestone 9). Strings are owned,
  * NUL-terminated heap allocations and vectors are heap structs;
- * generated code does not free them yet (they leak until exit).
- * Fallible operations report through `error_out` (a heap string) or a
- * NULL/-1 return, which the LLVM backend wraps into Result/Option. */
+ * generated drop glue frees them at scope exit, on reassignment
+ * and on early return/break/continue. Fallible operations report
+ * through `error_out` (a heap string) or a NULL/-1 return, which
+ * the LLVM backend wraps into Result/Option. */
 int64_t nexa_str_len(const char *text);
 char *nexa_str_concat(const char *left, const char *right);
 int nexa_str_eq(const char *left, const char *right);
@@ -88,6 +110,11 @@ void nexa_vec_set_str(void *vector, int64_t index, const char *value);
 int64_t nexa_vec_pop_i64(void *vector);
 char *nexa_vec_pop_str(void *vector);
 void nexa_vec_sort_i64(void *vector);
+/* Drop a vector: frees elements (String vectors), storage, struct.
+ * push_str/set_str take ownership of the value; pop_str transfers
+ * ownership of the element to the caller. */
+void nexa_vec_drop_i64(void *vector);
+void nexa_vec_drop_str(void *vector);
 void *nexa_vec_data(void *vector);
 void nexa_vec_check(void *vector, int64_t index);
 void nexa_bounds_check(int64_t index, int64_t len);
@@ -110,7 +137,8 @@ double nexa_math_floor(double value);
 double nexa_math_ceil(double value);
 int64_t nexa_now_ms(void);
 
-/* Blocking TCP; handles are opaque registry ids, not raw fds. */
+/* Blocking TCP (BSD sockets / Winsock2); handles are opaque
+ * registry ids, not raw fds/SOCKETs. */
 int64_t nexa_tcp_connect(const char *host, int64_t port, char **error_out);
 int nexa_tcp_send(int64_t handle, const char *data, char **error_out);
 char *nexa_tcp_recv(int64_t handle, int64_t max, char **error_out);

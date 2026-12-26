@@ -44,15 +44,16 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/alexiq01/NEXA/main/install.ps1 | iex
 ```
 
-Android (Termux): install Termux from F-Droid, then
-`pkg update && pkg install rust clang git`, clone, and
-`cargo install --path cli` — see the
+Android (Termux): install Termux from F-Droid, then run the same
+one-line installer inside Termux (it detects Termux and installs the
+`aarch64-linux-android` asset into `$PREFIX/bin`), or build from
+source with `pkg update && pkg install rust clang git` — see the
 [Termux section](docs/install.md#android-termux). (Linux-gnu prebuilt
-binaries do not run on Android; an `aarch64-linux-android` prebuilt
-asset joins the releases from the next one.)
+binaries do not run on Android/bionic; do not download those for a
+phone.)
 
-Prebuilt binaries for Linux (x86_64/ARM64), Windows x86_64, and macOS
-(Intel/Apple Silicon) are attached to each
+Prebuilt binaries for Linux (x86_64/ARM64), Windows x86_64, macOS
+(Intel/Apple Silicon), and Android/Termux ARM64 are attached to each
 [GitHub Release](https://github.com/alexiq01/NEXA/releases) with SHA-256
 checksums. Or build from source on any platform:
 
@@ -64,17 +65,64 @@ nexac init hello && cd hello && nexac run
 ```
 
 Full guide — per-OS prerequisites, checksum verification, PATH setup,
-update/uninstall: [docs/install.md](docs/install.md). Note: on Windows
-only the VM target is supported for now; `--target native` fails with
-a clear `NX0501` diagnostic (the native runtime is POSIX-based).
+update/uninstall: [docs/install.md](docs/install.md). Arabic quickstart:
+[docs/guide-ar.md](docs/guide-ar.md). Note: the native target on Windows
+uses a Win32 runtime shim (SRWLOCK/condition variables/CreateThread/
+Winsock2) that is syntax-checked but not yet verified on a real Windows
+machine; `repr(C)` struct-by-value FFI is `NX0501` there until Win64
+ABI classification lands.
 
 ## Status
 
-NEXA **v0.1.0** is the first release: all ten milestones below are
-implemented and tested (300+ tests). It is still a young language —
-known limitations are listed in
-[docs/release-notes-v0.1.0.md](docs/release-notes-v0.1.0.md) — and
-nothing is advertised before it works and is tested.
+NEXA **v0.2.0** (2026-12-27) is the current release; v0.1.0
+(2026-12-26) was the first, with all ten milestones below
+implemented and tested. v0.2.0 adds native memory freeing at
+scope exit/drop, generics monomorphization on both targets, the
+Windows native runtime shim, stdlib additions (`strings::replace`,
+`collections::sort_str`/`reverse_str`, `math::min_*`/`max_*`/
+`pow_i64`, generic `core::is_some`/`is_none`/`unwrap_or`),
+calculator / guessing-game / word-count examples, REPL multi-line
+improvements, an Arabic quickstart
+([docs/guide-ar.md](docs/guide-ar.md)), Android/Termux release
+assets, and a VM/native parity fix making string/reference
+equality content-based on both targets. See `CHANGELOG.md` and
+[docs/release-notes-v0.2.0.md](docs/release-notes-v0.2.0.md). It is
+still a young language, and nothing is advertised before it works
+and is tested.
+
+### Known limitations (v0.2.0)
+
+- Native memory is freed at scope exit/drop (strings, vectors,
+  nested aggregates, queued channel elements, un-awaited task
+  results), but values still live across a panic are not dropped
+  (panic unwinds by longjmp/exit, not through destructors).
+- Generics are monomorphized per concrete instantiation on both
+  targets; type arguments are inferred (no turbofish syntax), and
+  expanding recursive instantiation is `NX0501` past 256
+  instantiations or type depth 32.
+- Windows native target runs through a Win32 runtime shim
+  (SRWLOCK/condition variables/CreateThread/Winsock2/job-object
+  memory limit). It is syntax-checked against Win32 declarations
+  and built/smoke-tested by Windows CI, but has **not yet run on a
+  real Windows machine**. `repr(C)` struct-by-value FFI is `NX0501`
+  on Windows (Win64 ABI classification not implemented); scalar and
+  pointer FFI works there.
+- Native `Vector<T>` supports `i64` and `String` elements only;
+  other element types are `NX0501` natively.
+- Embedded NUL bytes truncate native string operations (the VM is
+  exact).
+- Aggregate equality (`==` on structs/enums/`Option`/`Result`/
+  `Vector`/tuples/arrays, owned or through a reference) is
+  `NX0501` on the native target; the VM deep-compares aggregates.
+  String/reference equality is content-based on both targets.
+- `cpu` resource contracts are declared-only (validated, not
+  pinned/enforced); `timeout` and `memory` are enforced.
+- NPMX resolves path dependencies only; there is no public
+  registry yet, and registry dependencies fail with a clear
+  diagnostic.
+- The VM target refuses native FFI (`NX0401`) by design. Native
+  cancellation is cooperative and native deadlock is not detected
+  (a `timeout` contract is the hard bound).
 
 | Milestone | Component | Status |
 |---|---|---|
@@ -101,7 +149,7 @@ nothing is advertised before it works and is tested.
   cooperative cancellation — see `examples/runtime/`
 - `resource` contracts validated by the compiler and enforced by the
   runtime (timeout both targets; memory via VM heap accounting /
-  Linux `setrlimit`; `cpu` declared-not-pinned)
+  Linux `setrlimit` / Windows job object; `cpu` declared-not-pinned)
 - Errors as values (`Option`/`Result`), no exceptions by default
 - Native FFI: call C directly, C++ and Rust through a C ABI bridge,
   with checked ownership annotations (`extern "C"`, `#[repr(C)]`,
