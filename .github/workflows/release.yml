@@ -4,6 +4,12 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to attach assets to"
+        required: false
+        default: "v0.1.0"
+        type: string
 
 permissions:
   contents: write
@@ -22,16 +28,31 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-          - os: macos-13
+          - os: macos-latest
             target: x86_64-apple-darwin
           - os: macos-latest
             target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: aarch64-linux-android
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Set up Android NDK
+        if: matrix.target == 'aarch64-linux-android'
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+      - name: Configure Android linker
+        if: matrix.target == 'aarch64-linux-android'
+        run: |
+          toolchain="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$toolchain/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$toolchain/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$toolchain/llvm-ar" >> "$GITHUB_ENV"
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: sh scripts/package.sh ${{ matrix.target }}
@@ -40,11 +61,17 @@ jobs:
         shell: pwsh
         run: ./scripts/package.ps1
       - name: Smoke test
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && matrix.target != 'aarch64-linux-android' && matrix.target != 'x86_64-apple-darwin'
         run: |
           mkdir -p /tmp/smoke && tar -xzf dist/nexa-*-${{ matrix.target }}.tar.gz -C /tmp/smoke
           /tmp/smoke/nexac version
           /tmp/smoke/nexac run examples/hello.nx
+      - name: Cross-compiled asset note
+        if: matrix.target == 'aarch64-linux-android' || matrix.target == 'x86_64-apple-darwin'
+        run: |
+          tar -tzf dist/nexa-*-${{ matrix.target }}.tar.gz
+          mkdir -p /tmp/smoke && tar -xzf dist/nexa-*-${{ matrix.target }}.tar.gz -C /tmp/smoke
+          file /tmp/smoke/nexac
       - name: Smoke test (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -76,6 +103,7 @@ jobs:
           cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: |
             dist/nexa-v*.tar.gz
             dist/nexa-v*.zip
