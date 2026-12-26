@@ -218,8 +218,12 @@ impl Ty {
 
     /// Types that may appear on both sides of `==` / `!=`.
     #[must_use]
-    pub const fn is_equatable(&self) -> bool {
-        !matches!(self, Self::Range(_) | Self::TaskHandle(_))
+    pub fn is_equatable(&self) -> bool {
+        match self {
+            Self::Range(_) | Self::TaskHandle(_) => false,
+            Self::Named { name, .. } => name != "Channel",
+            _ => true,
+        }
     }
 
     #[must_use]

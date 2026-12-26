@@ -211,11 +211,12 @@ fn ffi_on_vm_is_rejected_nx0401() {
 }
 
 #[test]
-fn spawn_on_vm_is_unsupported_nx0601() {
-    let err = run_err(
+fn spawn_and_await_run_on_vm() {
+    let (stdout, exit) = run(
         "module main;\ntask fn worker(id: i32) { print(id); }\nfn main() -> i32 { let a = spawn worker(1); await a; return 0; }",
     );
-    assert!(err.contains("NX0601"), "{err}");
+    assert_eq!(stdout, "1\n");
+    assert_eq!(exit, 0);
 }
 
 #[test]

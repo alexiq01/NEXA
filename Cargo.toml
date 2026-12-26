@@ -11,6 +11,7 @@ members = [
     "backend/llvm",
     "backend/bytecode",
     "vm/engine",
+    "runtime",
 ]
 
 [workspace.package]

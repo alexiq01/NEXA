@@ -227,7 +227,10 @@ pub enum PlaceKind {
 pub enum Callee {
     /// Top-level function, method (`Type::method`) or external path.
     Named(String),
-    /// `print` / `panic` until the standard library lands.
+    /// `print` / `panic` / runtime builtins (`sleep_ms`, `channel`,
+    /// `channel_send`, `task_cancel`, ...) until the standard library
+    /// lands. Receiver-taking runtime builtins receive `&receiver` as
+    /// their first argument.
     Builtin(String),
     /// Function-typed value.
     Indirect(Box<Expr>),
@@ -1323,6 +1326,50 @@ impl Lowerer<'_> {
         // Method call: desugar to `Type::method(receiver, args...)`.
         if let AstExprKind::Field { base, name } = &callee.kind {
             let receiver = self.lower_expr(base);
+            // Runtime builtin methods on `Channel<T>` / task handles
+            // desugar to builtin calls with a borrowed receiver, so the
+            // channel/handle is not moved by each operation.
+            let runtime_builtin = match (&deref_ty(&receiver.ty), name.name.as_str()) {
+                (
+                    Ty::Named {
+                        name: type_name, ..
+                    },
+                    "send",
+                ) if type_name == "Channel" => Some("channel_send"),
+                (
+                    Ty::Named {
+                        name: type_name, ..
+                    },
+                    "recv",
+                ) if type_name == "Channel" => Some("channel_recv"),
+                (
+                    Ty::Named {
+                        name: type_name, ..
+                    },
+                    "close",
+                ) if type_name == "Channel" => Some("channel_close"),
+                (
+                    Ty::Named {
+                        name: type_name, ..
+                    },
+                    "clone",
+                ) if type_name == "Channel" => Some("channel_clone"),
+                (Ty::TaskHandle(_), "cancel") => Some("task_cancel"),
+                (Ty::TaskHandle(_), "is_done") => Some("task_is_done"),
+                _ => None,
+            };
+            if let Some(builtin) = runtime_builtin {
+                let mut all_args = vec![borrow_receiver(receiver)];
+                all_args.extend(args.iter().map(|a| self.lower_expr(a)));
+                return Expr {
+                    kind: ExprKind::Call {
+                        callee: Callee::Builtin(builtin.to_owned()),
+                        args: all_args,
+                    },
+                    ty,
+                    span,
+                };
+            }
             let type_name = type_name_of(&deref_ty(&receiver.ty));
             let method = self
                 .semantic
@@ -1367,12 +1414,19 @@ impl Lowerer<'_> {
             if path.segments.len() == 1 {
                 let name = path.last();
                 if self.lookup(name).is_none() {
-                    if (name == "print" || name == "panic" || name == "is_null")
-                        && !matches!(
-                            self.semantic.definitions.get(name),
-                            Some(DefinitionInfo::Function(_))
-                        )
-                    {
+                    if matches!(
+                        name,
+                        "print"
+                            | "panic"
+                            | "is_null"
+                            | "sleep_ms"
+                            | "yield_now"
+                            | "channel"
+                            | "channel_bounded"
+                    ) && !matches!(
+                        self.semantic.definitions.get(name),
+                        Some(DefinitionInfo::Function(_))
+                    ) {
                         return Expr {
                             kind: ExprKind::Call {
                                 callee: Callee::Builtin(name.to_owned()),
@@ -1772,6 +1826,35 @@ fn constructor_of(name: &str) -> Option<(String, String, usize)> {
         "Ok" => Some(("Result".to_owned(), "Ok".to_owned(), 0)),
         "Err" => Some(("Result".to_owned(), "Err".to_owned(), 1)),
         _ => None,
+    }
+}
+
+/// Borrow a runtime-builtin receiver (`&channel`, `&handle`) so the
+/// operation does not move it. Temporary receivers are materialized
+/// by MIR's temporary lifetime extension.
+fn borrow_receiver(receiver: Expr) -> Expr {
+    let ty = Ty::Reference {
+        mutable: false,
+        inner: Box::new(receiver.ty.clone()),
+    };
+    let span = receiver.span;
+    match expr_to_place(&receiver) {
+        Some(place) => Expr {
+            kind: ExprKind::Borrow {
+                mutable: false,
+                place,
+            },
+            ty,
+            span,
+        },
+        None => Expr {
+            kind: ExprKind::BorrowTemp {
+                mutable: false,
+                value: Box::new(receiver),
+            },
+            ty,
+            span,
+        },
     }
 }
 

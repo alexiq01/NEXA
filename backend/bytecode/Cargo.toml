@@ -14,5 +14,7 @@ nexa-semantic = { path = "../../compiler/semantic" }
 nexa-hir = { path = "../../compiler/hir" }
 nexa-mir = { path = "../../compiler/mir" }
 
+nexa-runtime = { path = "../../runtime" }
+
 [lints]
 workspace = true

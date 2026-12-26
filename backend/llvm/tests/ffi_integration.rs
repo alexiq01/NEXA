@@ -530,20 +530,22 @@ fn main() -> i32 { return unsafe { definitely_not_a_real_symbol_xyz(1) }; }
 
 #[test]
 fn unsupported_backend_construct_is_nx0501() {
-    let source = r"
-module main;
-task fn work() -> i32 { return 42; }
-fn main() -> i32 {
-    let t = spawn work();
-    print(await t);
-    return 0;
-}
-";
+    if !have("clang") {
+        return;
+    }
+    // Enum layout is not supported by the native backend yet (tasks
+    // and channels are, since Milestone 8): it must be a clear NX0501
+    // diagnostic, never a silent miscompile.
+    let dir = temp_dir("unsupported");
+    let exe = dir.join("prog");
+    let options = CompileOptions {
+        output: exe,
+        ..Default::default()
+    };
+    let source = "module main; enum E { A(i64), B } fn main() -> i32 { let e = E::A(1); print(1); return 0; }";
     let file = SourceFile::new("main.nx", source);
-    let checked = nexa_mir::check_source(&file);
-    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-    match nexa_llvm::emit_ir(&checked.mir.expect("mir")) {
-        Err(ds) => {
+    match compile_source(&file, &options) {
+        Err(CompileError::Diagnostics(ds)) => {
             assert!(
                 ds.iter().any(|d| d.code == "NX0501"),
                 "expected NX0501, got {ds:?}"

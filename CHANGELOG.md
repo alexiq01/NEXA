@@ -75,6 +75,24 @@ uses [Semantic Versioning](https://semver.org/).
   `NX0401` and `spawn`/`await` is `NX0601` until the runtime
   milestone. Differential tests check VM/native parity on the shared
   subset. See ADR 0004 and `examples/vm/*.nx`.
+- Runtime, tasks and resource enforcement (Milestone 8): `nexa-runtime`
+  crate (resource-contract model, strictest-limit composition,
+  declared-vs-enforced reporting, diagnostics `NX0701`–`NX0705`);
+  cooperative deterministic FIFO task scheduler in the VM (spawn yields,
+  await/channel/sleep/`yield_now`/quantum yield points, virtual sleep
+  clock, panic `NX0702` and cancellation `NX0703` at await, deadlock
+  `NX0704` instead of hanging); `Channel<T>` builtin with
+  `channel()`/`channel_bounded(n)`, `send`/`recv`/`close`/`clone`;
+  `sleep_ms`, `yield_now`, `handle.cancel()`/`is_done()`; bytecode
+  format v2 (`is_task`, resource contract, runtime opcodes, verifier
+  spawn checks); VM resource enforcement (timeout via virtual + wall
+  clock, memory via cumulative heap accounting, `cpu` declared-only).
+  Native target: C runtime in `runtime/native/` (pthread task threads,
+  join on await, cooperative cancellation checkpoints, panic boundary,
+  mutex/condvar channels, watchdog timeout exit 124, Linux
+  `setrlimit(RLIMIT_AS)` memory) linked by the LLVM driver only when a
+  program needs it. Spec sections 9–10, `specs/bytecode.md` v2,
+  ADR 0005, `examples/runtime/*.nx`.
 - Fixed `?`/match-arm and block-tail lowering marking pattern bindings
   dead before the result was assigned (spurious `NX0302`), HIR
   indirect calls through local function-typed bindings, and semantic

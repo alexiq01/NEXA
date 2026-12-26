@@ -1,0 +1,26 @@
+module main;
+
+// A producer task sends values through a channel; the main task
+// consumes them. `clone()` shares the same queue with the producer.
+task fn producer(ch: Channel<i64>) {
+    var i: i64 = 1;
+    while i <= 3 {
+        ch.send(i * 10);
+        i += 1;
+    }
+    ch.close();
+}
+
+fn main() -> i32 {
+    let ch: Channel<i64> = channel();
+    let h = spawn producer(ch.clone());
+    var sum: i64 = 0;
+    var n: i64 = 0;
+    while n < 3 {
+        sum += ch.recv();
+        n += 1;
+    }
+    await h;
+    print(sum);
+    return 0;
+}

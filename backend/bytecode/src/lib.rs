@@ -1,4 +1,6 @@
-//! Bytecode format, compiler and verifier for the NEXA VM (Milestone 7).
+//! Bytecode format, compiler and verifier for the NEXA VM
+//! (Milestones 7–8; format v2 adds task/channel instructions, a
+//! per-function `is_task` flag and the module resource contract).
 //!
 //! Layout choice: the format and the MIR-to-bytecode compiler live in
 //! `backend/bytecode` (next to `backend/llvm`, the other backend), and
@@ -19,13 +21,14 @@ mod compile;
 
 pub use compile::compile_mir;
 
+use nexa_runtime::ResourceContract;
 use nexa_semantic::{FloatTy, IntTy};
 use nexa_source::{Diagnostic, Span};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 pub const MAGIC: &[u8; 4] = b"NXBC";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// Operand type tag carried by arithmetic/print/cast instructions so the
 /// VM applies the exact width, signedness and formatting of the source
@@ -329,6 +332,36 @@ pub enum Instruction {
     Panic,
     /// Unreachable code reached: runtime trap.
     Trap,
+    /// Spawn function table entry as a task with `argc` stack
+    /// arguments; push the task handle. Yields to the scheduler.
+    Spawn(u16, u8),
+    /// Pop task handle, suspend until it completes, push its result.
+    /// Panic/cancellation in the task raise `NX0702`/`NX0703` here.
+    Await,
+    /// Pop milliseconds, suspend the task (virtual clock), push Unit.
+    SleepMs,
+    /// Yield to the scheduler, push Unit.
+    YieldNow,
+    /// Push a new unbounded channel.
+    ChannelNew,
+    /// Pop capacity, push a new bounded channel.
+    ChannelBounded,
+    /// Pop value, pop channel reference, push `true` if queued.
+    /// Suspends while a bounded channel is full; `false` if closed.
+    ChannelSend,
+    /// Pop channel reference, suspend until a value is available,
+    /// push it. Closed-and-empty raises `NX0705`.
+    ChannelRecv,
+    /// Pop channel reference, close it, push Unit.
+    ChannelClose,
+    /// Pop channel reference, push a cloned channel handle sharing
+    /// the same queue.
+    ChannelClone,
+    /// Pop task-handle reference, request cancellation, push whether
+    /// the task was still unfinished.
+    TaskCancel,
+    /// Pop task-handle reference, push whether the task finished.
+    TaskIsDone,
 }
 
 impl Instruction {
@@ -336,7 +369,12 @@ impl Instruction {
     #[must_use]
     pub const fn stack_effect(self) -> (usize, usize) {
         match self {
-            Self::Const(_) | Self::LoadLocal(_) | Self::MoveLocal(_) | Self::LocalRef(_) => (0, 1),
+            Self::Const(_)
+            | Self::LoadLocal(_)
+            | Self::MoveLocal(_)
+            | Self::LocalRef(_)
+            | Self::YieldNow
+            | Self::ChannelNew => (0, 1),
             Self::StoreLocal(_)
             | Self::Pop
             | Self::JumpIfTrue(_)
@@ -354,11 +392,23 @@ impl Instruction {
             | Self::Len
             | Self::Discriminant
             | Self::Unary(..)
-            | Self::Cast(..) => (1, 1),
-            Self::IndexRef | Self::IndexValue | Self::IterElement | Self::Binary(..) => (2, 1),
+            | Self::Cast(..)
+            | Self::Await
+            | Self::SleepMs
+            | Self::ChannelBounded
+            | Self::ChannelRecv
+            | Self::ChannelClose
+            | Self::ChannelClone
+            | Self::TaskCancel
+            | Self::TaskIsDone => (1, 1),
+            Self::IndexRef
+            | Self::IndexValue
+            | Self::IterElement
+            | Self::Binary(..)
+            | Self::ChannelSend => (2, 1),
             Self::StoreRef => (2, 0),
             Self::Jump(_) | Self::Trap => (0, 0),
-            Self::Call(_, argc) => (argc as usize, 1),
+            Self::Call(_, argc) | Self::Spawn(_, argc) => (argc as usize, 1),
             Self::CallIndirect(argc) => (argc as usize + 1, 1),
             Self::MakeAggregate { count, .. } => (count as usize, 1),
         }
@@ -442,6 +492,22 @@ impl Instruction {
             }
             Self::Panic => out.push(0x1F),
             Self::Trap => out.push(0x20),
+            Self::Spawn(func, argc) => {
+                out.push(0x21);
+                out.extend_from_slice(&func.to_le_bytes());
+                out.push(argc);
+            }
+            Self::Await => out.push(0x22),
+            Self::SleepMs => out.push(0x23),
+            Self::YieldNow => out.push(0x24),
+            Self::ChannelNew => out.push(0x25),
+            Self::ChannelBounded => out.push(0x26),
+            Self::ChannelSend => out.push(0x27),
+            Self::ChannelRecv => out.push(0x28),
+            Self::ChannelClose => out.push(0x29),
+            Self::ChannelClone => out.push(0x2A),
+            Self::TaskCancel => out.push(0x2B),
+            Self::TaskIsDone => out.push(0x2C),
         }
     }
 
@@ -503,6 +569,18 @@ impl Instruction {
             ),
             0x1F => Self::Panic,
             0x20 => Self::Trap,
+            0x21 => Self::Spawn(reader.u16()?, reader.u8()?),
+            0x22 => Self::Await,
+            0x23 => Self::SleepMs,
+            0x24 => Self::YieldNow,
+            0x25 => Self::ChannelNew,
+            0x26 => Self::ChannelBounded,
+            0x27 => Self::ChannelSend,
+            0x28 => Self::ChannelRecv,
+            0x29 => Self::ChannelClose,
+            0x2A => Self::ChannelClone,
+            0x2B => Self::TaskCancel,
+            0x2C => Self::TaskIsDone,
             other => return Err(bad(offset, &format!("unknown opcode 0x{other:02X}"))),
         };
         Ok((instr, reader.pos - offset))
@@ -555,6 +633,8 @@ pub struct LineEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     pub name: String,
+    /// Declared with `task fn`; only task functions may be spawned.
+    pub is_task: bool,
     pub arity: u16,
     pub locals: u16,
     pub max_stack: u16,
@@ -580,6 +660,8 @@ pub struct Module {
     pub constants: Vec<Constant>,
     pub functions: Vec<Function>,
     pub entry: Option<u32>,
+    /// Merged `resource` contract the VM must enforce (Milestone 8).
+    pub resources: ResourceContract,
 }
 
 const MAX_COUNT: u32 = 1_000_000;
@@ -719,6 +801,7 @@ impl Module {
         );
         for function in &self.functions {
             write_string(&mut out, &function.name);
+            out.push(u8::from(function.is_task));
             out.extend_from_slice(&function.arity.to_le_bytes());
             out.extend_from_slice(&function.locals.to_le_bytes());
             out.extend_from_slice(&function.max_stack.to_le_bytes());
@@ -740,6 +823,13 @@ impl Module {
             }
         }
         out.extend_from_slice(&self.entry.unwrap_or(u32::MAX).to_le_bytes());
+        for limit in [
+            self.resources.memory_bytes,
+            self.resources.cpu_cores,
+            self.resources.timeout_ms,
+        ] {
+            out.extend_from_slice(&limit.unwrap_or(u64::MAX).to_le_bytes());
+        }
         out
     }
 
@@ -789,6 +879,7 @@ impl Module {
         let mut functions = Vec::with_capacity(function_count);
         for _ in 0..function_count {
             let fname = reader.string()?;
+            let is_task = reader.u8()? != 0;
             let arity = reader.u16()?;
             let locals = reader.u16()?;
             let max_stack = reader.u16()?;
@@ -808,6 +899,7 @@ impl Module {
             }
             functions.push(Function {
                 name: fname,
+                is_task,
                 arity,
                 locals,
                 max_stack,
@@ -816,6 +908,11 @@ impl Module {
             });
         }
         let entry_raw = reader.u32()?;
+        let mut limits = [None, None, None];
+        for limit in &mut limits {
+            let raw = u64::from_le_bytes(reader.take(8)?.try_into().unwrap_or([0; 8]));
+            *limit = (raw != u64::MAX).then_some(raw);
+        }
         if reader.pos != bytes.len() {
             return Err(bad(reader.pos, "trailing bytes after module"));
         }
@@ -824,6 +921,11 @@ impl Module {
             constants,
             functions,
             entry: (entry_raw != u32::MAX).then_some(entry_raw),
+            resources: ResourceContract {
+                memory_bytes: limits[0],
+                cpu_cores: limits[1],
+                timeout_ms: limits[2],
+            },
         })
     }
 
@@ -852,6 +954,8 @@ impl Module {
                 function.max_stack,
                 if self.entry == Some(u32::try_from(index).unwrap_or(u32::MAX)) {
                     " [entry]"
+                } else if function.is_task {
+                    " [task]"
                 } else {
                     ""
                 }
@@ -1107,6 +1211,23 @@ fn check_indices(
                 callee.name, callee.arity
             )),
             Some(_) => {}
+        },
+        Instruction::Spawn(func, argc) => match module.functions.get(usize::from(func)) {
+            None => push(format!("spawn target function {func} is out of range")),
+            Some(callee) => {
+                if !callee.is_task {
+                    push(format!(
+                        "spawn target `{}` is not a task function",
+                        callee.name
+                    ));
+                }
+                if callee.arity != u16::from(argc) {
+                    push(format!(
+                        "spawn of `{}` passes {argc} argument(s) but it takes {}",
+                        callee.name, callee.arity
+                    ));
+                }
+            }
         },
         Instruction::MakeAggregate { name_const, .. } => {
             match module.constants.get(name_const as usize) {
