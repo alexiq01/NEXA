@@ -3042,7 +3042,14 @@ impl Analyzer {
                     return (ty, mutable);
                 }
                 let ty = self.field_type(&base_ty, name, expr.span);
-                (ty, base_mutable)
+                // A field reached through `&mut T` is assignable even
+                // when the reference binding itself is immutable
+                // (e.g. `self.n += 1` in a `&mut Self` method).
+                let mutable = match &base_ty {
+                    Ty::Reference { mutable, .. } => *mutable,
+                    _ => base_mutable,
+                };
+                (ty, mutable)
             }
             ExprKind::Index { base, index } => {
                 let (base_ty, base_mutable) = self.check_place(base);
@@ -3058,7 +3065,7 @@ impl Analyzer {
                     self.require_unsafe("indexing a raw pointer", expr.span);
                 }
                 let pointer_mutable = match &base_ty {
-                    Ty::Pointer { mutable, .. } => Some(*mutable),
+                    Ty::Pointer { mutable, .. } | Ty::Reference { mutable, .. } => Some(*mutable),
                     _ => None,
                 };
                 let ty = match deref_ty(&base_ty) {

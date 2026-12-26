@@ -23,7 +23,7 @@ fn main() -> i32 {
 }
 ```
 
-Output (verified by the native backend integration tests):
+Output (verified on both the native backend and the NEXA VM):
 
 ```
 NEXA is running!
@@ -43,8 +43,8 @@ is marked honestly; nothing is advertised before it works and is tested.
 | 4 | Semantic analysis + type checker (`nexa-semantic`) | ✅ Done |
 | 5 | HIR, MIR, ownership analysis (`nexa-hir`, `nexa-mir`) | ✅ Done |
 | 6 | Polyglot FFI (C, C++, Rust) + minimal LLVM native backend | ✅ Done |
-| 7 | Bytecode + NEXA VM | ⏳ Next |
-| 8 | Runtime, tasks, resource enforcement | Planned |
+| 7 | Bytecode + NEXA VM (verified, stack-based) | ✅ Done |
+| 8 | Runtime, tasks, resource enforcement | ⏳ Next |
 | 9 | Standard library, `nexac` CLI, NPMX package manager | Planned |
 | 10 | Benchmarks, security review, v1.0 preparation | Planned |
 
@@ -89,9 +89,11 @@ compiler/hir/      Typed, desugared high-level IR
 compiler/mir/      Control-flow-graph MIR and ownership analysis
 compiler/ffi/      FFI ownership validation and target checks
 backend/llvm/      LLVM IR backend + clang driver (native executables)
-specs/             Language specification, grammar, FFI specification
+backend/bytecode/  Bytecode format, MIR compiler and verifier
+vm/engine/         NEXA VM interpreter
+specs/             Language specification, grammar, FFI + bytecode specs
 docs/              Architecture, ADRs, FFI guides (C / C++ / Rust)
-examples/          Example .nx programs (examples/ffi/ for interop)
+examples/          Example .nx programs (ffi/ and vm/ subdirectories)
 ```
 
 ## Contributing

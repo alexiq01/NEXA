@@ -28,7 +28,7 @@ nexa-hir        desugared high-level IR      [Milestone 5 — done]
 nexa-mir        control-flow graph, ownership analysis  [Milestone 5 — done]
    │            (+ nexa-ffi ownership/target validation, Milestone 6)
    ├──► nexa-llvm ──────► native executable  [Milestone 6 — done]
-   └──► nexa-bytecode ──► NEXA VM            [later milestone]
+   └──► nexa-bytecode ──► nexa-vm (NEXA VM)  [Milestone 7 — done]
 ```
 
 Supporting crates arrive with their milestones: `nexa-runtime` (memory,
@@ -68,6 +68,9 @@ compiler/
   ffi/        nexa-ffi (FFI ownership validation, target checks)
 backend/
   llvm/       nexa-llvm (LLVM IR backend and clang driver)
+  bytecode/   nexa-bytecode (format, MIR compiler, verifier)
+vm/
+  engine/     nexa-vm (stack interpreter)
 specs/        language specification and grammar
 docs/         architecture and ADRs
 examples/     .nx programs that must keep working

@@ -335,7 +335,23 @@ impl Builder<'_> {
             self.lower_stmt(stmt);
         }
         let result = match &block.tail {
-            Some(tail) => self.lower_expr(tail, mode),
+            Some(tail) => {
+                let operand = self.lower_expr(tail, mode);
+                // Materialize a place tail into a temp before the scope
+                // closes, so exit_scope cannot mark its source dead
+                // before the caller reads it.
+                if !outermost && operand.place().is_some() && !self.current_terminated() {
+                    let temp = self.temp(tail.ty.clone(), tail.span);
+                    self.assign_operand(
+                        Place::local(temp, tail.ty.clone(), tail.span),
+                        operand,
+                        tail.span,
+                    );
+                    self.temp_operand(temp, tail.span, mode)
+                } else {
+                    operand
+                }
+            }
             None => Operand::Constant(Constant::Unit, Ty::Unit),
         };
         if outermost {
@@ -884,13 +900,18 @@ impl Builder<'_> {
             self.scopes.push(Vec::new());
             self.bind_pattern(&arm.pattern, &scrut_place);
             let body_operand = self.lower_expr(&arm.body, Mode::Consume);
-            self.exit_scope(arm.span);
+            // Assign the result before closing the arm scope: the body
+            // operand may read a pattern binding that exit_scope marks
+            // dead (this is what `?` desugars to).
             if !self.current_terminated() {
                 self.assign_operand(
                     Place::local(result, expr.ty.clone(), span),
                     body_operand,
                     span,
                 );
+            }
+            self.exit_scope(arm.span);
+            if !self.current_terminated() {
                 self.goto(join);
             }
             self.switch_to(next_test);

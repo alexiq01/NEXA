@@ -9,6 +9,8 @@ members = [
     "compiler/mir",
     "compiler/ffi",
     "backend/llvm",
+    "backend/bytecode",
+    "vm/engine",
 ]
 
 [workspace.package]

@@ -171,12 +171,13 @@ task runs independently of the spawner.
 | Target | Backend | Milestone |
 |---|---|---|
 | `native` | LLVM IR → object files → linked executable | 6 |
-| `vm` | Custom bytecode + NEXA VM (stack-based, verified) | later |
+| `vm` | Custom bytecode + NEXA VM (stack-based, verified) | 7 |
 
 The milestone order was revised in Milestone 6 (see ADR 0003): polyglot
 native interoperability (C, C++, Rust through the C ABI) required a native
 backend first, so a minimal real LLVM backend landed with the FFI and the
-bytecode VM moved later. The native backend supports a documented subset
+bytecode VM followed in Milestone 7 (see ADR 0004 and
+[bytecode.md](bytecode.md)). The native backend supports a documented subset
 of the language and reports `NX0501` for the rest; it never silently
 miscompiles. Native FFI is not available on the VM target: selecting it
 there is diagnostic `NX0401`. JIT compilation is a future feature and is
@@ -195,6 +196,12 @@ boundary is annotated with `#[ffi(borrowed)]`,
 the compiler. The full rules, ABI compatibility matrix, error-boundary
 requirements and diagnostics `NX0401`–`NX0408` are specified in
 [ffi-spec.md](ffi-spec.md).
+
+Integer arithmetic is checked: overflow, division/remainder by zero and
+oversized shifts are runtime panics with source position (implemented on
+the VM; the native backend still wraps and will be brought in line).
+`as` casts wrap/truncate to the target width. Indexing is
+bounds-checked.
 
 ## 12. Diagnostics
 

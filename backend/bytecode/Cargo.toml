@@ -1,0 +1,18 @@
+[package]
+name = "nexa-bytecode"
+description = "Bytecode format, MIR-to-bytecode compiler and verifier for the NEXA VM"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nexa-source = { path = "../../compiler/source" }
+nexa-parser = { path = "../../compiler/parser" }
+nexa-semantic = { path = "../../compiler/semantic" }
+nexa-hir = { path = "../../compiler/hir" }
+nexa-mir = { path = "../../compiler/mir" }
+
+[lints]
+workspace = true

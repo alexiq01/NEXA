@@ -1,0 +1,21 @@
+module main;
+
+enum Shape {
+    Circle(f64),
+    Empty,
+}
+
+fn main() -> i32 {
+    let s = Shape::Circle(2.5);
+    match s {
+        Circle(r) => print(r),
+        Empty => print(0),
+    }
+    let values = [10, 20, 30];
+    var total: i64 = 0;
+    for value in values {
+        total += value;
+    }
+    print(total);
+    return 0;
+}
