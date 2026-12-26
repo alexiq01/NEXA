@@ -12,6 +12,7 @@ nexa-source = { path = "../source" }
 nexa-parser = { path = "../parser" }
 nexa-semantic = { path = "../semantic" }
 nexa-hir = { path = "../hir" }
+nexa-ffi = { path = "../ffi" }
 
 [lints]
 workspace = true

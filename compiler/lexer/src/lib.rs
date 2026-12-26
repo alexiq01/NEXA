@@ -224,6 +224,7 @@ impl<'a> Lexer<'a> {
             "spawn" => TokenKind::Spawn,
             "await" => TokenKind::Await,
             "resource" => TokenKind::Resource,
+            "extern" => TokenKind::Extern,
             "unsafe" => TokenKind::Unsafe,
             "mut" => TokenKind::Mut,
             "ref" => TokenKind::Ref,
@@ -543,6 +544,7 @@ impl<'a> Lexer<'a> {
                 }
             }
             '?' => TokenKind::Question,
+            '#' => TokenKind::Hash,
             '(' => TokenKind::LParen,
             ')' => TokenKind::RParen,
             '{' => TokenKind::LBrace,

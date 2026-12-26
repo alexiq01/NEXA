@@ -73,6 +73,16 @@ pub enum ItemKind {
         name: String,
         generics: Vec<String>,
         fields: Vec<(String, Ty)>,
+        repr_c: bool,
+        opaque: bool,
+    },
+    ExternFunction {
+        name: String,
+        link_name: String,
+        link_lib: Option<String>,
+        params: Vec<(String, Ty)>,
+        ret: Ty,
+        span: Span,
     },
     Enum {
         name: String,
@@ -169,12 +179,17 @@ pub enum StmtKind {
 /// sign so `-128i8` and `u128::MAX` both round-trip.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
-    Int { magnitude: u128, negative: bool },
+    Int {
+        magnitude: u128,
+        negative: bool,
+    },
     Float(f64),
     String(String),
     Char(char),
     Bool(bool),
     Unit,
+    /// Null raw pointer; the expression type gives the pointee type.
+    Null,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -324,6 +339,11 @@ pub enum ExprKind {
     Await(Box<Expr>),
     /// Diverging early return (from `?` desugaring).
     Return(Box<Expr>),
+    /// Explicit conversion `value as Ty`.
+    Cast {
+        value: Box<Expr>,
+        to: Ty,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -370,15 +390,70 @@ pub fn lower(program: &AstProgram, semantic: &SemanticResult) -> Program {
         next_local: 0,
         current_return: Ty::Unit,
     };
-    let items = program
-        .items
-        .iter()
-        .map(|item| Item {
+    let mut items = Vec::new();
+    for item in &program.items {
+        if let AstItemKind::ExternBlock(block) = &item.kind {
+            for opaque in &block.opaque_types {
+                items.push(Item {
+                    public: item.public,
+                    kind: ItemKind::Struct {
+                        name: opaque.name.clone(),
+                        generics: Vec::new(),
+                        fields: Vec::new(),
+                        repr_c: true,
+                        opaque: true,
+                    },
+                    span: opaque.span,
+                });
+            }
+            for f in &block.functions {
+                let info = match lowerer.semantic.definitions.get(&f.name.name) {
+                    Some(DefinitionInfo::Function(info)) => Some(info.clone()),
+                    _ => None,
+                };
+                let (link_name, link_lib, params, ret) = match &info {
+                    Some(info) => (
+                        info.link_name.clone(),
+                        info.link_lib.clone(),
+                        info.params
+                            .iter()
+                            .map(|p| (p.name.clone(), p.ty.clone()))
+                            .collect(),
+                        info.ret.clone(),
+                    ),
+                    None => (
+                        f.name.name.clone(),
+                        None,
+                        f.params
+                            .iter()
+                            .map(|p| (p.name.name.clone(), lowerer.annotation_ty(&p.ty)))
+                            .collect(),
+                        f.return_type
+                            .as_ref()
+                            .map_or(Ty::Unit, |t| lowerer.annotation_ty(t)),
+                    ),
+                };
+                items.push(Item {
+                    public: item.public,
+                    kind: ItemKind::ExternFunction {
+                        name: f.name.name.clone(),
+                        link_name,
+                        link_lib,
+                        params,
+                        ret,
+                        span: f.name.span,
+                    },
+                    span: f.span,
+                });
+            }
+            continue;
+        }
+        items.push(Item {
             public: item.public,
             kind: lowerer.lower_item(&item.kind),
             span: item.span,
-        })
-        .collect();
+        });
+    }
     Program {
         module: program.module.name.clone(),
         items,
@@ -460,22 +535,42 @@ impl Lowerer<'_> {
                 ItemKind::Function(self.lower_function(decl, &decl.name.name, info.as_ref()))
             }
             AstItemKind::Struct(decl) => {
-                let (fields, generics) = match self.semantic.definitions.get(&decl.name.name) {
-                    Some(DefinitionInfo::Struct {
-                        fields, generics, ..
-                    }) => (fields.clone(), generics.clone()),
-                    _ => (
-                        decl.fields
-                            .iter()
-                            .map(|f| (f.name.name.clone(), self.annotation_ty(&f.ty)))
-                            .collect(),
-                        generic_names(&decl.generics),
-                    ),
-                };
+                let (fields, generics, repr_c, opaque) =
+                    match self.semantic.definitions.get(&decl.name.name) {
+                        Some(DefinitionInfo::Struct {
+                            fields,
+                            generics,
+                            repr_c,
+                            opaque,
+                            ..
+                        }) => (fields.clone(), generics.clone(), *repr_c, *opaque),
+                        _ => (
+                            decl.fields
+                                .iter()
+                                .map(|f| (f.name.name.clone(), self.annotation_ty(&f.ty)))
+                                .collect(),
+                            generic_names(&decl.generics),
+                            false,
+                            false,
+                        ),
+                    };
                 ItemKind::Struct {
                     name: decl.name.name.clone(),
                     generics,
                     fields,
+                    repr_c,
+                    opaque,
+                }
+            }
+            AstItemKind::ExternBlock(block) => {
+                // One HIR item per declaration is represented by the first
+                // function; additional functions are appended by `lower`
+                // through `extern_items`. This arm is unreachable because
+                // `lower` expands extern blocks before calling lower_item.
+                let _ = block;
+                ItemKind::Use {
+                    path: String::new(),
+                    alias: None,
                 }
             }
             AstItemKind::Enum(decl) => {
@@ -833,6 +928,10 @@ impl Lowerer<'_> {
             }
             AstExprKind::Block(block) => ExprKind::Block(self.lower_block(block)),
             AstExprKind::Unsafe(block) => ExprKind::Unsafe(self.lower_block(block)),
+            AstExprKind::Cast { value, ty: target } => ExprKind::Cast {
+                value: Box::new(self.lower_expr(value)),
+                to: self.annotation_ty(target),
+            },
             AstExprKind::Spawn(inner) => return self.lower_spawn(inner, ty, span),
             AstExprKind::Await(inner) => ExprKind::Await(Box::new(self.lower_expr(inner))),
         };
@@ -869,6 +968,13 @@ impl Lowerer<'_> {
                     };
                 }
                 _ => {}
+            }
+            if name == "null" && ty.is_pointer() {
+                return Expr {
+                    kind: ExprKind::Const(Constant::Null),
+                    ty,
+                    span,
+                };
             }
             if name == "None" {
                 return Expr {
@@ -1261,7 +1367,7 @@ impl Lowerer<'_> {
             if path.segments.len() == 1 {
                 let name = path.last();
                 if self.lookup(name).is_none() {
-                    if (name == "print" || name == "panic")
+                    if (name == "print" || name == "panic" || name == "is_null")
                         && !matches!(
                             self.semantic.definitions.get(name),
                             Some(DefinitionInfo::Function(_))
@@ -1696,7 +1802,7 @@ fn iter_protocol(iterable_ty: &Ty) -> (IterProtocol, Ty) {
 
 fn deref_ty(ty: &Ty) -> Ty {
     match ty {
-        Ty::Reference { inner, .. } => deref_ty(inner),
+        Ty::Reference { inner, .. } | Ty::Pointer { inner, .. } => deref_ty(inner),
         other => other.clone(),
     }
 }
@@ -1746,6 +1852,19 @@ fn type_from_ast(ty: &AstType) -> Ty {
         AstTypeKind::Array { element, len } => Ty::Array {
             element: Box::new(type_from_ast(element)),
             len: parse_int_magnitude(len).and_then(|v| u64::try_from(v).ok()),
+        },
+        AstTypeKind::Pointer { mutable, inner } => Ty::Pointer {
+            mutable: *mutable,
+            inner: Box::new(type_from_ast(inner)),
+        },
+        AstTypeKind::FnPointer {
+            extern_c,
+            params,
+            ret,
+        } => Ty::FnPointer {
+            extern_c: *extern_c,
+            params: params.iter().map(type_from_ast).collect(),
+            ret: Box::new(type_from_ast(ret)),
         },
         AstTypeKind::Named { path, args } => {
             let name = path.last();

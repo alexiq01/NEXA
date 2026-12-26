@@ -43,6 +43,7 @@ pub enum TokenKind {
     Spawn,
     Await,
     Resource,
+    Extern,
     Unsafe,
     Mut,
     Ref,
@@ -87,6 +88,7 @@ pub enum TokenKind {
     DotDot,   // ..
     DotDotEq, // ..=
     Question, // ?
+    Hash,     // #
     LParen,
     RParen,
     LBrace,
@@ -144,6 +146,7 @@ impl TokenKind {
             Self::Spawn => "spawn",
             Self::Await => "await",
             Self::Resource => "resource",
+            Self::Extern => "extern",
             Self::Unsafe => "unsafe",
             Self::Mut => "mut",
             Self::Ref => "ref",
@@ -186,6 +189,7 @@ impl TokenKind {
             Self::DotDot => "..",
             Self::DotDotEq => "..=",
             Self::Question => "?",
+            Self::Hash => "#",
             Self::LParen => "(",
             Self::RParen => ")",
             Self::LBrace => "{",

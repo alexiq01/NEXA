@@ -62,7 +62,9 @@ fn is_copy_inner<S: std::hash::BuildHasher>(
         | Ty::Char
         | Ty::Int(_)
         | Ty::Float(_)
-        | Ty::Fn { .. } => true,
+        | Ty::Fn { .. }
+        | Ty::Pointer { .. }
+        | Ty::FnPointer { .. } => true,
         Ty::Str | Ty::TaskHandle(_) => false,
         Ty::Reference { mutable, .. } => !mutable,
         Ty::Tuple(items) => items.iter().all(|t| is_copy_inner(t, type_defs, visiting)),
@@ -77,7 +79,9 @@ fn is_copy_inner<S: std::hash::BuildHasher>(
                     return false; // recursive type: conservative
                 }
                 let result = match type_defs.get(name) {
-                    Some(TypeDef::Struct { fields, generics }) => {
+                    Some(TypeDef::Struct {
+                        fields, generics, ..
+                    }) => {
                         let map: HashMap<String, Ty> =
                             generics.iter().cloned().zip(args.iter().cloned()).collect();
                         fields.iter().all(|(_, field_ty)| {

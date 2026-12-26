@@ -26,14 +26,20 @@ nexa-hir        desugared high-level IR      [Milestone 5 — done]
    │
    ▼
 nexa-mir        control-flow graph, ownership analysis  [Milestone 5 — done]
-   │
-   ├──► nexa-bytecode ──► NEXA VM            [Milestone 6]
-   └──► nexa-llvm ──────► native executable  [Milestone 7]
+   │            (+ nexa-ffi ownership/target validation, Milestone 6)
+   ├──► nexa-llvm ──────► native executable  [Milestone 6 — done]
+   └──► nexa-bytecode ──► NEXA VM            [later milestone]
 ```
 
 Supporting crates arrive with their milestones: `nexa-runtime` (memory,
 scheduler, resources, I/O — Milestone 8), the standard library
 (Milestone 9), `nexac` CLI and NPMX (Milestone 9).
+
+Milestone 6 was reordered (ADR 0003): polyglot native interoperability
+needed a native backend first, so `backend/llvm` (MIR → LLVM IR text →
+clang compile/link, with System V struct coercion and `NX0501` for
+unsupported constructs) and `compiler/ffi` (ownership-annotation
+validation, VM-target rejection) landed before the bytecode VM.
 
 ## Rules
 
@@ -59,7 +65,9 @@ compiler/
   semantic/   nexa-semantic
   hir/        nexa-hir
   mir/        nexa-mir (includes ownership analysis)
-  ...
+  ffi/        nexa-ffi (FFI ownership validation, target checks)
+backend/
+  llvm/       nexa-llvm (LLVM IR backend and clang driver)
 specs/        language specification and grammar
 docs/         architecture and ADRs
 examples/     .nx programs that must keep working

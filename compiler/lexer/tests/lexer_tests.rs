@@ -257,7 +257,7 @@ fn error_codes() {
 
 #[test]
 fn multiple_errors_in_one_file() {
-    let codes = errors("@ # $");
+    let codes = errors("@ $ `");
     assert_eq!(codes, vec!["NX0001", "NX0001", "NX0001"]);
 }
 

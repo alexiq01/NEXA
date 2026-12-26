@@ -1,7 +1,7 @@
 //! Control-flow-graph MIR and ownership analysis for NEXA (Milestone 5).
 //!
-//! MIR is the shared input for both backends: the bytecode generator
-//! (Milestone 6) and the LLVM backend (Milestone 7) consume the same
+//! MIR is the shared input for both backends: the LLVM backend
+//! (Milestone 6) and the bytecode VM (later milestone) consume the same
 //! [`Program`], so language semantics cannot drift between targets.
 //! A body is a graph of [`BasicBlock`]s over typed [`LocalDecl`]s;
 //! `_0` is always the return place.
@@ -33,9 +33,20 @@ pub struct LocalId(pub u32);
 pub struct BlockId(pub u32);
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ExternFunction {
+    pub name: String,
+    pub link_name: String,
+    pub link_lib: Option<String>,
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub module: String,
     pub functions: Vec<Body>,
+    pub extern_functions: Vec<ExternFunction>,
     /// Struct/enum definitions by name, for layout and Copy analysis.
     pub type_defs: HashMap<String, TypeDef>,
     pub constants: Vec<ConstantDef>,
@@ -47,6 +58,8 @@ pub enum TypeDef {
     Struct {
         fields: Vec<(String, Ty)>,
         generics: Vec<String>,
+        repr_c: bool,
+        opaque: bool,
     },
     Enum {
         variants: Vec<(String, VariantInfo)>,
@@ -345,6 +358,20 @@ pub fn check_source(file: &SourceFile) -> PipelineResult {
             mir: None,
         };
     }
+    let ffi_diagnostics = nexa_ffi::validate(&parsed.program, &semantic);
+    if ffi_diagnostics
+        .iter()
+        .any(|d| d.severity == nexa_source::Severity::Error)
+    {
+        let mut diagnostics = parsed.diagnostics;
+        diagnostics.extend(ffi_diagnostics);
+        diagnostics.sort_by_key(|d| d.span.start);
+        return PipelineResult {
+            diagnostics,
+            hir: None,
+            mir: None,
+        };
+    }
     let hir = nexa_hir::lower(&parsed.program, &semantic);
     let mir = lower(&hir);
     let mut diagnostics = ownership::analyze(&mir);
@@ -545,6 +572,7 @@ fn dump_constant(constant: &Constant) -> String {
         Constant::Char(c) => format!("{c:?}"),
         Constant::Bool(b) => b.to_string(),
         Constant::Unit => "()".to_owned(),
+        Constant::Null => "null".to_owned(),
     }
 }
 

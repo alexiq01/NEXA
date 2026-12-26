@@ -1,0 +1,15 @@
+module main;
+
+// Call libc directly. No #[link] needed for libc itself.
+extern "C" {
+    fn abs(value: i32) -> i32;
+    fn strlen(s: *const u8) -> usize;
+    fn puts(s: *const u8) -> i32;
+}
+
+fn main() -> i32 {
+    print(unsafe { abs(-42) });
+    print(unsafe { strlen("nexa") });
+    unsafe { puts("from C") };
+    return 0;
+}

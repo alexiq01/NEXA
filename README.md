@@ -23,7 +23,7 @@ fn main() -> i32 {
 }
 ```
 
-Expected output (target for v0.1.0):
+Output (verified by the native backend integration tests):
 
 ```
 NEXA is running!
@@ -42,8 +42,8 @@ is marked honestly; nothing is advertised before it works and is tested.
 | 3 | Parser + AST (`nexa-parser`) | ✅ Done |
 | 4 | Semantic analysis + type checker (`nexa-semantic`) | ✅ Done |
 | 5 | HIR, MIR, ownership analysis (`nexa-hir`, `nexa-mir`) | ✅ Done |
-| 6 | Bytecode + NEXA VM | ⏳ Next |
-| 7 | LLVM native backend | Planned |
+| 6 | Polyglot FFI (C, C++, Rust) + minimal LLVM native backend | ✅ Done |
+| 7 | Bytecode + NEXA VM | ⏳ Next |
 | 8 | Runtime, tasks, resource enforcement | Planned |
 | 9 | Standard library, `nexac` CLI, NPMX package manager | Planned |
 | 10 | Benchmarks, security review, v1.0 preparation | Planned |
@@ -59,6 +59,10 @@ is marked honestly; nothing is advertised before it works and is tested.
 - `resource` contracts validated by the compiler, enforced by the runtime
   where the OS allows
 - Errors as values (`Option`/`Result`), no exceptions by default
+- Native FFI: call C directly, C++ and Rust through a C ABI bridge,
+  with checked ownership annotations (`extern "C"`, `#[repr(C)]`,
+  `#[ffi(owned, release = "...")]`) — see
+  [specs/ffi-spec.md](specs/ffi-spec.md)
 - Diagnostics with file, line, column, stable error codes and source context
 
 See [specs/language-spec-v1.md](specs/language-spec-v1.md) and
@@ -83,9 +87,11 @@ compiler/parser/   Recursive-descent parser and AST
 compiler/semantic/ Name resolution and type checking
 compiler/hir/      Typed, desugared high-level IR
 compiler/mir/      Control-flow-graph MIR and ownership analysis
-specs/             Language specification and grammar
-docs/              Architecture and decision records (ADRs)
-examples/          Example .nx programs
+compiler/ffi/      FFI ownership validation and target checks
+backend/llvm/      LLVM IR backend + clang driver (native executables)
+specs/             Language specification, grammar, FFI specification
+docs/              Architecture, ADRs, FFI guides (C / C++ / Rust)
+examples/          Example .nx programs (examples/ffi/ for interop)
 ```
 
 ## Contributing

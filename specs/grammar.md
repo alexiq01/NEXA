@@ -9,9 +9,23 @@ where the grammar and the parser disagree, one of them is a bug.
 program        = module_decl { item } ;
 module_decl    = "module" IDENT ";" ;
 
-item           = [ "pub" ] ( fn_decl | task_fn_decl | struct_decl
-                           | enum_decl | trait_decl | impl_decl
-                           | const_decl | use_decl | resource_decl ) ;
+item           = { attribute } [ "pub" ] ( fn_decl | task_fn_decl
+                           | struct_decl | enum_decl | trait_decl
+                           | impl_decl | const_decl | use_decl
+                           | resource_decl | extern_block ) ;
+
+attribute      = "#" "[" IDENT [ "(" attr_args ")" ] "]" ;
+attr_args      = attr_arg { "," attr_arg } [ "," ] ;
+attr_arg       = IDENT [ "=" STRING ] | STRING ;
+
+(* Foreign functions (Milestone 6, see specs/ffi-spec.md). The ABI
+   string must be "C"; C++ and Rust are reached through a C ABI bridge. *)
+extern_block   = "extern" STRING "{" { extern_item } "}" ;
+extern_item    = { attribute } "fn" IDENT "(" [ extern_params ] ")"
+                 [ "->" type ] ";"
+               | "struct" IDENT ";" ;   (* opaque foreign type *)
+extern_params  = extern_param { "," extern_param } [ "," ] ;
+extern_param   = { attribute } IDENT ":" type ;
 
 use_decl       = "use" path [ "as" IDENT ] ";" ;
 path           = IDENT { "::" IDENT } ;
@@ -44,6 +58,9 @@ resource_entry = IDENT ":" INT IDENT ";" ;   (* e.g. memory: 256 MiB; *)
 
 type           = path [ "<" type { "," type } ">" ]
                | "&" [ LIFETIME ] [ "mut" ] type
+               | "*" ( "const" | "mut" ) type      (* raw pointer *)
+               | [ "extern" STRING ] "fn" "(" [ type { "," type } ] ")"
+                 [ "->" type ]                      (* function pointer *)
                | "[" type ";" INT "]"
                | "(" [ type { "," type } ] ")"
                | "Unit" ;
@@ -80,7 +97,9 @@ range          = bitwise { ( ".." | "..=" ) bitwise } ;
 bitwise        = shift { ( "&" | "|" | "^" ) shift } ;
 shift          = term { ( "<<" | ">>" ) term } ;
 term           = factor { ( "+" | "-" ) factor } ;
-factor         = unary { ( "*" | "/" | "%" ) unary } ;
+factor         = cast { ( "*" | "/" | "%" ) cast } ;
+cast           = unary { "as" type } ;   (* binds looser than unary:
+                                            &mut x as *mut i32 *)
 unary          = ( "-" | "!" | "~" | "&" [ "mut" ] | "*" ) unary
                | "spawn" unary
                | "await" unary
@@ -109,3 +128,8 @@ Notes:
   (the `{` would be ambiguous with the block); parenthesize them.
 - Semicolons terminate statements. A block's final expression without a
   semicolon is its value.
+- `extern` is a keyword (Milestone 6). Attributes (`#[...]`) may precede
+  items, extern functions and extern parameters; their meaning is defined
+  in [ffi-spec.md](ffi-spec.md) (`#[link]`, `#[repr(C)]`, `#[ffi(...)]`).
+- `null` is a contextual null-pointer expression: it is only valid where
+  a raw pointer type is expected (or compared against one).

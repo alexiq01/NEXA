@@ -30,12 +30,16 @@ pub fn lower(hir: &HirProgram) -> Program {
                 name,
                 fields,
                 generics,
+                repr_c,
+                opaque,
             } => {
                 type_defs.insert(
                     name.clone(),
                     TypeDef::Struct {
                         fields: fields.clone(),
                         generics: generics.clone(),
+                        repr_c: *repr_c,
+                        opaque: *opaque,
                     },
                 );
             }
@@ -59,6 +63,7 @@ pub fn lower(hir: &HirProgram) -> Program {
             }),
             HirItemKind::Resource(resource) => resources.push(resource.clone()),
             HirItemKind::Function(_)
+            | HirItemKind::ExternFunction { .. }
             | HirItemKind::Impl { .. }
             | HirItemKind::Trait { .. }
             | HirItemKind::Use { .. } => {}
@@ -78,9 +83,32 @@ pub fn lower(hir: &HirProgram) -> Program {
             _ => Vec::new(),
         })
         .collect();
+    let extern_functions = hir
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            HirItemKind::ExternFunction {
+                name,
+                link_name,
+                link_lib,
+                params,
+                ret,
+                span,
+            } => Some(crate::ExternFunction {
+                name: name.clone(),
+                link_name: link_name.clone(),
+                link_lib: link_lib.clone(),
+                params: params.clone(),
+                ret: ret.clone(),
+                span: *span,
+            }),
+            _ => None,
+        })
+        .collect();
     Program {
         module: hir.module.clone(),
         functions,
+        extern_functions,
         type_defs,
         constants,
         resources,
@@ -531,6 +559,18 @@ impl Builder<'_> {
                 });
                 self.switch_to(target);
                 self.temp_operand(destination, span, mode)
+            }
+            HirExprKind::Cast { value, to } => {
+                let operand = self.lower_expr(value, Mode::Read);
+                self.temp_rvalue(
+                    Rvalue::Cast {
+                        operand,
+                        to: to.clone(),
+                    },
+                    expr.ty.clone(),
+                    span,
+                    mode,
+                )
             }
             HirExprKind::Return(value) => {
                 let operand = self.lower_expr(value, Mode::Consume);

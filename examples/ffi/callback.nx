@@ -1,0 +1,16 @@
+module main;
+
+// Pass a NEXA function to C as an extern "C" fn pointer.
+// Pair with a C library exporting apply (see docs/ffi-c.md).
+extern "C" {
+    fn apply(f: extern "C" fn(i32) -> i32, x: i32) -> i32;
+}
+
+fn double_it(x: i32) -> i32 {
+    return x * 2;
+}
+
+fn main() -> i32 {
+    print(unsafe { apply(double_it, 21) });
+    return 0;
+}

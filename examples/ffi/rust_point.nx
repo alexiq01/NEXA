@@ -1,0 +1,18 @@
+module main;
+
+// Rust through the C ABI (see docs/ffi-rust.md for the Rust side).
+#[repr(C)]
+struct RPoint { x: i32, y: i32 }
+
+#[link(name = "rustx")]
+extern "C" {
+    fn rust_point_sum(p: RPoint) -> i32;
+    fn rust_checked_div(a: i32, b: i32) -> i32;
+}
+
+fn main() -> i32 {
+    let p = RPoint { x: 19, y: 23 };
+    print(unsafe { rust_point_sum(p) });
+    print(unsafe { rust_checked_div(1, 0) });
+    return 0;
+}

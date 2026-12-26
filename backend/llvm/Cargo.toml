@@ -1,0 +1,19 @@
+[package]
+name = "nexa-llvm"
+description = "LLVM IR native backend and linker driver for NEXA"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nexa-source = { path = "../../compiler/source" }
+nexa-parser = { path = "../../compiler/parser" }
+nexa-semantic = { path = "../../compiler/semantic" }
+nexa-hir = { path = "../../compiler/hir" }
+nexa-mir = { path = "../../compiler/mir" }
+nexa-ffi = { path = "../../compiler/ffi" }
+
+[lints]
+workspace = true
