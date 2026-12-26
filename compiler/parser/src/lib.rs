@@ -21,9 +21,9 @@ pub mod ast;
 use ast::{
     AssignOp, AttrArg, Attribute, BinaryOp, Block, ConstDecl, EnumDecl, Expr, ExprKind,
     ExternBlock, ExternFn, Field, FnDecl, FnSignature, GenericKind, GenericParam, Ident, ImplDecl,
-    Item, ItemKind, MatchArm, MatchBody, Param, Path, Pattern, PatternKind, Program, ResourceDecl,
-    ResourceEntry, Stmt, StmtKind, StructDecl, TraitDecl, Type, TypeKind, UnaryOp, UseDecl,
-    Variant, VariantKind,
+    InterpPart, Item, ItemKind, MatchArm, MatchBody, Param, Path, Pattern, PatternKind, Program,
+    ResourceDecl, ResourceEntry, Stmt, StmtKind, StructDecl, TraitDecl, Type, TypeKind, UnaryOp,
+    UseDecl, Variant, VariantKind,
 };
 use nexa_lexer::{lex, Token, TokenKind};
 use nexa_source::{Diagnostic, SourceFile, Span};
@@ -1463,6 +1463,42 @@ impl Parser {
         }
     }
 
+    fn parse_interpolated_string(&mut self, first: String, start: u32) -> PResult<Expr> {
+        self.advance(); // FormatStringStart
+        let mut parts = vec![InterpPart::Text(first)];
+        loop {
+            let saved = self.no_struct_literal;
+            self.no_struct_literal = false;
+            let embedded = self.parse_expr();
+            self.no_struct_literal = saved;
+            parts.push(InterpPart::Expr(Box::new(embedded?)));
+            match self.kind().clone() {
+                TokenKind::FormatStringMiddle(text) => {
+                    self.advance();
+                    parts.push(InterpPart::Text(text));
+                }
+                TokenKind::FormatStringEnd(text) => {
+                    let end = self.advance().span.end;
+                    parts.push(InterpPart::Text(text));
+                    return Ok(Expr {
+                        kind: ExprKind::InterpolatedString(parts),
+                        span: Span::new(start, end),
+                    });
+                }
+                _ => {
+                    let span = self.current().span;
+                    let found = self.kind().describe();
+                    self.error(
+                        "NX0103",
+                        format!("expected `}}` to close the interpolation, found {found}"),
+                        span,
+                    );
+                    return Err(());
+                }
+            }
+        }
+    }
+
     fn parse_primary(&mut self) -> PResult<Expr> {
         let start = self.current().span.start;
         let mk = |kind: ExprKind, end: u32| Expr {
@@ -1482,6 +1518,15 @@ impl Parser {
                 let end = self.advance().span.end;
                 Ok(mk(ExprKind::StringLiteral(v), end))
             }
+            TokenKind::FormatStringEnd(v) => {
+                // `f"text"` with no interpolation.
+                let end = self.advance().span.end;
+                Ok(mk(
+                    ExprKind::InterpolatedString(vec![InterpPart::Text(v)]),
+                    end,
+                ))
+            }
+            TokenKind::FormatStringStart(first) => self.parse_interpolated_string(first, start),
             TokenKind::CharLiteral(c) => {
                 let end = self.advance().span.end;
                 Ok(mk(ExprKind::CharLiteral(c), end))
@@ -1492,6 +1537,10 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.advance();
+                if self.at(&TokenKind::RParen) {
+                    let end = self.advance().span.end;
+                    return Ok(mk(ExprKind::UnitLiteral, end));
+                }
                 let saved = self.no_struct_literal;
                 self.no_struct_literal = false;
                 let inner = self.parse_expr();
@@ -1677,6 +1726,17 @@ impl Parser {
     fn parse_match_arm(&mut self) -> PResult<MatchArm> {
         let start = self.current().span.start;
         let pattern = self.parse_pattern()?;
+        let guard = if self.eat(&TokenKind::If) {
+            // Struct literals are allowed in guards: the arm body only
+            // starts after `=>`, so `{` cannot be confused with it.
+            let saved = self.no_struct_literal;
+            self.no_struct_literal = false;
+            let guard = self.parse_expr();
+            self.no_struct_literal = saved;
+            Some(guard?)
+        } else {
+            None
+        };
         self.expect(&TokenKind::FatArrow)?;
         let body = if self.at(&TokenKind::LBrace) {
             MatchBody::Block(self.parse_block()?)
@@ -1688,6 +1748,7 @@ impl Parser {
         let end = self.tokens[self.pos.saturating_sub(1)].span.end;
         Ok(MatchArm {
             pattern,
+            guard,
             body,
             span: Span::new(start, end),
         })

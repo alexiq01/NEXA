@@ -37,16 +37,58 @@
 //! (e.g. `tcp_recv`, `tcp_accept`, real-stdin `read_line`) blocks the
 //! whole VM, not just the calling task — the cooperative scheduler
 //! cannot preempt host IO. That limit is explicit, not hidden.
+//!
+//! On `wasm32` (NEXA Studio in the browser) the host-OS intrinsics
+//! are stubbed with clear errors instead of pretending to work:
+//! filesystem and TCP operations fail with "not available in the
+//! browser", `now_ms` reads the deterministic virtual clock, and the
+//! wall-clock half of timeout enforcement is disabled (the virtual
+//! clock and the instruction limit still apply), because
+//! `std::time::Instant`/`SystemTime` panic on
+//! `wasm32-unknown-unknown`.
 
 use nexa_bytecode::{verify, AggregateKind, BinOp, Constant, Instruction, Module, TypeTag, UnOp};
 use nexa_semantic::{FloatTy, IntTy};
 use nexa_source::{Diagnostic, SourceFile};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+// The TCP/filesystem arms below still compile on wasm32 (std
+// provides unsupported stubs); execute_intrinsic intercepts them
+// with clear browser errors before they can run.
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs as _};
 use std::rc::Rc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+
+/// Wall-clock start for timeout enforcement. On `wasm32` there is no
+/// wall clock (`Instant::now` panics on `wasm32-unknown-unknown`), so
+/// elapsed time always reads as zero and only the virtual clock and
+/// the instruction limit bound execution.
+struct WallClock {
+    #[cfg(not(target_arch = "wasm32"))]
+    started: Instant,
+}
+
+impl WallClock {
+    fn now() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            started: Instant::now(),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct VmConfig {
@@ -91,6 +133,13 @@ pub struct RuntimeError {
     pub function: String,
     pub line: Option<u32>,
     pub column: Option<u32>,
+    /// Stdout captured up to the failure, so callers (CLI, NEXA
+    /// Studio) can show what the program printed before it died.
+    /// Boxed to keep `RuntimeError` (and every `Result` carrying it)
+    /// small.
+    pub stdout: Box<str>,
+    /// Stderr captured up to the failure.
+    pub stderr: Box<str>,
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -191,7 +240,7 @@ pub fn run_module(module: &Module, config: VmConfig) -> Result<RunOutput, VmErro
         current: 0,
         executed: 0,
         virtual_now_ms: 0,
-        started: Instant::now(),
+        started: WallClock::now(),
         heap_bytes: 0,
         next_channel_id: 1,
         accounted_consts: HashSet::new(),
@@ -527,7 +576,7 @@ struct Vm<'a> {
     current: usize,
     executed: u64,
     virtual_now_ms: u64,
-    started: Instant,
+    started: WallClock,
     heap_bytes: u64,
     next_channel_id: u64,
     accounted_consts: HashSet<u32>,
@@ -563,6 +612,8 @@ impl Vm<'_> {
             function,
             line,
             column,
+            stdout: self.output.clone().into_boxed_str(),
+            stderr: self.stderr.clone().into_boxed_str(),
         }
     }
 
@@ -646,7 +697,7 @@ impl Vm<'_> {
 
     fn check_timeout(&self) -> Result<(), RuntimeError> {
         if let Some(limit) = self.module.resources.timeout_ms {
-            let wall_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let wall_ms = self.started.elapsed_ms();
             if self.virtual_now_ms > limit || wall_ms > limit {
                 return Err(self.error_code(
                     "NX0701",
@@ -1763,6 +1814,39 @@ impl Vm<'_> {
             args.get(index)
                 .ok_or_else(|| self.error("intrinsic argument missing"))
         };
+        // Browser stubs (NEXA Studio): no filesystem, no sockets, no
+        // wall clock on wasm32-unknown-unknown. Fail clearly through
+        // the intrinsic's normal error channel instead of panicking
+        // in std or silently pretending. `now_ms` reads the
+        // deterministic virtual clock (advanced by `sleep_ms`), so
+        // time-based programs still behave reproducibly.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let stub = match intrinsic.name {
+                "__nexa_fs_read_file" | "__nexa_fs_write_file" => {
+                    Some(make_err("filesystem is not available in the browser"))
+                }
+                "__nexa_fs_exists" => {
+                    return Err(self.error(
+                        "filesystem is not available in the browser (std::filesystem::exists)",
+                    ));
+                }
+                "__nexa_tcp_connect" | "__nexa_tcp_send" | "__nexa_tcp_recv"
+                | "__nexa_tcp_listen" | "__nexa_tcp_accept" => {
+                    Some(make_err("networking is not available in the browser"))
+                }
+                // Handles can never exist in the browser (connect and
+                // listen always fail above), so these keep their
+                // invalid-handle answers.
+                "__nexa_tcp_close" => Some(Value::Bool(false)),
+                "__nexa_tcp_local_port" => Some(Value::Int(-1)),
+                "__nexa_now_ms" => Some(Value::Int(i128::from(self.virtual_now_ms))),
+                _ => None,
+            };
+            if let Some(value) = stub {
+                return Ok(value);
+            }
+        }
         let value = match intrinsic.name {
             // -- strings -------------------------------------------------
             "__nexa_str_len" => {
@@ -1823,6 +1907,33 @@ impl Vm<'_> {
                 }
             }
             "__nexa_int_to_string" => make_string(&self.intrinsic_i64(arg(0)?)?.to_string()),
+            "__nexa_bool_to_string" => match self.deref_value(arg(0)?)? {
+                Value::Bool(value) => make_string(if value { "true" } else { "false" }),
+                _ => return Err(self.error("intrinsic expected a bool argument")),
+            },
+            "__nexa_char_to_string" => match self.deref_value(arg(0)?)? {
+                Value::Char(value) => make_string(&value.to_string()),
+                _ => return Err(self.error("intrinsic expected a char argument")),
+            },
+            // The u64 bit pattern arrives in an i64 slot: a cast from
+            // u64 may have produced a negative Int, or a UInt when the
+            // value still fits.
+            "__nexa_uint_to_string" => match self.deref_value(arg(0)?)? {
+                Value::UInt(value) => make_string(&value.to_string()),
+                Value::Int(value) => {
+                    let bits =
+                        u64::from_le_bytes(value.to_le_bytes()[..8].try_into().unwrap_or_default());
+                    make_string(&bits.to_string())
+                }
+                _ => return Err(self.error("intrinsic expected an integer argument")),
+            },
+            "__nexa_str_parse_float" => {
+                let text = self.intrinsic_str(arg(0)?)?;
+                match parse_float_strict(&text) {
+                    Some(value) => make_some(Value::Float(value)),
+                    None => make_none(),
+                }
+            }
             "__nexa_float_to_string" => make_string(&format_float_g(self.intrinsic_f64(arg(0)?)?)),
             "__nexa_str_split" => {
                 let text = self.intrinsic_str(arg(0)?)?;
@@ -2122,6 +2233,52 @@ fn parse_int_strict(text: &str) -> Option<i64> {
         return None;
     }
     text.parse::<i64>().ok()
+}
+
+/// Strict float parse, identical grammar on both targets: optional
+/// sign, digits with an optional fraction (or a leading `.digits`),
+/// optional exponent. No whitespace, `inf`/`nan`, hex, or
+/// underscores; overflow to infinity is `None`.
+fn parse_float_strict(text: &str) -> Option<f64> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let int_start = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    let int_digits = i - int_start;
+    let mut frac_digits = 0;
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        frac_digits = i - frac_start;
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let exp_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == exp_start {
+            return None;
+        }
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    text.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 fn tcp_connect(host: &str, port: i64) -> Result<TcpStream, String> {

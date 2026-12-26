@@ -521,3 +521,25 @@ fn hostile_input_never_panics() {
     );
     assert!(codes(&deep).contains(&"NX0108"));
 }
+
+#[test]
+fn interpolated_strings_and_match_guards() {
+    let expr = first_expr(r#"f"hi {name} {{x}} {n + 1}""#);
+    let ExprKind::InterpolatedString(parts) = &expr.kind else {
+        panic!("expected interpolated string, got {:?}", expr.kind)
+    };
+    assert_eq!(parts.len(), 5);
+    assert!(matches!(&parts[0], InterpPart::Text(t) if t == "hi "));
+    assert!(matches!(&parts[1], InterpPart::Expr(_)));
+    assert!(matches!(&parts[2], InterpPart::Text(t) if t == " {x} "));
+    assert!(matches!(&parts[4], InterpPart::Text(t) if t.is_empty()));
+
+    let expr = first_expr("match v { Some(x) if x > 10 => 2, Some(x) => x, None => 0 }");
+    let ExprKind::Match { arms, .. } = &expr.kind else {
+        panic!("expected match")
+    };
+    assert!(arms[0].guard.is_some());
+    assert!(arms[1].guard.is_none());
+
+    assert!(matches!(first_expr("()").kind, ExprKind::UnitLiteral));
+}

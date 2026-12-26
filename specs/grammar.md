@@ -82,7 +82,7 @@ while_stmt     = "while" expr block ;
 for_stmt       = "for" IDENT "in" expr block ;
 loop_stmt      = "loop" block ;
 match_stmt     = "match" expr "{" { match_arm } "}" ;
-match_arm      = pattern "=>" ( expr "," | block ) ;
+match_arm      = pattern [ "if" expr ] "=>" ( expr "," | block ) ;
 pattern        = "_" | IDENT [ "(" pattern { "," pattern } ")" ]
                | INT | STRING | CHAR | "true" | "false" ;
 
@@ -108,9 +108,9 @@ postfix        = primary { call | index | field_access | "?" } ;
 call           = "(" [ expr { "," expr } [ "," ] ] ")" ;
 index          = "[" expr "]" ;
 field_access   = "." IDENT ;
-primary        = INT | FLOAT | STRING | CHAR | "true" | "false"
+primary        = INT | FLOAT | STRING | FSTRING | CHAR | "true" | "false"
                | path
-               | "(" expr ")"
+               | "(" [ expr ] ")"   (* "()" is the unit literal *)
                | "[" [ expr { "," expr } ] "]"
                | struct_literal
                | "if" expr block [ "else" block ]
@@ -133,3 +133,14 @@ Notes:
   in [ffi-spec.md](ffi-spec.md) (`#[link]`, `#[repr(C)]`, `#[ffi(...)]`).
 - `null` is a contextual null-pointer expression: it is only valid where
   a raw pointer type is expected (or compared against one).
+- `FSTRING` is an interpolated string `f"text {expr} text"` (v0.3.0):
+  the lexer emits text parts around ordinary expression tokens, so
+  embedded expressions are full expressions (nested f-strings
+  included). `{{` and `}}` are literal braces; a lone `}` is
+  `NX0007`. There are no format specifiers. Embedded values must be
+  printable (`String`, `bool`, `char`, floats, integers up to 64
+  bits, or references to those), else `NX0226`.
+- A match guard (`pattern if expr =>`, v0.3.0) is checked with the
+  pattern bindings in scope and must be `bool`. A guarded arm never
+  counts toward exhaustiveness, and its bindings must be copy types
+  (`NX0227`).

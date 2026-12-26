@@ -1,0 +1,48 @@
+module main;
+
+// v0.3.0 language features: f-string interpolation, match guards,
+// `?` propagation, and for-in over a stored inclusive range.
+
+fn half(x: i64) -> Result<i64, String> {
+    if x % 2 != 0 {
+        return Err(f"{x} is odd");
+    }
+    return Ok(x / 2);
+}
+
+fn compute() -> Result<i64, String> {
+    let a = half(20)?;
+    let b = half(a)?;
+    return Ok(a + b);
+}
+
+fn classify(value: Option<i64>) -> String {
+    match value {
+        Some(v) if v > 100 => "big",
+        Some(v) if v > 0 => f"positive {v}",
+        Some(v) => f"non-positive {v}",
+        None => "missing",
+    }
+}
+
+fn main() -> i32 {
+    let name = "NEXA";
+    print(f"hello {name}, version {0}.{3}, braces {{{{}}}}");
+    print(name);
+
+    let range = 1..=4;
+    var total: i64 = 0;
+    for i in range {
+        total += i;
+    }
+    print(f"sum 1..=4 = {total}");
+
+    match compute() {
+        Ok(v) => print(f"compute = {v}"),
+        Err(e) => print(f"error: {e}"),
+    }
+    print(classify(Some(42)));
+    print(classify(Some(500)));
+    print(classify(None));
+    return 0;
+}

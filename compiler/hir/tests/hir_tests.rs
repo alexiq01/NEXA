@@ -200,3 +200,41 @@ fn resource_block_is_preserved() {
     assert_eq!(resource.entries[0].amount, 256);
     assert_eq!(resource.entries[0].unit, "MiB");
 }
+
+#[test]
+fn interpolated_string_desugars_to_concat_calls() {
+    let program = hir(
+        "module main;\nfn main() -> i32 { let name = \"x\"; let s = f\"hi {name} {1 + 2}\"; print(s); return 0; }",
+    );
+    let body = main_body(&program);
+    match &body.statements[1].kind {
+        StmtKind::Let { value, .. } => {
+            assert_eq!(value.ty, Ty::Str);
+            match &value.kind {
+                ExprKind::Call { callee, .. } => {
+                    assert_eq!(*callee, Callee::Builtin("__nexa_str_concat".to_owned()));
+                }
+                other => panic!("expected concat call, got {other:?}"),
+            }
+        }
+        other => panic!("expected let, got {other:?}"),
+    }
+}
+
+#[test]
+fn match_guard_is_preserved_in_hir() {
+    let program = hir(
+        "module main;\nfn main() -> i32 { let v: Option<i64> = Some(3); let r = match v { Some(x) if x > 10 => 2, Some(x) => x, None => 0 }; print(r); return 0; }",
+    );
+    let body = main_body(&program);
+    match &body.statements[1].kind {
+        StmtKind::Let { value, .. } => match &value.kind {
+            ExprKind::Match { arms, .. } => {
+                assert!(arms[0].guard.is_some());
+                assert!(arms[1].guard.is_none());
+            }
+            other => panic!("expected match, got {other:?}"),
+        },
+        other => panic!("expected let, got {other:?}"),
+    }
+}

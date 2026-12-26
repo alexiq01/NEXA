@@ -186,6 +186,98 @@ fn main() -> i32 {
 `examples/guessing_game.nx` (لعبة تخمين برقم سرّي ثابت حسب الـseed)،
 `examples/word_count.nx` (عدّ أسطر وكلمات ملف).
 
+## جديد في v0.3
+
+- **دمج النصوص (interpolation):** `f"hello {name}"` — أي تعبير
+  داخل `{...}` يتحوّل لنص مثل ما يطبعه `print` (نصوص، أرقام،
+  `bool`، `char`). الأقواس الحرفية تنكتب `{{` و`}}`. بعده ماكو
+  تنسيق مثل `{x:.2}`.
+- **شرط بالـmatch (guard):** `Ok(v) if v > 100 => ...` — إذا الشرط
+  غلط يكمل للفرع اللي بعده. الفرع المشروط ما ينحسب بتغطية
+  الـmatch، والمتغيرات اللي يربطها لازم تكون أنواع تنسخ (أرقام
+  مثلاً، مو `String`).
+- **`?` لنشر الخطأ:** `strings::parse_int(text)?` يطلّع القيمة من
+  `Option`/`Result` أو يرجّع الخطأ فوراً من الدالة. الدالة لازم
+  ترجّع نفس النوع (`Option` ويه `Option`، و`Result` بنفس نوع
+  الخطأ) وإلا خطأ `NX0223`.
+- **مدى مخزّن:** `let r = 1..=4; for i in r` يمشي 1،2،3،4 —
+  الشمول جزء من النوع (`RangeInclusive` غير `Range`).
+- **`std::json`:** فحص وبناء وقراءة JSON (`validate`، `quote`،
+  `get_string`، `get_int`، `encode_object_str`...). ماكو نوع `Json`
+  متداخل بعد — التفاصيل بـ[stdlib.md](stdlib.md).
+- **`std::http`:** عميل HTTP بسيط (`http::get(host, port, path)`)
+  يرجّع `status` و`headers` و`body`. بس HTTP/1.0: ماكو TLS
+  (https ما يشتغل) ولا تحويلات (redirects).
+- **تلميحات إملاء:** إذا كتبت اسم غلط، المترجم يقترح الأقرب:
+  `did you mean count?`.
+
+```nexa
+module main;
+
+use std::json;
+use std::strings;
+
+fn total() -> Result<i64, String> {
+    let a = strings::parse_int(&"10");
+    let b = match a {
+        Some(v) => v,
+        None => {
+            return Err("bad number");
+        }
+    };
+    return Ok(b + 5);
+}
+
+fn add_one(text: &String) -> Option<i64> {
+    let value = strings::parse_int(text)?;
+    return Some(value + 1);
+}
+
+fn main() -> i32 {
+    let name = "NEXA";
+    let version: f64 = 0.3;
+    print(f"hello {name}, version {version}");
+    let r = 1..=4;
+    var sum: i64 = 0;
+    for i in r {
+        sum += i;
+    }
+    print(f"sum = {sum}");
+    match total() {
+        Ok(v) if v > 100 => print("big"),
+        Ok(v) => print(f"total = {v}"),
+        Err(e) => print(e),
+    }
+    let text = "{\"lang\": \"NEXA\", \"version\": 3}";
+    match json::get_string(&text, &"lang") {
+        Some(lang) => print(lang),
+        None => print("missing"),
+    }
+    match json::get_int(&text, &"version") {
+        Some(v) => print(v),
+        None => print("missing"),
+    }
+    print(json::is_valid(&text));
+    match add_one(&"41") {
+        Some(v) => print(v),
+        None => print("bad"),
+    }
+    return 0;
+}
+```
+
+يطلع (نفس النتيجة على الهدفين):
+
+```text
+hello NEXA, version 0.3
+sum = 10
+total = 15
+NEXA
+3
+true
+42
+```
+
 ## المهام والقنوات (tasks)
 
 `task fn` دالة تشتغل كمهمة، `spawn` يشغّلها، و`await` ينتظر نتيجتها.
@@ -268,7 +360,8 @@ nexa> double(x)
 كل خطأ عنده كود ثابت ومكان دقيق (ملف/سطر/عمود) وتلميح أحياناً:
 
 - `NX0107` نسيت فاصلة منقوطة `;` بنهاية الجملة.
-- `NX0201` اسم غير معرّف — راجع الإملاء أو عرّفه قبل الاستخدام.
+- `NX0201` اسم غير معرّف — راجع الإملاء (المترجم يقترح الأقرب
+  بـ`did you mean ...?`) أو عرّفه قبل الاستخدام.
 - `NX0204` نوع ما يطابق: أعلنت `i64` وأسندت `String` مثلاً.
 - `NX0301` استخدمت قيمة بعد ما انتقلت ملكيتها (moved) — مرّرها
   بالمرجع `&value` أو انسخها. النصوص والمتجهات تنتقل، الأرقام تنسخ.

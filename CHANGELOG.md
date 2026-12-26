@@ -6,6 +6,78 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- String interpolation: `f"text {expr} text"` on both targets.
+  Embedded expressions are full expressions (nested f-strings
+  included), evaluated left to right and formatted exactly as
+  `print` formats them. Printable types are `String`, `bool`,
+  `char`, `f32`/`f64`, integers up to 64 bits (including the full
+  `u64` range), and references to those; embedded `String` places
+  are borrowed, not moved. `{{`/`}}` are literal braces, a lone
+  `}` is `NX0007`, a non-printable value is `NX0226`, and there are
+  no format specifiers yet. `nexac fmt` formats f-strings.
+- Match guards: `pattern if cond => body` on both targets. The
+  guard is checked with the pattern bindings in scope, must be
+  `bool`, and a false guard falls through to the next arm. Guarded
+  arms never count toward exhaustiveness. Guard bindings must be
+  copy types (`NX0227`), because a failed guard must leave the
+  scrutinee intact for later arms.
+- Did-you-mean diagnostics: undefined names, fields, methods,
+  types, structs, enum variants and struct-literal fields suggest
+  the closest in-scope candidate by edit distance when one is
+  plausibly a typo (equally close candidates suggest nothing).
+- `std::json` (pure NEXA, both targets): `validate`/`is_valid`
+  with character positions in errors (nesting depth at most 128,
+  `\uXXXX` surrogate pairs checked), `quote`, `encode_bool`/
+  `encode_int`/`encode_float` (non-finite encodes as `null`),
+  `encode_array_i64`/`encode_array_str`, `encode_object_str`/
+  `encode_object_i64`, top-level object readers `get_string`/
+  `get_int`/`get_float`/`get_bool`/`has_key` (first key wins), and
+  `parse_string_array`/`parse_int_array`. There is no recursive
+  `Json` value type: native `Vector<T>` supports only
+  `i64`/`String` elements, so a tree type could not run on both
+  targets.
+- `std::http`: a blocking HTTP client (`get`, `post`, `request`)
+  over the TCP intrinsics, returning `Response { status, headers,
+  body }`. Honest limits: HTTP/1.0 with `Connection: close`, no
+  TLS, no redirects, no chunked decoding, no compression, no
+  built-in timeout (use a `resource` timeout contract).
+- `strings::parse_float` (strict grammar, overflow is `None`),
+  `strings::bool_to_string`, `strings::char_to_string`, and
+  `strings::uint_to_string` (full `u64` range), backed by four
+  intrinsics appended to the intrinsic table (bytecode format
+  unchanged, still v3; old bytecode runs unchanged).
+- `()` unit literal, and `Range<T>` / `RangeInclusive<T>` type
+  annotations. Examples: `examples/interpolation_guards.nx`,
+  `examples/stdlib/json.nx`. Arabic guide updated with the new
+  features (snippets verified on VM and native).
+
+### Fixed
+
+- `?` checking: previously `Result` `?` inside an `Option`
+  function (or vice versa), or with a mismatched error type,
+  type-checked and constructed the wrong enum on the error path.
+  It is now `NX0223` unless the function returns the same kind
+  with the identical error type. There is no implicit error
+  conversion.
+- Stored inclusive ranges: `let r = 1..=4; for i in r` iterated
+  `1, 2, 3` (the end was excluded) because inclusivity was not
+  part of the range type. `Range`/`RangeInclusive` are now
+  distinct types and stored ranges iterate like the literal.
+- A match arm that definitely returns (`{ return ...; }`) no
+  longer constrains the match result type, so
+  `match x { Ok(v) => v, Err(_) => { return None; } }` type-checks.
+
+### Known limitations
+
+- No closures/lambdas yet (named functions are values; captures
+  are not supported). F-string format specifiers, guard bindings
+  of non-copy types, and 128-bit integer interpolation are not
+  supported yet and fail with clear diagnostics.
+
 ## [0.2.0] - 2026-12-27
 
 ### Fixed

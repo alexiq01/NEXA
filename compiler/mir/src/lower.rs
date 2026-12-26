@@ -997,6 +997,26 @@ impl Builder<'_> {
             self.switch_to(arm_bb);
             self.scopes.push(Vec::new());
             self.bind_pattern(&arm.pattern, &scrut_place);
+            if let Some(guard) = &arm.guard {
+                // Guard bindings are copy types (NX0227), so binding
+                // them here does not consume the scrutinee: on guard
+                // failure control falls to the next arm with the
+                // scrutinee intact. Guard temporaries drop before
+                // the branch; the body re-binds the pattern.
+                let cond = self.lower_expr(guard, Mode::Read);
+                if !self.current_terminated() {
+                    let body_bb = self.new_block();
+                    self.exit_scope(arm.span);
+                    self.terminate(Terminator::SwitchInt {
+                        discr: cond,
+                        targets: vec![(1, body_bb)],
+                        otherwise: next_test,
+                    });
+                    self.switch_to(body_bb);
+                    self.scopes.push(Vec::new());
+                    self.bind_pattern(&arm.pattern, &scrut_place);
+                }
+            }
             let body_operand = self.lower_expr(&arm.body, Mode::Consume);
             // Assign the result before closing the arm scope: the body
             // operand may read a pattern binding that exit_scope marks
@@ -1189,8 +1209,8 @@ impl Builder<'_> {
         let mir_binding = self.local_map[&binding];
         let binding_ty = self.locals[mir_binding.0 as usize].ty.clone();
         match protocol {
-            IterProtocol::Range { .. } => {
-                self.lower_for_range(mir_binding, binding_ty, iterable, body, span)
+            IterProtocol::Range { inclusive } => {
+                self.lower_for_range(mir_binding, binding_ty, iterable, body, inclusive, span)
             }
             IterProtocol::Array | IterProtocol::Vector | IterProtocol::Str => {
                 self.lower_for_indexed(mir_binding, &binding_ty, protocol, iterable, body, span)
@@ -1209,6 +1229,7 @@ impl Builder<'_> {
         binding_ty: Ty,
         iterable: &HirExpr,
         body: &HirBlock,
+        inclusive: bool,
         span: Span,
     ) -> Operand {
         let (start_expr, end_expr, inclusive) = match &iterable.kind {
@@ -1261,7 +1282,7 @@ impl Builder<'_> {
                     Operand::Copy(end_place),
                     span,
                 );
-                return self.range_loop(binding, binding_ty, start, end, false, body, span);
+                return self.range_loop(binding, binding_ty, start, end, inclusive, body, span);
             }
         };
         let start_operand = self.lower_expr(&start_expr, Mode::Read);

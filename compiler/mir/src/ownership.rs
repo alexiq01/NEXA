@@ -68,7 +68,7 @@ fn is_copy_inner<S: std::hash::BuildHasher>(
         Ty::Str | Ty::TaskHandle(_) => false,
         Ty::Reference { mutable, .. } => !mutable,
         Ty::Tuple(items) => items.iter().all(|t| is_copy_inner(t, type_defs, visiting)),
-        Ty::Array { element, .. } | Ty::Range(element) => {
+        Ty::Array { element, .. } | Ty::Range { element, .. } => {
             is_copy_inner(element, type_defs, visiting)
         }
         Ty::Named { name, args } => match name.as_str() {
@@ -118,7 +118,7 @@ fn contains_reference(ty: &Ty) -> bool {
         Ty::Reference { .. } => true,
         Ty::Named { args, .. } => args.iter().any(contains_reference),
         Ty::Tuple(items) => items.iter().any(contains_reference),
-        Ty::Array { element, .. } | Ty::Range(element) | Ty::TaskHandle(element) => {
+        Ty::Array { element, .. } | Ty::Range { element, .. } | Ty::TaskHandle(element) => {
             contains_reference(element)
         }
         Ty::Fn { params, ret, .. } => {

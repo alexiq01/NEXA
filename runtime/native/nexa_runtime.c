@@ -1089,6 +1089,70 @@ char *nexa_float_to_string(double value) {
     return nexa_str_dup(buffer);
 }
 
+char *nexa_bool_to_string(int value) {
+    return nexa_str_dup(value ? "true" : "false");
+}
+
+char *nexa_uint_to_string(uint64_t value) {
+    char buffer[32];
+    snprintf(buffer, sizeof(buffer), "%llu", (unsigned long long)value);
+    return nexa_str_dup(buffer);
+}
+
+/* Strict float parse, same grammar as the VM: optional sign, digits
+ * with an optional fraction (or a leading .digits), optional
+ * exponent. No whitespace, inf/nan, hex, or underscores; overflow
+ * to infinity fails. */
+int nexa_str_parse_float(const char *text, double *out) {
+    if (!text || !*text) {
+        return 0;
+    }
+    const char *cursor = text;
+    if (*cursor == '+' || *cursor == '-') {
+        cursor++;
+    }
+    size_t int_digits = 0;
+    while (*cursor >= '0' && *cursor <= '9') {
+        cursor++;
+        int_digits++;
+    }
+    size_t frac_digits = 0;
+    if (*cursor == '.') {
+        cursor++;
+        while (*cursor >= '0' && *cursor <= '9') {
+            cursor++;
+            frac_digits++;
+        }
+    }
+    if (int_digits == 0 && frac_digits == 0) {
+        return 0;
+    }
+    if (*cursor == 'e' || *cursor == 'E') {
+        cursor++;
+        if (*cursor == '+' || *cursor == '-') {
+            cursor++;
+        }
+        size_t exp_digits = 0;
+        while (*cursor >= '0' && *cursor <= '9') {
+            cursor++;
+            exp_digits++;
+        }
+        if (exp_digits == 0) {
+            return 0;
+        }
+    }
+    if (*cursor != '\0') {
+        return 0;
+    }
+    char *end = NULL;
+    double value = strtod(text, &end);
+    if (end == text || *end != '\0' || value == HUGE_VAL || value == -HUGE_VAL) {
+        return 0;
+    }
+    *out = value;
+    return 1;
+}
+
 /* -- vectors ------------------------------------------------------- */
 
 typedef struct {

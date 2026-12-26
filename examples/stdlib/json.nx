@@ -1,0 +1,36 @@
+module main;
+
+// Standard library JSON: validate, read members, and encode.
+
+use std::collections;
+use std::core;
+use std::json;
+
+fn main() -> i32 {
+    let doc = "{\"name\": \"Daj\", \"age\": 30, \"admin\": true, \"tags\": [\"nexa\", \"json\"]}";
+    print(json::is_valid(&doc));
+    print(core::unwrap_or_str(json::get_string(&doc, &"name"), "?"));
+    print(core::unwrap_or_i64(json::get_int(&doc, &"age"), -1));
+    match json::get_bool(&doc, &"admin") {
+        Some(value) => print(value),
+        None => print("missing"),
+    }
+
+    var keys = collections::new_str();
+    collections::push_str(&mut keys, "lang");
+    collections::push_str(&mut keys, "version");
+    var values = collections::new_str();
+    collections::push_str(&mut values, "NEXA");
+    collections::push_str(&mut values, "0.3.0");
+    print(json::encode_object_str(&keys, &values));
+
+    match json::parse_int_array(&"[1, 2, 3]") {
+        Some(numbers) => print(collections::sum_i64(&numbers)),
+        None => print("not an int array"),
+    }
+    match json::validate(&"{\"broken\": }") {
+        Ok(_) => print("valid"),
+        Err(message) => print(message),
+    }
+    return 0;
+}

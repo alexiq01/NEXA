@@ -170,6 +170,9 @@ const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
     declare ptr @nexa_int_to_string(i64)\n\
     declare ptr @nexa_float_to_string(double)\n\
     declare ptr @nexa_char_to_string(i32)\n\
+    declare ptr @nexa_bool_to_string(i32)\n\
+    declare ptr @nexa_uint_to_string(i64)\n\
+    declare i32 @nexa_str_parse_float(ptr, ptr)\n\
     declare ptr @nexa_str_split(ptr, ptr)\n\
     declare ptr @nexa_vec_new()\n\
     declare void @nexa_vec_push_i64(ptr, i64)\n\
@@ -248,7 +251,7 @@ fn ty_contains_vector(ty: &Ty) -> bool {
         Ty::Reference { inner, .. }
         | Ty::Pointer { inner, .. }
         | Ty::Array { element: inner, .. }
-        | Ty::Range(inner)
+        | Ty::Range { element: inner, .. }
         | Ty::TaskHandle(inner) => ty_contains_vector(inner),
         Ty::Tuple(items) => items.iter().any(ty_contains_vector),
         Ty::Fn { params, ret, .. } | Ty::FnPointer { params, ret, .. } => {
@@ -1221,7 +1224,7 @@ impl<'a> Emitter<'a> {
                 }
                 (offset.div_ceil(align) * align, align)
             }
-            Ty::Range(inner) => {
+            Ty::Range { element: inner, .. } => {
                 let (size, align) = self.layout_inner(inner, visiting)?;
                 let total = (size.div_ceil(align) * align) + size;
                 (total.div_ceil(align) * align, align)
@@ -1563,7 +1566,7 @@ impl<'a> Emitter<'a> {
             Ty::Array { element, len } => {
                 format!("[{} x {}]", len.unwrap_or(0), self.llvm_ty(element))
             }
-            Ty::Range(inner) => {
+            Ty::Range { element: inner, .. } => {
                 let inner = self.llvm_ty(inner);
                 format!("{{ {inner}, {inner} }}")
             }
@@ -2211,7 +2214,7 @@ impl<'a> Emitter<'a> {
         }
         if matches!(
             lhs_ty,
-            Ty::Named { .. } | Ty::Tuple(_) | Ty::Array { .. } | Ty::Range(_)
+            Ty::Named { .. } | Ty::Tuple(_) | Ty::Array { .. } | Ty::Range { .. }
         ) && !matches!(
             &lhs_ty,
             Ty::Named { name, .. } if name == "Channel"
@@ -3246,6 +3249,36 @@ impl<'a> Emitter<'a> {
                 self.line(format!("  {out} = call ptr @{runtime}(i64 {value})"));
                 self.store_place(destination, &out);
             }
+            "__nexa_bool_to_string" => {
+                let value = args
+                    .first()
+                    .map_or_else(|| "0".to_owned(), |arg| self.operand(arg));
+                let wide = self.fresh();
+                self.line(format!("  {wide} = zext i8 {value} to i32"));
+                let out = self.fresh();
+                self.line(format!(
+                    "  {out} = call ptr @nexa_bool_to_string(i32 {wide})"
+                ));
+                self.store_place(destination, &out);
+            }
+            "__nexa_char_to_string" => {
+                let value = args
+                    .first()
+                    .map_or_else(|| "0".to_owned(), |arg| self.operand(arg));
+                let out = self.fresh();
+                self.line(format!(
+                    "  {out} = call ptr @nexa_char_to_string(i32 {value})"
+                ));
+                self.store_place(destination, &out);
+            }
+            "__nexa_uint_to_string" => {
+                let value = i64_arg(self, 0);
+                let out = self.fresh();
+                self.line(format!(
+                    "  {out} = call ptr @nexa_uint_to_string(i64 {value})"
+                ));
+                self.store_place(destination, &out);
+            }
             "__nexa_float_to_string" => {
                 let value = args
                     .first()
@@ -3434,6 +3467,30 @@ impl<'a> Emitter<'a> {
                     &tag,
                     0,
                     &[(Ty::Int(nexa_semantic::IntTy::I64), payload)],
+                );
+                self.store_place(destination, &value);
+            }
+            // Option<f64>
+            "__nexa_str_parse_float" => {
+                let text = ptr_arg(self, 0);
+                let slot = self.fresh();
+                self.line(format!("  {slot} = alloca double, align 8"));
+                self.line(format!("  store double 0.0, ptr {slot}"));
+                let ok = self.fresh();
+                self.line(format!(
+                    "  {ok} = call i32 @nexa_str_parse_float(ptr {text}, ptr {slot})"
+                ));
+                let payload = self.fresh();
+                self.line(format!("  {payload} = load double, ptr {slot}"));
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne i32 {ok}, 0"));
+                let tag = self.fresh();
+                self.line(format!("  {tag} = select i1 {cmp}, i64 0, i64 1"));
+                let value = self.build_enum(
+                    &destination.ty.clone(),
+                    &tag,
+                    0,
+                    &[(Ty::Float(nexa_semantic::FloatTy::F64), payload)],
                 );
                 self.store_place(destination, &value);
             }

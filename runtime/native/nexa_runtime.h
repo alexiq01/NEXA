@@ -97,6 +97,9 @@ int nexa_str_parse_int(const char *text, int64_t *out);
 char *nexa_int_to_string(int64_t value);
 char *nexa_float_to_string(double value);
 char *nexa_char_to_string(int32_t codepoint);
+char *nexa_bool_to_string(int value);
+char *nexa_uint_to_string(uint64_t value);
+int nexa_str_parse_float(const char *text, double *out);
 void *nexa_str_split(const char *text, const char *separator);
 
 void *nexa_vec_new(void);

@@ -165,6 +165,8 @@ pub const STDLIB_MODULES: &[(&str, &str)] = &[
     ("time", include_str!("../../../std/time.nx")),
     ("concurrency", include_str!("../../../std/concurrency.nx")),
     ("networking", include_str!("../../../std/networking.nx")),
+    ("json", include_str!("../../../std/json.nx")),
+    ("http", include_str!("../../../std/http.nx")),
 ];
 
 /// Names of the standard-library modules (`std::<name>`).
@@ -1606,6 +1608,9 @@ impl Rewriter<'_> {
         for binding in bindings {
             self.bind(&binding);
         }
+        if let Some(guard) = &mut arm.guard {
+            self.rewrite_expr(guard);
+        }
         match &mut arm.body {
             MatchBody::Expr(expr) => self.rewrite_expr(expr),
             MatchBody::Block(block) => self.rewrite_block(block),
@@ -1619,8 +1624,16 @@ impl Rewriter<'_> {
             | ExprKind::FloatLiteral(_)
             | ExprKind::StringLiteral(_)
             | ExprKind::CharLiteral(_)
-            | ExprKind::BoolLiteral(_) => {}
+            | ExprKind::BoolLiteral(_)
+            | ExprKind::UnitLiteral => {}
             ExprKind::Path(path) => self.rewrite_path(path, true),
+            ExprKind::InterpolatedString(parts) => {
+                for part in parts {
+                    if let nexa_parser::ast::InterpPart::Expr(embedded) = part {
+                        self.rewrite_expr(embedded);
+                    }
+                }
+            }
             ExprKind::Array(elements) => {
                 for element in elements {
                     self.rewrite_expr(element);
@@ -1814,8 +1827,16 @@ fn shift_expr(expr: &mut Expr, base: u32) {
         | ExprKind::FloatLiteral(_)
         | ExprKind::StringLiteral(_)
         | ExprKind::CharLiteral(_)
-        | ExprKind::BoolLiteral(_) => {}
+        | ExprKind::BoolLiteral(_)
+        | ExprKind::UnitLiteral => {}
         ExprKind::Path(path) => shift_path(path, base),
+        ExprKind::InterpolatedString(parts) => {
+            for part in parts {
+                if let nexa_parser::ast::InterpPart::Expr(embedded) = part {
+                    shift_expr(embedded, base);
+                }
+            }
+        }
         ExprKind::Array(elements) => {
             for element in elements {
                 shift_expr(element, base);
@@ -1869,6 +1890,9 @@ fn shift_expr(expr: &mut Expr, base: u32) {
             shift_expr(scrutinee, base);
             for arm in arms {
                 shift_pattern(&mut arm.pattern, base);
+                if let Some(guard) = &mut arm.guard {
+                    shift_expr(guard, base);
+                }
                 match &mut arm.body {
                     MatchBody::Expr(body) => shift_expr(body, base),
                     MatchBody::Block(block) => shift_block(block, base),

@@ -43,6 +43,7 @@ pub enum IntrinsicTy {
     RefMutVecI64,
     RefMutVecStr,
     OptionI64,
+    OptionF64,
     ResultStrStr,
     ResultUnitStr,
     ResultI64Str,
@@ -78,6 +79,7 @@ impl IntrinsicTy {
             Self::RefMutVecI64 => reference(true, Self::VecI64.to_ty()),
             Self::RefMutVecStr => reference(true, Self::VecStr.to_ty()),
             Self::OptionI64 => named("Option", vec![Ty::Int(IntTy::I64)]),
+            Self::OptionF64 => named("Option", vec![Ty::Float(FloatTy::F64)]),
             Self::ResultStrStr => named("Result", vec![Ty::Str, Ty::Str]),
             Self::ResultUnitStr => named("Result", vec![Ty::Unit, Ty::Str]),
             Self::ResultI64Str => named("Result", vec![Ty::Int(IntTy::I64), Ty::Str]),
@@ -94,8 +96,8 @@ pub struct Intrinsic {
 }
 
 use IntrinsicTy::{
-    Bool, OptionI64, RefMutVecI64, RefMutVecStr, RefStr, RefVecI64, RefVecStr, ResultI64Str,
-    ResultStrStr, ResultUnitStr, Str, Unit, VecI64, VecStr, F64, I64,
+    Bool, Char, OptionF64, OptionI64, RefMutVecI64, RefMutVecStr, RefStr, RefVecI64, RefVecStr,
+    ResultI64Str, ResultStrStr, ResultUnitStr, Str, Unit, VecI64, VecStr, F64, I64,
 };
 
 const fn intrinsic(
@@ -178,6 +180,13 @@ pub static INTRINSICS: &[Intrinsic] = &[
     // `sleep_ms`/`yield_now` can call the builtin without recursing.
     intrinsic("__nexa_sleep_ms", &[I64], Unit),
     intrinsic("__nexa_yield_now", &[], Unit),
+    // Appended in v0.3.0 for f-string interpolation and
+    // `strings::parse_float`. `uint_to_string` takes the u64 bit
+    // pattern in an i64 slot; `bool_to_string` yields "true"/"false".
+    intrinsic("__nexa_bool_to_string", &[Bool], Str),
+    intrinsic("__nexa_char_to_string", &[Char], Str),
+    intrinsic("__nexa_uint_to_string", &[I64], Str),
+    intrinsic("__nexa_str_parse_float", &[RefStr], OptionF64),
 ];
 
 /// Look an intrinsic up by its reserved name.

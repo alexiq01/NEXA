@@ -1,0 +1,116 @@
+module http;
+
+// A small blocking HTTP client over the TCP intrinsics.
+//
+// Honest limits: this speaks HTTP/1.0 with `Connection: close` and
+// reads the response until the server closes. There is no TLS
+// (https URLs do not work), no redirect following, no chunked
+// transfer decoding (HTTP/1.0 servers do not chunk), no compression,
+// and no timeout of its own — wrap the call in a `resource` timeout
+// contract if the peer might hang. Every operation blocks the
+// calling task; on the VM it blocks the whole VM during host IO,
+// like `std::networking`. Request bodies are measured in chars, so
+// send ASCII bodies (JSON text is fine) until byte-length strings
+// exist. Response bodies are decoded as UTF-8 lossily and truncated
+// at an embedded NUL on the native target, like all networking.
+
+pub struct Response {
+    pub status: i64,
+    pub headers: String,
+    pub body: String,
+}
+
+// Index of `needle` in `text` (char index), or -1.
+fn index_of(text: &String, needle: &String) -> i64 {
+    let text_len = __nexa_str_len(text);
+    let needle_len = __nexa_str_len(needle);
+    if needle_len == 0 {
+        return 0;
+    }
+    var i: i64 = 0;
+    while i + needle_len <= text_len {
+        if __nexa_str_substr(text, i, needle_len) == *needle {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn parse_response(raw: &String) -> Result<Response, String> {
+    let header_end = index_of(raw, &"\r\n\r\n");
+    if header_end < 0 {
+        return Err("malformed HTTP response: no header terminator");
+    }
+    let headers = __nexa_str_substr(raw, 0, header_end);
+    let body_start = header_end + 4;
+    let body = __nexa_str_substr(raw, body_start, __nexa_str_len(raw) - body_start);
+    // Status line: `HTTP/1.x NNN ...`.
+    if !__nexa_str_starts_with(&headers, &"HTTP/") {
+        return Err("malformed HTTP response: bad status line");
+    }
+    let first_space = index_of(&headers, &" ");
+    if first_space < 0 {
+        return Err("malformed HTTP response: bad status line");
+    }
+    let code_text = __nexa_str_substr(&headers, first_space + 1, 3);
+    let status = match __nexa_str_parse_int(&code_text) {
+        Some(code) => code,
+        None => {
+            return Err("malformed HTTP response: bad status code");
+        }
+    };
+    return Ok(Response { status: status, headers: headers, body: body });
+}
+
+// Send one request and read the whole response. `path` must start
+// with `/`. `body` may be "" for a bodyless request; when non-empty
+// it is sent with `Content-Type: content_type` (or text/plain when
+// `content_type` is "").
+pub fn request(method: &String, host: &String, port: i64, path: &String, body: &String, content_type: &String) -> Result<Response, String> {
+    if !__nexa_str_starts_with(path, &"/") {
+        return Err("HTTP path must start with '/'");
+    }
+    let handle = __nexa_tcp_connect(host, port)?;
+    var text = f"{method} {path} HTTP/1.0\r\nHost: {host}:{port}\r\nAccept-Encoding: identity\r\nConnection: close\r\n";
+    if __nexa_str_len(body) > 0 {
+        var kind = __nexa_str_concat(content_type, &"");
+        if __nexa_str_len(&kind) == 0 {
+            kind = "text/plain";
+        }
+        text = __nexa_str_concat(&text, &f"Content-Type: {kind}\r\nContent-Length: {__nexa_str_len(body)}\r\n");
+    }
+    text = __nexa_str_concat(&text, &"\r\n");
+    text = __nexa_str_concat(&text, body);
+    match __nexa_tcp_send(handle, &text) {
+        Ok(_) => {}
+        Err(message) => {
+            __nexa_tcp_close(handle);
+            return Err(message);
+        }
+    }
+    var raw: String = "";
+    while true {
+        let chunk = match __nexa_tcp_recv(handle, 8192) {
+            Ok(data) => data,
+            Err(message) => {
+                __nexa_tcp_close(handle);
+                return Err(message);
+            }
+        };
+        if __nexa_str_len(&chunk) == 0 {
+            break;
+        }
+        raw = __nexa_str_concat(&raw, &chunk);
+    }
+    __nexa_tcp_close(handle);
+    return parse_response(&raw);
+}
+
+pub fn get(host: &String, port: i64, path: &String) -> Result<Response, String> {
+    return request(&"GET", host, port, path, &"", &"");
+}
+
+pub fn post(host: &String, port: i64, path: &String, body: &String, content_type: &String) -> Result<Response, String> {
+    return request(&"POST", host, port, path, body, content_type);
+}

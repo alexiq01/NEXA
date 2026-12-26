@@ -10,6 +10,9 @@
 //! - Compound assignment `x += e` becomes `x = x + e` with the target
 //!   represented once as a [`Place`], so MIR evaluates indices once.
 //! - `expr?` becomes a `match` whose error arm returns early.
+//! - `f"text {expr}"` becomes `__nexa_str_concat` calls over the
+//!   per-type `*_to_string` intrinsics (embedded `String` places are
+//!   borrowed, not moved).
 //! - `else if` chains are nested `if` expressions.
 //! - Literals become typed [`Constant`]s.
 //! - Method calls become ordinary calls to `Type::method` with the
@@ -22,7 +25,7 @@
 
 use nexa_parser::ast::{
     AssignOp, BinaryOp, Block as AstBlock, Expr as AstExpr, ExprKind as AstExprKind, FnDecl,
-    GenericKind, ItemKind as AstItemKind, MatchBody, Path, Pattern as AstPattern,
+    GenericKind, InterpPart, ItemKind as AstItemKind, MatchBody, Path, Pattern as AstPattern,
     PatternKind as AstPatternKind, Program as AstProgram, StmtKind as AstStmtKind, Type as AstType,
     TypeKind as AstTypeKind, UnaryOp,
 };
@@ -352,6 +355,7 @@ pub enum ExprKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm {
     pub pattern: Pattern,
+    pub guard: Option<Expr>,
     pub body: Expr,
     pub span: Span,
 }
@@ -790,8 +794,12 @@ impl Lowerer<'_> {
             }),
             AstExprKind::FloatLiteral(raw) => ExprKind::Const(Constant::Float(parse_float(raw))),
             AstExprKind::StringLiteral(value) => ExprKind::Const(Constant::String(value.clone())),
+            AstExprKind::InterpolatedString(parts) => {
+                return self.lower_interpolated(parts, span);
+            }
             AstExprKind::CharLiteral(c) => ExprKind::Const(Constant::Char(*c)),
             AstExprKind::BoolLiteral(b) => ExprKind::Const(Constant::Bool(*b)),
+            AstExprKind::UnitLiteral => ExprKind::Const(Constant::Unit),
             AstExprKind::Path(path) => return self.lower_path(path, ty, span),
             AstExprKind::Array(items) => ExprKind::Aggregate {
                 kind: AggregateKind::Array,
@@ -905,6 +913,7 @@ impl Lowerer<'_> {
                     .map(|arm| {
                         self.scopes.push(HashMap::new());
                         let pattern = self.lower_pattern(&arm.pattern, &scrut_ty);
+                        let guard = arm.guard.as_ref().map(|g| self.lower_expr(g));
                         let body = match &arm.body {
                             MatchBody::Expr(e) => self.lower_expr(e),
                             MatchBody::Block(b) => {
@@ -919,6 +928,7 @@ impl Lowerer<'_> {
                         self.scopes.pop();
                         MatchArm {
                             pattern,
+                            guard,
                             body,
                             span: arm.span,
                         }
@@ -1167,6 +1177,141 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Desugar `f"text {expr} ..."` to a left fold of
+    /// `__nexa_str_concat` over literal text and per-type
+    /// `*_to_string` intrinsic calls. Embedded expressions evaluate
+    /// left to right; embedded `String` places are borrowed (the
+    /// variable stays usable), other values are copied/formatted.
+    fn lower_interpolated(&mut self, parts: &[InterpPart], span: Span) -> Expr {
+        let mut acc: Option<Expr> = None;
+        for part in parts {
+            let piece = match part {
+                InterpPart::Text(text) => {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    Expr {
+                        kind: ExprKind::Const(Constant::String(text.clone())),
+                        ty: Ty::Str,
+                        span,
+                    }
+                }
+                InterpPart::Expr(embedded) => {
+                    let value = self.lower_expr(embedded);
+                    Self::format_value(value)
+                }
+            };
+            acc = Some(match acc {
+                None => piece,
+                Some(left) => Expr {
+                    kind: ExprKind::Call {
+                        callee: Callee::Builtin("__nexa_str_concat".to_owned()),
+                        args: vec![borrow_receiver(left), borrow_receiver(piece)],
+                    },
+                    ty: Ty::Str,
+                    span,
+                },
+            });
+        }
+        acc.unwrap_or(Expr {
+            kind: ExprKind::Const(Constant::String(String::new())),
+            ty: Ty::Str,
+            span,
+        })
+    }
+
+    /// Format one embedded interpolation value as an owned `String`.
+    fn format_value(value: Expr) -> Expr {
+        let span = value.span;
+        // References: `&String` is copied (concat with ""); `&scalar`
+        // dereferences (a copy) and formats the pointee.
+        if let Ty::Reference { inner, .. } = &value.ty {
+            if **inner == Ty::Str {
+                let empty = Expr {
+                    kind: ExprKind::Const(Constant::String(String::new())),
+                    ty: Ty::Str,
+                    span,
+                };
+                return Expr {
+                    kind: ExprKind::Call {
+                        callee: Callee::Builtin("__nexa_str_concat".to_owned()),
+                        args: vec![value, borrow_receiver(empty)],
+                    },
+                    ty: Ty::Str,
+                    span,
+                };
+            }
+            let inner = (**inner).clone();
+            let derefed = Expr {
+                kind: ExprKind::Unary {
+                    op: UnaryOp::Deref,
+                    operand: Box::new(value),
+                },
+                ty: inner,
+                span,
+            };
+            return Self::format_value(derefed);
+        }
+        let call = |name: &str, arg: Expr| Expr {
+            kind: ExprKind::Call {
+                callee: Callee::Builtin(name.to_owned()),
+                args: vec![arg],
+            },
+            ty: Ty::Str,
+            span,
+        };
+        match &value.ty {
+            Ty::Str => value,
+            Ty::Bool => call("__nexa_bool_to_string", value),
+            Ty::Char => call("__nexa_char_to_string", value),
+            Ty::Int(int) => {
+                let signed = int.is_signed();
+                let arg = if *int == nexa_semantic::IntTy::I64 {
+                    value
+                } else {
+                    Expr {
+                        kind: ExprKind::Cast {
+                            value: Box::new(value),
+                            to: Ty::Int(nexa_semantic::IntTy::I64),
+                        },
+                        ty: Ty::Int(nexa_semantic::IntTy::I64),
+                        span,
+                    }
+                };
+                call(
+                    if signed {
+                        "__nexa_int_to_string"
+                    } else {
+                        "__nexa_uint_to_string"
+                    },
+                    arg,
+                )
+            }
+            Ty::Float(float) => {
+                let arg = if *float == nexa_semantic::FloatTy::F64 {
+                    value
+                } else {
+                    Expr {
+                        kind: ExprKind::Cast {
+                            value: Box::new(value),
+                            to: Ty::Float(nexa_semantic::FloatTy::F64),
+                        },
+                        ty: Ty::Float(nexa_semantic::FloatTy::F64),
+                        span,
+                    }
+                };
+                call("__nexa_float_to_string", arg)
+            }
+            // Semantic analysis rejects non-printable types (NX0226);
+            // keep HIR total on error programs.
+            _ => Expr {
+                kind: ExprKind::Const(Constant::String(String::new())),
+                ty: Ty::Str,
+                span,
+            },
+        }
+    }
+
     /// Desugar `inner?` to a match with an early-return error arm.
     #[allow(clippy::too_many_lines)]
     fn lower_try(&mut self, inner: &AstExpr, ty: Ty, span: Span) -> Expr {
@@ -1192,6 +1337,7 @@ impl Lowerer<'_> {
         };
         let ok_local = self.new_local("$try", ty.clone(), false, LocalKind::Synthetic, span);
         let ok_arm = MatchArm {
+            guard: None,
             pattern: Pattern {
                 kind: PatternKind::Variant {
                     enum_name: enum_name.clone(),
@@ -1294,6 +1440,7 @@ impl Lowerer<'_> {
             )
         };
         let err_arm = MatchArm {
+            guard: None,
             pattern: err_pattern,
             body: Expr {
                 kind: ExprKind::Return(Box::new(err_value)),
@@ -1935,7 +2082,7 @@ fn expr_to_place(expr: &Expr) -> Option<Place> {
 
 fn iter_protocol(iterable_ty: &Ty) -> (IterProtocol, Ty) {
     match deref_ty(iterable_ty) {
-        Ty::Range(inner) => (IterProtocol::Range { inclusive: false }, *inner),
+        Ty::Range { element, inclusive } => (IterProtocol::Range { inclusive }, *element),
         Ty::Array { element, .. } => (IterProtocol::Array, *element),
         Ty::Named { name, args } if name == "Vector" => (
             IterProtocol::Vector,

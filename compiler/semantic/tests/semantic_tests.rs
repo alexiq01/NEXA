@@ -422,3 +422,143 @@ fn imports_resolve_to_unknown_without_error() {
          fn f(file: File) { print(file); }",
     );
 }
+
+#[test]
+fn interpolated_strings_type_check() {
+    clean(
+        "module m;\n\
+         fn f(name: &String, n: i32, big: u64, ok: bool) -> String {\n\
+             return f\"{name} {n} {big} {ok} {3.5} {'x'} {{}}\";\n\
+         }",
+    );
+    // Aggregates and 128-bit integers are not printable.
+    has(
+        "module m; struct P { pub x: i64 } fn f(p: P) -> String { return f\"{p}\"; }",
+        "NX0226",
+    );
+    has(
+        "module m; fn f(v: i128) -> String { return f\"{v}\"; }",
+        "NX0226",
+    );
+    has(
+        "module m; fn f(v: Vector<i64>) -> String { return f\"{v}\"; }",
+        "NX0226",
+    );
+}
+
+#[test]
+fn try_requires_matching_enum_and_error_type() {
+    // Result `?` inside an Option function (and vice versa) would
+    // construct the wrong enum on the error path.
+    has(
+        "module m;\n\
+         fn f() -> Option<i64> { let r: Result<i64, String> = Ok(1); let v = r?; return Some(v); }",
+        "NX0223",
+    );
+    has(
+        "module m;\n\
+         fn f() -> Result<i64, String> { let o: Option<i64> = Some(1); let v = o?; return Ok(v); }",
+        "NX0223",
+    );
+    // Error types must match exactly; there is no conversion.
+    has(
+        "module m;\n\
+         fn f() -> Result<i64, i64> { let r: Result<i64, String> = Ok(1); let v = r?; return Ok(v); }",
+        "NX0223",
+    );
+    clean(
+        "module m;\n\
+         fn f() -> Result<i64, String> { let r: Result<i64, String> = Ok(1); let v = r?; return Ok(v); }",
+    );
+}
+
+#[test]
+fn match_guards() {
+    clean(
+        "module m;\n\
+         fn f(v: Option<i64>) -> i64 {\n\
+             match v {\n\
+                 Some(x) if x > 10 => 2,\n\
+                 Some(x) => x,\n\
+                 None => 0,\n\
+             }\n\
+         }",
+    );
+    // A guarded arm does not count toward exhaustiveness.
+    has(
+        "module m;\n\
+         fn f(v: Option<i64>) -> i64 {\n\
+             match v { Some(x) if x > 10 => 2, None => 0 }\n\
+         }",
+        "NX0220",
+    );
+    // Guard must be bool.
+    has(
+        "module m; fn f(v: i64) -> i64 { match v { x if x => 1, _ => 0 } }",
+        "NX0209",
+    );
+    // Guard bindings must be copy types.
+    has(
+        "module m;\n\
+         fn f(v: Option<String>) -> i64 {\n\
+             match v { Some(s) if true => 1, Some(_) => 2, None => 0 }\n\
+         }",
+        "NX0227",
+    );
+}
+
+#[test]
+fn did_you_mean_suggestions() {
+    let file = SourceFile::new(
+        "test.nx",
+        "module m;\n\
+         struct Point { pub width: i64, pub height: i64 }\n\
+         fn f() -> i64 {\n\
+             let count = 1;\n\
+             let p = Point { width: 2, height: 3 };\n\
+             return cuont + p.widht;\n\
+         }",
+    );
+    let result = check_source(&file);
+    let helps: Vec<String> = result
+        .diagnostics
+        .iter()
+        .filter_map(|d| d.help.clone())
+        .collect();
+    assert!(
+        helps.iter().any(|h| h == "did you mean `count`?"),
+        "{helps:?}"
+    );
+    assert!(
+        helps.iter().any(|h| h == "did you mean `width`?"),
+        "{helps:?}"
+    );
+    // A far-off name gets the generic help, not a guess.
+    let file = SourceFile::new("test.nx", "module m; fn f() { print(zzzzzz); }");
+    let result = check_source(&file);
+    assert!(
+        result.diagnostics.iter().all(|d| !d
+            .help
+            .as_deref()
+            .unwrap_or("")
+            .contains("did you mean")),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn range_types_and_unit_literal() {
+    clean(
+        "module m;\n\
+         fn f() -> i64 {\n\
+             let r: RangeInclusive<i64> = 1..=3;\n\
+             var total = 0;\n\
+             for i in r { total += i; }\n\
+             let u: Unit = ();\n\
+             return total;\n\
+         }",
+    );
+    // Inclusive and exclusive ranges are different types.
+    has("module m; fn f() { let r: Range<i64> = 1..=3; }", "NX0204");
+}

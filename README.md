@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" alt="NEXA logo" width="420"></p>
+
 # NEXA
 
 **Next-generation Execution Architecture** — a new systems programming
@@ -74,23 +76,24 @@ ABI classification lands.
 
 ## Status
 
-NEXA **v0.2.0** (2026-12-27) is the current release; v0.1.0
+NEXA **v0.3.0** (2026-12-27) is the current release; v0.1.0
 (2026-12-26) was the first, with all ten milestones below
-implemented and tested. v0.2.0 adds native memory freeing at
-scope exit/drop, generics monomorphization on both targets, the
-Windows native runtime shim, stdlib additions (`strings::replace`,
-`collections::sort_str`/`reverse_str`, `math::min_*`/`max_*`/
-`pow_i64`, generic `core::is_some`/`is_none`/`unwrap_or`),
-calculator / guessing-game / word-count examples, REPL multi-line
-improvements, an Arabic quickstart
-([docs/guide-ar.md](docs/guide-ar.md)), Android/Termux release
-assets, and a VM/native parity fix making string/reference
-equality content-based on both targets. See `CHANGELOG.md` and
-[docs/release-notes-v0.2.0.md](docs/release-notes-v0.2.0.md). It is
-still a young language, and nothing is advertised before it works
-and is tested.
+implemented and tested, and v0.2.0 (2026-12-27) added native
+memory freeing, generics monomorphization and the Windows runtime
+shim. v0.3.0 adds f-string interpolation (`f"hi {name}"`), match
+guards (`Some(x) if x > 10 => ...`), stricter `?` checking (the
+function must return the same `Option`/`Result` kind, with the
+same error type), stored inclusive ranges that iterate correctly
+(`let r = 1..=4; for i in r`), did-you-mean diagnostics,
+`std::json` (validate/encode/read members, pure NEXA), a blocking
+`std::http` client (HTTP/1.0, no TLS), and
+`strings::parse_float`/`bool_to_string`/`char_to_string`/
+`uint_to_string`. See `CHANGELOG.md` and
+[docs/release-notes-v0.3.0.md](docs/release-notes-v0.3.0.md).
+It is still a young language, and nothing is advertised before it
+works and is tested.
 
-### Known limitations (v0.2.0)
+### Known limitations (v0.3.0)
 
 - Native memory is freed at scope exit/drop (strings, vectors,
   nested aggregates, queued channel elements, un-awaited task
@@ -123,6 +126,17 @@ and is tested.
 - The VM target refuses native FFI (`NX0401`) by design. Native
   cancellation is cooperative and native deadlock is not detected
   (a `timeout` contract is the hard bound).
+- No closures/lambdas yet: pass named functions (function values
+  and `fn` pointers exist, captures do not). Match guards may only
+  bind copy types (`NX0227`), because a failed guard must leave the
+  scrutinee intact for later arms. F-string interpolation formats
+  `String`/`bool`/`char`/floats/integers up to 64 bits (`NX0226`
+  otherwise; no format specifiers like `{x:.2}` yet).
+- `std::json` has no recursive `Json` value type (native
+  `Vector<T>` limits make one impossible on both targets today);
+  it validates, encodes, and reads top-level object members.
+  `std::http` is HTTP/1.0 only: no TLS, redirects, chunked
+  decoding, or compression.
 
 | Milestone | Component | Status |
 |---|---|---|
@@ -150,16 +164,23 @@ and is tested.
 - `resource` contracts validated by the compiler and enforced by the
   runtime (timeout both targets; memory via VM heap accounting /
   Linux `setrlimit` / Windows job object; `cpu` declared-not-pinned)
-- Errors as values (`Option`/`Result`), no exceptions by default
+- Errors as values (`Option`/`Result`) with `?` propagation, no
+  exceptions by default
+- String interpolation `f"text {expr}"` (`{{`/`}}` for literal
+  braces), match guards `pattern if cond =>`, `for` over ranges
+  (`0..n`, `0..=n`, also stored in variables), arrays,
+  `Vector<T>` and `String` chars
 - Native FFI: call C directly, C++ and Rust through a C ABI bridge,
   with checked ownership annotations (`extern "C"`, `#[repr(C)]`,
   `#[ffi(owned, release = "...")]`) — see
   [specs/ffi-spec.md](specs/ffi-spec.md)
-- Diagnostics with file, line, column, stable error codes and source context
+- Diagnostics with file, line, column, stable error codes, source
+  context, and did-you-mean suggestions for mistyped names/fields
 - Multi-module programs (`use std::strings;`, sibling files, package
   roots) and a standard library written in NEXA — `core`, `strings`,
   `collections`, `io`, `filesystem`, `math`, `time`, `concurrency`,
-  `networking` (blocking TCP) — running on both targets; see
+  `networking` (blocking TCP), `json`, `http` (blocking HTTP/1.0
+  client) — running on both targets; see
   [docs/stdlib.md](docs/stdlib.md) and `examples/stdlib/`
 
 See [specs/language-spec-v1.md](specs/language-spec-v1.md) and
@@ -243,3 +264,16 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Commits follow
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
+
+## NEXA Studio (IDE)
+
+Write and run NEXA in the browser or on your phone: **NEXA Studio**
+([`studio/`](studio/)) is a VSCode-like IDE with Monaco editing, NEXA
+syntax highlighting and completion, multi-file projects saved locally,
+an examples gallery, Arabic UI toggle, and **real execution** — the
+NEXA compiler and VM compiled to WebAssembly run your program in the
+page (filesystem/networking are stubbed with clear errors in the
+browser). See [docs/studio.md](docs/studio.md). Build the WASM engine
+with `bash studio/build-wasm.sh`; deploy `studio/` as a static site
+(e.g. Vercel).
+

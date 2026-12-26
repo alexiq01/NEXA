@@ -80,6 +80,10 @@ Conventions:
 | `repeat(&String, count) -> String` | |
 | `join(&Vector<String>, &String) -> String` | |
 | `replace(&String, &String, &String) -> String` | replace every non-overlapping occurrence, left to right; empty `from` returns a copy |
+| `parse_float(&String) -> Option<f64>` | strict: optional sign, digits/fraction/exponent, no whitespace/`inf`/`nan`/hex; overflow is `None` |
+| `bool_to_string(bool) -> String` | `"true"` / `"false"` |
+| `char_to_string(char) -> String` | one-char string |
+| `uint_to_string(u64) -> String` | full `u64` range |
 
 Native limit: strings are NUL-terminated heap strings, so an
 embedded NUL byte truncates native string operations (the VM
@@ -173,3 +177,48 @@ Blocking semantics: natively the calling OS thread blocks; on the
 VM the whole VM blocks during host IO and the cooperative scheduler
 cannot preempt it. Received bytes are decoded as UTF-8 lossily (VM)
 and truncated at an embedded NUL (native).
+
+## std::json
+
+Pure NEXA (no new intrinsics beyond the string/vector ones), both
+targets. There is no recursive `Json` value type — native
+`Vector<T>` supports only `i64`/`String` elements, so a tree type
+could not run on both targets — instead:
+
+| Function | Meaning |
+|---|---|
+| `validate(&String) -> Result<Unit, String>` | whole-document check; error names the character position; nesting depth at most 128; `\uXXXX` surrogate pairs checked, lone surrogates rejected |
+| `is_valid(&String) -> bool` | |
+| `quote(&String) -> String` | JSON string literal including quotes; control characters escaped |
+| `encode_bool(bool)`, `encode_int(i64)`, `encode_float(f64)` | scalar JSON text; non-finite floats encode as `null` |
+| `encode_array_i64(&Vector<i64>)`, `encode_array_str(&Vector<String>)` | JSON array text |
+| `encode_object_str(&Vector<String>, &Vector<String>)`, `encode_object_i64(&Vector<String>, &Vector<i64>)` | JSON object from parallel key/value vectors; shorter vector wins |
+| `get_string(&String, &String) -> Option<String>` | member of a top-level object; first matching key wins |
+| `get_int(...) -> Option<i64>`, `get_float(...) -> Option<f64>`, `get_bool(...) -> Option<bool>`, `has_key(...) -> bool` | same; `None` for missing key, wrong type, or invalid JSON in the scanned prefix |
+| `parse_string_array(&String) -> Option<Vector<String>>`, `parse_int_array(&String) -> Option<Vector<i64>>` | whole top-level array of one element type; trailing characters are `None` |
+
+`get_*` scans only up to the requested value; call `validate`
+first if the whole document must be checked. Duplicate keys are
+accepted by `validate`; `get_*` returns the first. Error positions
+count chars, like `std::strings` indexing. See
+`examples/stdlib/json.nx`.
+
+## std::http
+
+A small blocking HTTP client over the TCP intrinsics. `Response`
+has `pub status: i64`, `pub headers: String`, `pub body: String`.
+
+| Function | Meaning |
+|---|---|
+| `get(host: &String, port: i64, path: &String) -> Result<Response, String>` | `path` must start with `/` |
+| `post(host, port, path, body: &String, content_type: &String)` | empty `content_type` means `text/plain` |
+| `request(method, host, port, path, body, content_type)` | general form; empty body sends no `Content-Length` |
+
+Honest limits: HTTP/1.0 with `Connection: close`, response read
+until the server closes. No TLS (https does not work), no redirect
+following, no chunked transfer decoding, no compression
+(`Accept-Encoding: identity`), and no built-in timeout — use a
+`resource` timeout contract if the peer might hang. Blocking
+semantics match `std::networking` (on the VM, host IO blocks the
+whole VM). Request bodies are measured in chars, so send ASCII
+bodies (JSON text is fine).

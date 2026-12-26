@@ -151,8 +151,15 @@ pub enum Ty {
         element: Box<Ty>,
         len: Option<u64>,
     },
-    /// `a..b` / `a..=b` over an integer element type.
-    Range(Box<Ty>),
+    /// `a..b` (`inclusive: false`) / `a..=b` (`inclusive: true`) over
+    /// an integer element type. Inclusivity is part of the type so a
+    /// range stored in a variable iterates the same way as the
+    /// literal expression that produced it. Spelled `Range<T>` /
+    /// `RangeInclusive<T>` in annotations.
+    Range {
+        element: Box<Ty>,
+        inclusive: bool,
+    },
     /// Handle returned by `spawn`; `await` yields the inner type.
     TaskHandle(Box<Ty>),
     /// A function value (only produced for paths naming functions).
@@ -191,7 +198,7 @@ impl Ty {
             Self::Reference { inner, .. }
             | Self::Pointer { inner, .. }
             | Self::Array { element: inner, .. }
-            | Self::Range(inner)
+            | Self::Range { element: inner, .. }
             | Self::TaskHandle(inner) => inner.contains_unknown(),
             Self::Tuple(items) => items.iter().any(Self::contains_unknown),
             Self::Fn { params, ret, .. } | Self::FnPointer { params, ret, .. } => {
@@ -220,7 +227,7 @@ impl Ty {
     #[must_use]
     pub fn is_equatable(&self) -> bool {
         match self {
-            Self::Range(_) | Self::TaskHandle(_) => false,
+            Self::Range { .. } | Self::TaskHandle(_) => false,
             Self::Named { name, .. } => name != "Channel",
             _ => true,
         }
@@ -333,7 +340,10 @@ impl Ty {
                 element: Box::new(element.substitute(map)),
                 len: *len,
             },
-            Self::Range(inner) => Self::Range(Box::new(inner.substitute(map))),
+            Self::Range { element, inclusive } => Self::Range {
+                element: Box::new(element.substitute(map)),
+                inclusive: *inclusive,
+            },
             Self::TaskHandle(inner) => Self::TaskHandle(Box::new(inner.substitute(map))),
             Self::Fn {
                 params,
@@ -394,7 +404,13 @@ impl fmt::Display for Ty {
                 Some(n) => write!(f, "[{element}; {n}]"),
                 None => write!(f, "[{element}]"),
             },
-            Self::Range(inner) => write!(f, "Range<{inner}>"),
+            Self::Range { element, inclusive } => {
+                if *inclusive {
+                    write!(f, "RangeInclusive<{element}>")
+                } else {
+                    write!(f, "Range<{element}>")
+                }
+            }
             Self::TaskHandle(inner) => write!(f, "Task<{inner}>"),
             Self::Pointer { mutable, inner } => {
                 if *mutable {
