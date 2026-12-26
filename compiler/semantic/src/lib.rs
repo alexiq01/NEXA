@@ -1072,7 +1072,20 @@ impl Analyzer {
     }
 
     fn fn_sig(&mut self, decl: &FnDecl) -> FnSig {
-        self.with_generics(&decl.generics, |a| {
+        self.fn_sig_with(decl, &[])
+    }
+
+    fn fn_sig_with(
+        &mut self,
+        decl: &FnDecl,
+        extra_generics: &[nexa_parser::ast::GenericParam],
+    ) -> FnSig {
+        let all_generics: Vec<nexa_parser::ast::GenericParam> = extra_generics
+            .iter()
+            .chain(decl.generics.iter())
+            .cloned()
+            .collect();
+        self.with_generics(&all_generics, |a| {
             let params = decl
                 .params
                 .iter()
@@ -1087,7 +1100,7 @@ impl Analyzer {
                 params,
                 ret,
                 decl.is_task,
-                generic_names(&decl.generics),
+                generic_names(&all_generics),
                 decl.name.span,
             )
         })
@@ -1207,8 +1220,7 @@ impl Analyzer {
         }
         let saved_self = self.self_type.replace(self_ty);
         for method in &decl.methods {
-            let mut sig = self.fn_sig(method);
-            sig.generics.extend(generic_names(&decl.generics));
+            let sig = self.fn_sig_with(method, &decl.generics);
             if let Some(name) = &type_name {
                 let entry = self.methods.entry(name.clone()).or_default();
                 if entry.iter().any(|m| m.name == sig.name) {
@@ -1465,13 +1477,13 @@ impl Analyzer {
                     if decl.name.name == "main" {
                         self.check_main(decl);
                     }
-                    self.check_fn(decl, None);
+                    self.check_fn(decl, None, &[]);
                 }
                 ItemKind::Impl(decl) => {
                     let self_ty =
                         self.with_generics(&decl.generics, |a| a.resolve_type(&decl.self_type));
                     for method in &decl.methods {
-                        self.check_fn(method, Some(self_ty.clone()));
+                        self.check_fn(method, Some(self_ty.clone()), &decl.generics);
                     }
                 }
                 ItemKind::Const(decl) => self.check_const(decl),
@@ -1489,7 +1501,7 @@ impl Analyzer {
         let ret_ok = decl.return_type.as_ref().is_some_and(
             |t| matches!(&t.kind, TypeKind::Named { path, .. } if path.last() == "i32"),
         );
-        if decl.is_task || !decl.params.is_empty() || !ret_ok {
+        if decl.is_task || !decl.params.is_empty() || !ret_ok || !decl.generics.is_empty() {
             self.error_help(
                 "NX0219",
                 "`main` must be declared as `fn main() -> i32`",
@@ -1594,12 +1606,22 @@ impl Analyzer {
         }
     }
 
-    fn check_fn(&mut self, decl: &FnDecl, self_ty: Option<Ty>) {
+    fn check_fn(
+        &mut self,
+        decl: &FnDecl,
+        self_ty: Option<Ty>,
+        extra_generics: &[nexa_parser::ast::GenericParam],
+    ) {
         let saved_self = std::mem::replace(&mut self.self_type, self_ty);
-        let sig = self.fn_sig(decl);
+        let sig = self.fn_sig_with(decl, extra_generics);
+        let all_generics: Vec<nexa_parser::ast::GenericParam> = extra_generics
+            .iter()
+            .chain(decl.generics.iter())
+            .cloned()
+            .collect();
         let saved_return = self.current_return.replace(sig.ret.clone());
         let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
-        self.with_generics(&decl.generics, |a| {
+        self.with_generics(&all_generics, |a| {
             a.scopes.push(HashMap::new());
             for (param, (_, ty, _)) in decl.params.iter().zip(sig.params.iter()) {
                 a.bind(param, ty.clone());
@@ -1850,7 +1872,7 @@ impl Analyzer {
                 }
             }
             ExprKind::StructLiteral { path, fields } => {
-                self.check_struct_literal(path, fields, expr.span)
+                self.check_struct_literal(path, fields, expected, expr.span)
             }
             ExprKind::Call { callee, args } => self.check_call(callee, args, expected, expr.span),
             ExprKind::Cast { value, ty } => {
@@ -2166,7 +2188,7 @@ impl Analyzer {
             }
             match self.symbols.get(name) {
                 Some(Symbol::Const { ty, .. }) => return ty.clone(),
-                Some(Symbol::Fn(sig)) => return sig.ty(),
+                Some(Symbol::Fn(sig)) => return generic_fn_value_ty(sig, expected),
                 Some(Symbol::Import { .. }) => return Ty::Unknown,
                 Some(_) => {
                     self.error(
@@ -2204,11 +2226,8 @@ impl Analyzer {
                 };
             }
             // Bare unit variant, e.g. `Empty` for `Shape::Empty`.
-            if let Some(enum_name) = self.find_unit_variant(name) {
-                return Ty::Named {
-                    name: enum_name,
-                    args: Vec::new(),
-                };
+            if let Some((enum_name, generics)) = self.find_unit_variant(name) {
+                return unit_variant_ty(&enum_name, &generics, expected);
             }
             self.error_help(
                 "NX0201",
@@ -2225,10 +2244,13 @@ impl Analyzer {
         if let Some(Symbol::Enum { variants, .. }) = self.symbols.get(enum_name).cloned() {
             if let Some((_, def)) = variants.iter().find(|(n, _)| n == variant_name) {
                 return match def {
-                    VariantDef::Unit => Ty::Named {
-                        name: enum_name.clone(),
-                        args: Vec::new(),
-                    },
+                    VariantDef::Unit => {
+                        let generics = match self.symbols.get(enum_name) {
+                            Some(Symbol::Enum { generics, .. }) => generics.clone(),
+                            _ => Vec::new(),
+                        };
+                        unit_variant_ty(enum_name, &generics, expected)
+                    }
                     VariantDef::Tuple(_) | VariantDef::Struct(_) => {
                         self.error(
                             "NX0204",
@@ -2252,14 +2274,15 @@ impl Analyzer {
         Ty::Unknown
     }
 
-    fn find_unit_variant(&self, name: &str) -> Option<String> {
+    fn find_unit_variant(&self, name: &str) -> Option<(String, Vec<String>)> {
         self.symbols.iter().find_map(|(enum_name, sym)| match sym {
-            Symbol::Enum { variants, .. }
-                if variants
-                    .iter()
-                    .any(|(n, d)| n == name && matches!(d, VariantDef::Unit)) =>
+            Symbol::Enum {
+                variants, generics, ..
+            } if variants
+                .iter()
+                .any(|(n, d)| n == name && matches!(d, VariantDef::Unit)) =>
             {
-                Some(enum_name.clone())
+                Some((enum_name.clone(), generics.clone()))
             }
             _ => None,
         })
@@ -2322,18 +2345,35 @@ impl Analyzer {
         }
     }
 
-    fn check_struct_literal(&mut self, path: &Path, fields: &[(Ident, Expr)], span: Span) -> Ty {
+    fn check_struct_literal(
+        &mut self,
+        path: &Path,
+        fields: &[(Ident, Expr)],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Ty {
         // Enum struct variant: `Shape::Rect { w: 1.0, h: 2.0 }`.
         if path.segments.len() >= 2 {
             let enum_name = path.segments[path.segments.len() - 2].name.clone();
-            if let Some(Symbol::Enum { variants, .. }) = self.symbols.get(&enum_name).cloned() {
+            if let Some(Symbol::Enum {
+                variants, generics, ..
+            }) = self.symbols.get(&enum_name).cloned()
+            {
                 if let Some((_, VariantDef::Struct(def_fields))) =
                     variants.iter().find(|(n, _)| n == path.last())
                 {
-                    self.check_literal_fields(def_fields, fields, span);
+                    let def_fields = def_fields.clone();
+                    let args = self.check_literal_fields(
+                        &def_fields,
+                        fields,
+                        &generics,
+                        expected,
+                        &enum_name,
+                        span,
+                    );
                     return Ty::Named {
                         name: enum_name,
-                        args: Vec::new(),
+                        args,
                     };
                 }
                 self.error(
@@ -2350,12 +2390,15 @@ impl Analyzer {
         let name = path.last();
         match self.symbols.get(name).cloned() {
             Some(Symbol::Struct {
-                fields: def_fields, ..
+                fields: def_fields,
+                generics,
+                ..
             }) => {
-                self.check_literal_fields(&def_fields, fields, span);
+                let args =
+                    self.check_literal_fields(&def_fields, fields, &generics, expected, name, span);
                 Ty::Named {
                     name: name.to_owned(),
-                    args: Vec::new(),
+                    args,
                 }
             }
             Some(Symbol::Import { .. }) => {
@@ -2387,13 +2430,29 @@ impl Analyzer {
         }
     }
 
+    /// Check struct-literal fields, inferring generic arguments from
+    /// the expected type (when it names this type) and from field
+    /// value types. Returns the inferred type arguments in
+    /// declaration order (`Unknown` where nothing determines them).
     fn check_literal_fields(
         &mut self,
         def_fields: &[(String, Ty)],
         fields: &[(Ident, Expr)],
+        generics: &[String],
+        expected: Option<&Ty>,
+        type_name: &str,
         span: Span,
-    ) {
+    ) -> Vec<Ty> {
+        let mut substitutions: HashMap<String, Ty> = HashMap::new();
+        if let Some(Ty::Named { name, args }) = expected {
+            if name == type_name {
+                for (generic, arg) in generics.iter().zip(args.iter()) {
+                    substitutions.insert(generic.clone(), arg.clone());
+                }
+            }
+        }
         let mut seen: Vec<String> = Vec::new();
+        let mut checked: Vec<(String, Ty, Ty, Span)> = Vec::new();
         for (field_name, value) in fields {
             if seen.contains(&field_name.name) {
                 self.error(
@@ -2404,17 +2463,18 @@ impl Analyzer {
             }
             seen.push(field_name.name.clone());
             if let Some((_, field_ty)) = def_fields.iter().find(|(n, _)| n == &field_name.name) {
-                let got = self.check_expr(value, Some(field_ty));
-                if !got.compatible_with(field_ty) {
-                    self.error(
-                        "NX0204",
-                        format!(
-                            "field `{}` has type {field_ty}, found {got}",
-                            field_name.name
-                        ),
-                        value.span,
-                    );
-                }
+                let seeded = field_ty.substitute(&substitutions);
+                let mentions_generic = generics.iter().any(|g| ty_mentions(&seeded, g));
+                let got = self.check_expr(
+                    value,
+                    if mentions_generic {
+                        None
+                    } else {
+                        Some(&seeded)
+                    },
+                );
+                infer_generics(field_ty, &got, generics, &mut substitutions);
+                checked.push((field_name.name.clone(), field_ty.clone(), got, value.span));
             } else {
                 self.error(
                     "NX0215",
@@ -2422,6 +2482,16 @@ impl Analyzer {
                     field_name.span,
                 );
                 self.check_expr(value, None);
+            }
+        }
+        for (field_name, field_ty, got, value_span) in &checked {
+            let expected_ty = field_ty.substitute(&substitutions);
+            if !got.compatible_with(&expected_ty) {
+                self.error(
+                    "NX0204",
+                    format!("field `{field_name}` has type {expected_ty}, found {got}"),
+                    *value_span,
+                );
             }
         }
         for (def_name, _) in def_fields {
@@ -2433,6 +2503,26 @@ impl Analyzer {
                 );
             }
         }
+        generics
+            .iter()
+            .map(|g| substitutions.get(g).cloned().unwrap_or(Ty::Unknown))
+            .collect()
+    }
+}
+
+/// Type of a unit-variant construction: the expected type when it
+/// names this enum (so `let m: Maybe<i64> = Maybe::Nothing;`
+/// infers), otherwise generic arguments are `Unknown` and
+/// monomorphization reports that they cannot be inferred.
+fn unit_variant_ty(enum_name: &str, generics: &[String], expected: Option<&Ty>) -> Ty {
+    if let Some(Ty::Named { name, .. }) = expected {
+        if name == enum_name {
+            return expected.cloned().unwrap_or(Ty::Unknown);
+        }
+    }
+    Ty::Named {
+        name: enum_name.to_owned(),
+        args: generics.iter().map(|_| Ty::Unknown).collect(),
     }
 }
 
@@ -2541,22 +2631,29 @@ impl Analyzer {
                     return self.check_call_args(&sig, args, span, 0);
                 }
                 // Bare tuple variant constructor.
-                if let Some((enum_name, tys)) = self.find_tuple_variant(name) {
-                    return self.check_variant_args(&enum_name, name, &tys, args, span);
+                if let Some((enum_name, generics, tys)) = self.find_tuple_variant(name) {
+                    return self.check_variant_args(
+                        &enum_name, &generics, name, &tys, args, expected, span,
+                    );
                 }
             } else {
                 // `Enum::Variant(args)`.
                 let enum_name = path.segments[path.segments.len() - 2].name.clone();
-                if let Some(Symbol::Enum { variants, .. }) = self.symbols.get(&enum_name).cloned() {
+                if let Some(Symbol::Enum {
+                    variants, generics, ..
+                }) = self.symbols.get(&enum_name).cloned()
+                {
                     let variant_name = path.last().to_owned();
                     match variants.iter().find(|(n, _)| n == &variant_name) {
                         Some((_, VariantDef::Tuple(tys))) => {
                             let tys = tys.clone();
                             return self.check_variant_args(
                                 &enum_name,
+                                &generics,
                                 &variant_name,
                                 &tys,
                                 args,
+                                expected,
                                 span,
                             );
                         }
@@ -2651,10 +2748,14 @@ impl Analyzer {
         }
     }
 
-    fn find_tuple_variant(&self, name: &str) -> Option<(String, Vec<Ty>)> {
+    fn find_tuple_variant(&self, name: &str) -> Option<(String, Vec<String>, Vec<Ty>)> {
         self.symbols.iter().find_map(|(enum_name, sym)| match sym {
-            Symbol::Enum { variants, .. } => variants.iter().find_map(|(n, d)| match d {
-                VariantDef::Tuple(tys) if n == name => Some((enum_name.clone(), tys.clone())),
+            Symbol::Enum {
+                variants, generics, ..
+            } => variants.iter().find_map(|(n, d)| match d {
+                VariantDef::Tuple(tys) if n == name => {
+                    Some((enum_name.clone(), generics.clone(), tys.clone()))
+                }
                 _ => None,
             }),
             _ => None,
@@ -2711,12 +2812,15 @@ impl Analyzer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_variant_args(
         &mut self,
         enum_name: &str,
+        generics: &[String],
         variant_name: &str,
         tys: &[Ty],
         args: &[Expr],
+        expected: Option<&Ty>,
         span: Span,
     ) -> Ty {
         if args.len() != tys.len() {
@@ -2730,15 +2834,42 @@ impl Analyzer {
                 span,
             );
         }
+        let mut substitutions: HashMap<String, Ty> = HashMap::new();
+        if let Some(Ty::Named {
+            name,
+            args: type_args,
+        }) = expected
+        {
+            if name == enum_name {
+                for (generic, arg) in generics.iter().zip(type_args.iter()) {
+                    substitutions.insert(generic.clone(), arg.clone());
+                }
+            }
+        }
+        let mut checked: Vec<(Ty, Ty, Span)> = Vec::new();
         for (arg, ty) in args.iter().zip(tys.iter()) {
-            let got = self.check_expr(arg, Some(ty));
-            if !got.compatible_with(ty) {
+            let seeded = ty.substitute(&substitutions);
+            let mentions_generic = generics.iter().any(|g| ty_mentions(&seeded, g));
+            let got = self.check_expr(
+                arg,
+                if mentions_generic {
+                    None
+                } else {
+                    Some(&seeded)
+                },
+            );
+            infer_generics(ty, &got, generics, &mut substitutions);
+            checked.push((ty.clone(), got, arg.span));
+        }
+        for (ty, got, arg_span) in &checked {
+            let expected_ty = ty.substitute(&substitutions);
+            if !got.compatible_with(&expected_ty) {
                 self.error(
                     "NX0204",
                     format!(
-                        "argument to `{enum_name}::{variant_name}` has type {got}, expected {ty}"
+                        "argument to `{enum_name}::{variant_name}` has type {got}, expected {expected_ty}"
                     ),
-                    arg.span,
+                    *arg_span,
                 );
             }
         }
@@ -2747,13 +2878,27 @@ impl Analyzer {
         }
         Ty::Named {
             name: enum_name.to_owned(),
-            args: Vec::new(),
+            args: generics
+                .iter()
+                .map(|g| substitutions.get(g).cloned().unwrap_or(Ty::Unknown))
+                .collect(),
         }
     }
 
     /// Check arguments against a signature. `skip` leading parameters are
     /// already supplied (the `self` receiver of a method call).
     fn check_call_args(&mut self, sig: &FnSig, args: &[Expr], span: Span, skip: usize) -> Ty {
+        self.check_call_args_seeded(sig, args, span, skip, HashMap::new())
+    }
+
+    fn check_call_args_seeded(
+        &mut self,
+        sig: &FnSig,
+        args: &[Expr],
+        span: Span,
+        skip: usize,
+        seed: HashMap<String, Ty>,
+    ) -> Ty {
         let params = &sig.params[skip.min(sig.params.len())..];
         if args.len() != params.len() {
             self.error(
@@ -2767,16 +2912,17 @@ impl Analyzer {
                 span,
             );
         }
-        let mut substitutions: HashMap<String, Ty> = HashMap::new();
+        let mut substitutions: HashMap<String, Ty> = seed;
         let mut arg_tys = Vec::new();
         for (arg, (_, param_ty, _)) in args.iter().zip(params.iter()) {
-            let mentions_generic = sig.generics.iter().any(|g| ty_mentions(param_ty, g));
+            let seeded_ty = param_ty.substitute(&substitutions);
+            let mentions_generic = sig.generics.iter().any(|g| ty_mentions(&seeded_ty, g));
             let got = self.check_expr(
                 arg,
                 if mentions_generic {
                     None
                 } else {
-                    Some(param_ty)
+                    Some(&seeded_ty)
                 },
             );
             infer_generics(param_ty, &got, &sig.generics, &mut substitutions);
@@ -3008,7 +3154,11 @@ impl Analyzer {
                 .and_then(|ms| ms.iter().find(|m| m.name == name.name).cloned())
             {
                 let skip = usize::from(sig.params.first().is_some_and(|(n, _, _)| n == "self"));
-                return self.check_call_args(&sig, args, span, skip);
+                let mut seed: HashMap<String, Ty> = HashMap::new();
+                if skip == 1 {
+                    infer_generics(&sig.params[0].1, &base_ty, &sig.generics, &mut seed);
+                }
+                return self.check_call_args_seeded(&sig, args, span, skip, seed);
             }
             // Trait method fallback: any trait declaring this method.
             let trait_sig = self.symbols.values().find_map(|sym| match sym {
@@ -3019,7 +3169,11 @@ impl Analyzer {
             });
             if let Some(sig) = trait_sig {
                 let skip = usize::from(sig.params.first().is_some_and(|(n, _, _)| n == "self"));
-                return self.check_call_args(&sig, args, span, skip);
+                let mut seed: HashMap<String, Ty> = HashMap::new();
+                if skip == 1 {
+                    infer_generics(&sig.params[0].1, &base_ty, &sig.generics, &mut seed);
+                }
+                return self.check_call_args_seeded(&sig, args, span, skip, seed);
             }
         }
         // Field holding a function value?
@@ -3640,24 +3794,77 @@ fn ty_mentions(ty: &Ty, name: &str) -> bool {
     }
 }
 
+/// Type of a function used as a value. A generic function infers its
+/// type arguments from the expected function type:
+/// `let f: fn(i64) -> i64 = identity;`
+fn generic_fn_value_ty(sig: &FnSig, expected: Option<&Ty>) -> Ty {
+    if !sig.generics.is_empty() {
+        if let Some(Ty::Fn { params, ret, .. } | Ty::FnPointer { params, ret, .. }) = expected {
+            let mut substitutions: HashMap<String, Ty> = HashMap::new();
+            for ((_, param_ty, _), concrete) in sig.params.iter().zip(params.iter()) {
+                infer_generics(param_ty, concrete, &sig.generics, &mut substitutions);
+            }
+            infer_generics(&sig.ret, ret, &sig.generics, &mut substitutions);
+            return sig.ty().substitute(&substitutions);
+        }
+    }
+    sig.ty()
+}
+
 fn infer_generics(param: &Ty, arg: &Ty, generics: &[String], map: &mut HashMap<String, Ty>) {
     match (param, arg) {
         (Ty::Named { name, args }, _) if args.is_empty() && generics.contains(name) => {
-            map.entry(name.clone()).or_insert_with(|| arg.clone());
+            if !arg.contains_unknown() {
+                map.entry(name.clone()).or_insert_with(|| arg.clone());
+            }
         }
         (Ty::Named { name: a, args: pa }, Ty::Named { name: b, args: aa }) if a == b => {
             for (p, x) in pa.iter().zip(aa.iter()) {
                 infer_generics(p, x, generics, map);
             }
         }
+        // A method receiver may be a value where `self` is a
+        // reference (or the reverse after borrow adjustment).
+        (Ty::Reference { inner: p, .. }, other) if !matches!(other, Ty::Reference { .. }) => {
+            infer_generics(p, other, generics, map);
+        }
+        (other, Ty::Reference { inner: a, .. })
+            if !matches!(other, Ty::Reference { .. } | Ty::Named { .. }) =>
+        {
+            infer_generics(other, a, generics, map);
+        }
         (Ty::Reference { inner: p, .. }, Ty::Reference { inner: a, .. })
-        | (Ty::Array { element: p, .. }, Ty::Array { element: a, .. }) => {
+        | (Ty::Pointer { inner: p, .. }, Ty::Pointer { inner: a, .. })
+        | (Ty::Array { element: p, .. }, Ty::Array { element: a, .. })
+        | (Ty::Range(p), Ty::Range(a))
+        | (Ty::TaskHandle(p), Ty::TaskHandle(a)) => {
             infer_generics(p, a, generics, map);
         }
         (Ty::Tuple(p), Ty::Tuple(a)) => {
             for (x, y) in p.iter().zip(a.iter()) {
                 infer_generics(x, y, generics, map);
             }
+        }
+        (
+            Ty::Fn {
+                params: p, ret: pr, ..
+            },
+            Ty::Fn {
+                params: a, ret: ar, ..
+            },
+        )
+        | (
+            Ty::FnPointer {
+                params: p, ret: pr, ..
+            },
+            Ty::FnPointer {
+                params: a, ret: ar, ..
+            },
+        ) => {
+            for (x, y) in p.iter().zip(a.iter()) {
+                infer_generics(x, y, generics, map);
+            }
+            infer_generics(pr, ar, generics, map);
         }
         _ => {}
     }
@@ -3901,8 +4108,19 @@ impl Analyzer {
                                 );
                             }
                         }
+                        let substitutions: HashMap<String, Ty> = match scrut_ty {
+                            Ty::Named { args, .. } => match self.symbols.get(&enum_name) {
+                                Some(Symbol::Enum { generics, .. }) => {
+                                    generics.iter().cloned().zip(args.iter().cloned()).collect()
+                                }
+                                _ => HashMap::new(),
+                            },
+                            _ => HashMap::new(),
+                        };
                         return match variants.iter().find(|(n, _)| n == ctor) {
-                            Some((_, VariantDef::Tuple(tys))) => Some(tys.clone()),
+                            Some((_, VariantDef::Tuple(tys))) => {
+                                Some(tys.iter().map(|t| t.substitute(&substitutions)).collect())
+                            }
                             // Qualified unit variant pattern, e.g.
                             // `Sign::Negative` (the parser produces a
                             // tuple pattern with no fields). This is
@@ -3913,9 +4131,12 @@ impl Analyzer {
                             // Struct variants match positionally:
                             // `Shape::Rect(w, h)` binds the fields in
                             // declaration order.
-                            Some((_, VariantDef::Struct(fields))) => {
-                                Some(fields.iter().map(|(_, ty)| ty.clone()).collect())
-                            }
+                            Some((_, VariantDef::Struct(fields))) => Some(
+                                fields
+                                    .iter()
+                                    .map(|(_, ty)| ty.substitute(&substitutions))
+                                    .collect(),
+                            ),
                             None => {
                                 self.error(
                                     "NX0220",

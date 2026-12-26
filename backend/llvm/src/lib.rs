@@ -16,7 +16,14 @@
 //! `Option`/`Result`, `Vector<i64>`/`Vector<String>`, `String`
 //! operations and the `__nexa_*` standard-library intrinsics, all via
 //! the C runtime in `runtime/native/nexa_runtime.c`, which the driver
-//! compiles and links (with `-pthread -lm`) when a program needs it.
+//! compiles and links (`-pthread -lm` on POSIX, `-lws2_32` on Windows)
+//! when a program needs it. The runtime has a Win32 shim (SRWLOCK /
+//! `CONDITION_VARIABLE` / `CreateThread` / Winsock2 / job-object memory
+//! limit); it is syntax-checked against stub Win32 declarations
+//! (`scripts/check-windows-runtime.sh`) but has not yet run on a real
+//! Windows machine. FFI struct-by-value uses x86-64 System V
+//! classification, so aggregate FFI is `NX0501` on Windows until Win64
+//! classification lands; scalar/pointer FFI is unaffected.
 //! Native tasks are OS threads; cancellation is cooperative (observed at
 //! yield/sleep/channel/await checkpoints); a task panic is reported at
 //! `await` as `NX0702` and exits 101. Deadlock is not detected natively
@@ -28,13 +35,26 @@
 //! payload is sized for the largest variant; variant fields are stored
 //! at byte offsets inside the payload with natural alignment capped at
 //! 8. `String` is a pointer to a NUL-terminated heap string and
-//! `Vector<T>` a pointer to a runtime vector struct; both leak until
-//! process exit (no `Drop` lowering yet), and embedded NUL bytes
-//! truncate native string operations. Indexing is bounds-checked with
-//! the same panic message as the VM.
-//! Not yet supported: generics (no monomorphization yet — including
-//! generic structs/enums and `Vector<T>` for `T` other than `i64`/
-//! `String`), and aggregate equality (`==` on structs/enums/vectors).
+//! `Vector<T>` a pointer to a runtime vector struct. Owned values are
+//! freed by generated drop glue at scope exit, on reassignment, and
+//! on early return/break/continue (MIR `Drop` statements, including
+//! compiler temps); moved-from places are nulled so drops are
+//! idempotent, and the runtime allocation registry ignores literals
+//! and foreign pointers. Nested values (structs/enums/tuples/arrays
+//! containing strings/vectors, `Vector<String>`, channels with queued
+//! elements, un-awaited task results) drop recursively. Embedded NUL
+//! bytes truncate native string operations. Indexing is
+//! bounds-checked with the same panic message as the VM.
+//! Generics are monomorphized in MIR (`nexa_mir::mono`) before this
+//! backend runs, so generic functions/structs/enums compile here at
+//! each concrete instantiation. String equality is content-based
+//! for owned, borrowed (`&String`/`&mut String`, nested references)
+//! and literal operands, and reference equality generally compares
+//! pointees (scalars by value), matching the VM. Not yet supported:
+//! `Vector<T>` for `T` other than `i64`/`String`, and aggregate
+//! equality (`==` on structs/enums/vectors/tuples/arrays, owned or
+//! through a reference), which is `NX0501`. Values live across a panic are not dropped
+//! (panic unwinds by longjmp/exit, not through destructors).
 //! The VM target does not support native FFI at all (see
 //! `nexa_ffi::check_target`).
 //!
@@ -116,8 +136,11 @@ const RUNTIME_H: &str = include_str!("../../../runtime/native/nexa_runtime.h");
 
 const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
     declare ptr @nexa_alloc(i64)\n\
-    declare ptr @nexa_task_spawn(ptr, ptr)\n\
+    declare ptr @nexa_task_spawn(ptr, ptr, ptr, i64)\n\
     declare ptr @nexa_task_await(ptr)\n\
+    declare void @nexa_task_await_finish(ptr)\n\
+    declare void @nexa_task_release(ptr)\n\
+    declare void @nexa_free_owned(ptr)\n\
     declare i32 @nexa_task_cancel(ptr)\n\
     declare i32 @nexa_task_is_done(ptr)\n\
     declare void @nexa_yield_now()\n\
@@ -128,6 +151,7 @@ const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
     declare i32 @nexa_channel_recv(ptr, ptr)\n\
     declare void @nexa_channel_close(ptr)\n\
     declare ptr @nexa_channel_clone(ptr)\n\
+    declare void @nexa_channel_release(ptr, ptr)\n\
     declare void @nexa_set_args(i32, ptr)\n\
     declare i64 @nexa_str_len(ptr)\n\
     declare ptr @nexa_str_concat(ptr, ptr)\n\
@@ -158,6 +182,8 @@ const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
     declare i64 @nexa_vec_pop_i64(ptr)\n\
     declare ptr @nexa_vec_pop_str(ptr)\n\
     declare void @nexa_vec_sort_i64(ptr)\n\
+    declare void @nexa_vec_drop_i64(ptr)\n\
+    declare void @nexa_vec_drop_str(ptr)\n\
     declare ptr @nexa_vec_data(ptr)\n\
     declare void @nexa_print_str(ptr)\n\
     declare void @nexa_eprint_str(ptr)\n\
@@ -201,10 +227,10 @@ fn needs_runtime(mir: &Program) -> bool {
     }
     mir.functions.iter().any(|body| {
         body.is_task
-            || body
-                .locals
-                .iter()
-                .any(|local| ty_contains_vector(&local.ty))
+            || ty_needs_drop(&body.ret_ty, &mir.type_defs)
+            || body.locals.iter().any(|local| {
+                ty_contains_vector(&local.ty) || ty_needs_drop(&local.ty, &mir.type_defs)
+            })
             || body.blocks.iter().any(|block| {
                 block.statements.iter().any(|stmt| match &stmt.kind {
                     StatementKind::Assign { place, rvalue } => {
@@ -232,6 +258,54 @@ fn ty_contains_vector(ty: &Ty) -> bool {
     }
 }
 
+/// True if dropping a value of this type must free heap memory:
+/// `String`, `Vector`, `Channel`, task handles, and aggregates
+/// (tuple/array/struct/enum/`Option`/`Result`) containing them.
+/// References, raw pointers and function values own nothing.
+fn ty_needs_drop(ty: &Ty, type_defs: &std::collections::HashMap<String, TypeDef>) -> bool {
+    fn inner(
+        ty: &Ty,
+        type_defs: &std::collections::HashMap<String, TypeDef>,
+        visiting: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        match ty {
+            Ty::Str | Ty::TaskHandle(_) => true,
+            Ty::Tuple(items) => items.iter().any(|item| inner(item, type_defs, visiting)),
+            Ty::Array { element, .. } => inner(element, type_defs, visiting),
+            Ty::Named { name, args } => match name.as_str() {
+                "Vector" | "Channel" => true,
+                "Option" | "Result" => args.iter().any(|arg| inner(arg, type_defs, visiting)),
+                _ => {
+                    if !visiting.insert(name.clone()) {
+                        return false;
+                    }
+                    let result = match type_defs.get(name) {
+                        Some(TypeDef::Struct { fields, .. }) => fields
+                            .iter()
+                            .any(|(_, field_ty)| inner(field_ty, type_defs, visiting)),
+                        Some(TypeDef::Enum { variants, .. }) => {
+                            variants.iter().any(|(_, info)| match info {
+                                nexa_semantic::VariantInfo::Unit => false,
+                                nexa_semantic::VariantInfo::Tuple(tys) => {
+                                    tys.iter().any(|t| inner(t, type_defs, visiting))
+                                }
+                                nexa_semantic::VariantInfo::Struct(fields) => {
+                                    fields.iter().any(|(_, t)| inner(t, type_defs, visiting))
+                                }
+                            })
+                        }
+                        None => false,
+                    };
+                    visiting.remove(name);
+                    result
+                }
+            },
+            _ => false,
+        }
+    }
+    inner(ty, type_defs, &mut std::collections::HashSet::new())
+}
+
 fn place_has_index(place: &Place) -> bool {
     place
         .projections
@@ -247,8 +321,29 @@ fn rvalue_needs_runtime(rvalue: &Rvalue) -> bool {
     match rvalue {
         // String concatenation/comparison and bounds-checked indexing
         // go through the runtime.
-        Rvalue::Binary(_, lhs, rhs) => {
-            *lhs.ty() == Ty::Str || operand_needs_runtime(lhs) || operand_needs_runtime(rhs)
+        Rvalue::Binary(op, lhs, rhs) => {
+            // Owned and borrowed (`&String`, `&&String`, ...) string
+            // equality/comparison both call `nexa_str_eq`/`_cmp`.
+            fn derefs_to_str(ty: &Ty) -> bool {
+                match ty {
+                    Ty::Str => true,
+                    Ty::Reference { inner, .. } => derefs_to_str(inner),
+                    _ => false,
+                }
+            }
+            derefs_to_str(lhs.ty())
+                && matches!(
+                    op,
+                    BinaryOp::Add
+                        | BinaryOp::Eq
+                        | BinaryOp::NotEq
+                        | BinaryOp::Lt
+                        | BinaryOp::LtEq
+                        | BinaryOp::Gt
+                        | BinaryOp::GtEq
+                )
+                || operand_needs_runtime(lhs)
+                || operand_needs_runtime(rhs)
         }
         Rvalue::Use(operand) | Rvalue::Unary(_, operand) | Rvalue::Cast { operand, .. } => {
             operand_needs_runtime(operand)
@@ -274,7 +369,11 @@ fn terminator_needs_runtime(terminator: &Terminator) -> bool {
                     if RUNTIME_BUILTINS.contains(&name.as_str())
                         || nexa_semantic::intrinsics::lookup(name).is_some()
                         || (name == "print"
-                            && args.first().is_some_and(|arg| *arg.ty() == Ty::Char))
+                            && args.first().is_some_and(|arg| {
+                                *arg.ty() == Ty::Char
+                                    || (*arg.ty() == Ty::Str
+                                        && matches!(arg, Operand::Move(_)))
+                            }))
             );
             builtin || args.iter().any(operand_needs_runtime)
         }
@@ -345,7 +444,8 @@ pub fn compile_mir(mir: &Program, options: &CompileOptions) -> Result<CompileOut
         std::fs::write(dir.join("nexa_runtime.h"), RUNTIME_H).map_err(CompileError::Io)?;
         let runtime_c = dir.join("nexa_runtime.c");
         std::fs::write(&runtime_c, RUNTIME_C).map_err(CompileError::Io)?;
-        cmd.arg(&runtime_c).arg("-pthread").arg("-lm");
+        cmd.arg(&runtime_c);
+        cmd.args(runtime_link_args(TargetOs::host()));
         tmp_runtime = Some(dir);
     }
     for dir in &options.include_dirs {
@@ -459,6 +559,16 @@ fn library_link_args(library_dirs: &[PathBuf], libs: &[String], os: TargetOs) ->
     args
 }
 
+/// Linker arguments for the C runtime itself. POSIX needs pthread and
+/// libm; Windows needs Winsock2 (threads/SRWLOCK/condition variables
+/// are in kernel32, math in the CRT — there is no `-lm`/`-pthread`).
+fn runtime_link_args(os: TargetOs) -> Vec<&'static str> {
+    match os {
+        TargetOs::Windows => vec!["-lws2_32"],
+        TargetOs::MacOs | TargetOs::Elf => vec!["-pthread", "-lm"],
+    }
+}
+
 /// Emit LLVM IR for a MIR program.
 ///
 /// # Errors
@@ -502,6 +612,12 @@ struct Emitter<'a> {
     /// The current block already ended in `unreachable` (panic
     /// intrinsic); the terminator must not add a branch after it.
     diverged: bool,
+    /// Drop/nullify glue functions to emit, in registration order:
+    /// (function name, type, `is_drop`). Drop glue frees owned heap
+    /// leaves and nulls them; nullify glue only nulls them (used
+    /// for moved-from places, so a later drop is a no-op).
+    glue: Vec<(String, Ty, bool)>,
+    glue_ids: HashMap<String, String>,
 }
 
 impl<'a> Emitter<'a> {
@@ -517,6 +633,40 @@ impl<'a> Emitter<'a> {
             tmp: 0,
             lines: Vec::new(),
             diverged: false,
+            glue: Vec::new(),
+            glue_ids: HashMap::new(),
+        }
+    }
+
+    fn needs_drop(&self, ty: &Ty) -> bool {
+        ty_needs_drop(ty, &self.mir.type_defs)
+    }
+
+    /// Name of the drop (`drop=true`) or nullify glue function for
+    /// `ty`, registering it for emission. `None` when the type owns
+    /// nothing.
+    fn glue_name(&mut self, ty: &Ty, drop: bool) -> Option<String> {
+        if !self.needs_drop(ty) {
+            return None;
+        }
+        let key = format!("{}:{ty:?}", if drop { "drop" } else { "nullify" });
+        if let Some(name) = self.glue_ids.get(&key) {
+            return Some(name.clone());
+        }
+        let name = format!(
+            "nexa_{}_{}",
+            if drop { "drop" } else { "nullify" },
+            self.glue.len()
+        );
+        self.glue_ids.insert(key, name.clone());
+        self.glue.push((name.clone(), ty.clone(), drop));
+        Some(name)
+    }
+
+    /// Emit a call dropping (or nullifying) the value at `addr`.
+    fn drop_value_at(&mut self, addr: &str, ty: &Ty, drop: bool) {
+        if let Some(glue) = self.glue_name(ty, drop) {
+            self.line(format!("  call void @{glue}(ptr {addr})"));
         }
     }
 
@@ -563,7 +713,189 @@ impl<'a> Emitter<'a> {
                     self.emit_task_trampoline(body);
                 }
             }
+            self.emit_glue();
             self.emit_main_wrapper();
+        }
+    }
+
+    /// Emit every registered drop/nullify glue function. Glue for
+    /// nested types is registered while emitting, so this drains
+    /// the registry by index.
+    fn emit_glue(&mut self) {
+        let mut index = 0;
+        while index < self.glue.len() {
+            let (name, ty, drop) = self.glue[index].clone();
+            index += 1;
+            self.tmp = 0;
+            self.lines = Vec::new();
+            self.body = None;
+            self.line("entry:".to_owned());
+            self.emit_drop_at("%p", &ty, drop);
+            self.line("  ret void".to_owned());
+            let _ = writeln!(self.out, "define void @{name}(ptr %p) {{");
+            for line in std::mem::take(&mut self.lines) {
+                self.out.push_str(&line);
+                self.out.push('\n');
+            }
+            self.out.push_str("}\n\n");
+        }
+    }
+
+    /// Emit drop/nullify code for the value of type `ty` stored at
+    /// `addr`, recursing into aggregates. Heap leaves are nulled
+    /// after freeing, which makes every drop idempotent.
+    #[allow(clippy::too_many_lines)]
+    fn emit_drop_at(&mut self, addr: &str, ty: &Ty, drop: bool) {
+        match ty {
+            Ty::Str => {
+                if drop {
+                    let value = self.fresh();
+                    self.line(format!("  {value} = load ptr, ptr {addr}"));
+                    self.line(format!("  call void @nexa_free_owned(ptr {value})"));
+                }
+                self.line(format!("  store ptr null, ptr {addr}"));
+            }
+            Ty::TaskHandle(_) => {
+                if drop {
+                    let value = self.fresh();
+                    self.line(format!("  {value} = load ptr, ptr {addr}"));
+                    self.line(format!("  call void @nexa_task_release(ptr {value})"));
+                }
+                self.line(format!("  store ptr null, ptr {addr}"));
+            }
+            Ty::Named { name, args } if name == "Vector" => {
+                if drop {
+                    let value = self.fresh();
+                    self.line(format!("  {value} = load ptr, ptr {addr}"));
+                    let runtime = match args.first() {
+                        Some(Ty::Str) => "nexa_vec_drop_str",
+                        _ => "nexa_vec_drop_i64",
+                    };
+                    self.line(format!("  call void @{runtime}(ptr {value})"));
+                }
+                self.line(format!("  store ptr null, ptr {addr}"));
+            }
+            Ty::Named { name, args } if name == "Channel" => {
+                if drop {
+                    let value = self.fresh();
+                    self.line(format!("  {value} = load ptr, ptr {addr}"));
+                    let elem = args.first().cloned().unwrap_or(Ty::Unknown);
+                    let glue = self
+                        .glue_name(&elem, true)
+                        .map_or_else(|| "null".to_owned(), |g| format!("@{g}"));
+                    self.line(format!(
+                        "  call void @nexa_channel_release(ptr {value}, ptr {glue})"
+                    ));
+                }
+                self.line(format!("  store ptr null, ptr {addr}"));
+            }
+            Ty::Tuple(items) => {
+                let agg_ty = self.llvm_ty(ty);
+                for (index, item) in items.iter().enumerate() {
+                    if self.needs_drop(item) {
+                        let field = self.fresh();
+                        self.line(format!(
+                            "  {field} = getelementptr inbounds {agg_ty}, ptr {addr}, i64 0, i32 {index}"
+                        ));
+                        let item = item.clone();
+                        self.drop_value_at(&field, &item, drop);
+                    }
+                }
+            }
+            Ty::Array { element, len } => {
+                if !self.needs_drop(element) {
+                    return;
+                }
+                let count = len.unwrap_or(0);
+                if count == 0 {
+                    return;
+                }
+                let elem_ty = self.llvm_ty(element);
+                let index_slot = self.fresh();
+                self.line(format!("  {index_slot} = alloca i64, align 8"));
+                self.line(format!("  store i64 0, ptr {index_slot}"));
+                let id = self.tmp;
+                self.tmp += 1;
+                self.line(format!("  br label %drop_loop{id}"));
+                self.line(format!("drop_loop{id}:"));
+                let index = self.fresh();
+                self.line(format!("  {index} = load i64, ptr {index_slot}"));
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ult i64 {index}, {count}"));
+                self.line(format!(
+                    "  br i1 {cmp}, label %drop_body{id}, label %drop_done{id}"
+                ));
+                self.line(format!("drop_body{id}:"));
+                let elem_addr = self.fresh();
+                self.line(format!(
+                    "  {elem_addr} = getelementptr inbounds {elem_ty}, ptr {addr}, i64 {index}"
+                ));
+                let element = (**element).clone();
+                self.drop_value_at(&elem_addr, &element, drop);
+                let next = self.fresh();
+                self.line(format!("  {next} = add i64 {index}, 1"));
+                self.line(format!("  store i64 {next}, ptr {index_slot}"));
+                self.line(format!("  br label %drop_loop{id}"));
+                self.line(format!("drop_done{id}:"));
+            }
+            Ty::Named { name, .. } if self.enum_variants(ty).is_some() => {
+                let variants = self.enum_variants(ty).unwrap_or_default();
+                if !variants
+                    .iter()
+                    .flatten()
+                    .any(|field| self.needs_drop(field))
+                {
+                    return;
+                }
+                let tag = self.fresh();
+                self.line(format!("  {tag} = load i64, ptr {addr}"));
+                let id = self.tmp;
+                self.tmp += 1;
+                let arms: Vec<String> = variants
+                    .iter()
+                    .enumerate()
+                    .map(|(index, _)| format!("i64 {index}, label %drop_var{id}_{index}"))
+                    .collect();
+                self.line(format!(
+                    "  switch i64 {tag}, label %drop_join{id} [ {} ]",
+                    arms.join(" ")
+                ));
+                for (index, fields) in variants.iter().enumerate() {
+                    self.line(format!("drop_var{id}_{index}:"));
+                    let (offsets, _) = self.payload_layout(fields);
+                    for (field_index, field_ty) in fields.iter().enumerate() {
+                        if self.needs_drop(field_ty) {
+                            let offset = 8 + offsets.get(field_index).copied().unwrap_or(0);
+                            let field_addr = self.byte_offset(addr, offset);
+                            let field_ty = field_ty.clone();
+                            self.drop_value_at(&field_addr, &field_ty, drop);
+                        }
+                    }
+                    self.line(format!("  br label %drop_join{id}"));
+                }
+                self.line(format!("drop_join{id}:"));
+            }
+            Ty::Named { name, .. } => {
+                let fields = match self.mir.type_defs.get(name) {
+                    Some(TypeDef::Struct { fields, .. }) => fields.clone(),
+                    _ => Vec::new(),
+                };
+                if fields.is_empty() {
+                    return;
+                }
+                let agg_ty = self.llvm_ty(ty);
+                for (index, (_, field_ty)) in fields.iter().enumerate() {
+                    if self.needs_drop(field_ty) {
+                        let field = self.fresh();
+                        self.line(format!(
+                            "  {field} = getelementptr inbounds {agg_ty}, ptr {addr}, i64 0, i32 {index}"
+                        ));
+                        let field_ty = field_ty.clone();
+                        self.drop_value_at(&field, &field_ty, drop);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -618,7 +950,6 @@ impl<'a> Emitter<'a> {
         let ret_ty = self.llvm_ty(&body.ret_ty);
         if ret_ty == "void" {
             let _ = writeln!(self.out, "  call void @{symbol}({})", arg_text.join(", "));
-            self.out.push_str("  ret ptr null\n");
         } else {
             let _ = writeln!(
                 self.out,
@@ -627,16 +958,15 @@ impl<'a> Emitter<'a> {
             );
             if result_offset == 0 {
                 let _ = writeln!(self.out, "  store {ret_ty} %result, ptr %args");
-                self.out.push_str("  ret ptr %args\n");
             } else {
                 let _ = writeln!(
                     self.out,
                     "  %resultaddr = getelementptr inbounds i8, ptr %args, i64 {result_offset}"
                 );
                 let _ = writeln!(self.out, "  store {ret_ty} %result, ptr %resultaddr");
-                self.out.push_str("  ret ptr %resultaddr\n");
             }
         }
+        self.out.push_str("  ret ptr %args\n");
         self.out.push_str("}\n\n");
     }
 
@@ -706,6 +1036,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn emit_header(&mut self) -> String {
         let mut header = String::new();
         header.push_str("; Generated by the NEXA LLVM backend (Milestone 6)\n");
@@ -727,8 +1058,8 @@ impl<'a> Emitter<'a> {
             );
         }
         header.push('\n');
-        // Struct types (only non-generic, non-opaque definitions; opaque
-        // types get an opaque declaration).
+        // Struct types (monomorphic definitions only; opaque types get
+        // an opaque declaration).
         let mut names: Vec<&String> = self.mir.type_defs.keys().collect();
         names.sort();
         for name in names {
@@ -740,6 +1071,21 @@ impl<'a> Emitter<'a> {
             } = &self.mir.type_defs[name]
             {
                 if *opaque {
+                    let _ = writeln!(header, "%struct.{} = type opaque", sanitize(name));
+                } else if generics.is_empty()
+                    && self
+                        .layout(&Ty::Named {
+                            name: name.clone(),
+                            args: Vec::new(),
+                        })
+                        .is_none()
+                {
+                    self.unsupported(
+                        &format!(
+                            "recursive by-value type `{name}` (infinite size; use a Channel, Vector or reference for indirection)"
+                        ),
+                        Span::new(0, 0),
+                    );
                     let _ = writeln!(header, "%struct.{} = type opaque", sanitize(name));
                 } else if generics.is_empty() {
                     let field_tys: Vec<String> =
@@ -762,6 +1108,23 @@ impl<'a> Emitter<'a> {
         // Extern declarations with exact link symbols and C ABI coercion
         // for repr(C) structs (see `abi_class`).
         for extern_fn in &self.mir.extern_functions {
+            if cfg!(windows)
+                && (self.abi_class(&extern_fn.ret) != AbiClass::Direct
+                    || extern_fn
+                        .params
+                        .iter()
+                        .any(|(_, ty)| self.abi_class(ty) != AbiClass::Direct))
+            {
+                // abi_class implements x86-64 System V classification;
+                // Win64 passes aggregates differently (by reference /
+                // in one register), so this would silently miscompile.
+                self.unsupported(
+                    "repr(C) struct-by-value FFI on Windows (Win64 ABI \
+                     classification is not implemented; scalar and pointer \
+                     FFI works)",
+                    extern_fn.span,
+                );
+            }
             let mut params: Vec<String> = Vec::new();
             let ret = match self.abi_class(&extern_fn.ret) {
                 AbiClass::Memory => {
@@ -806,6 +1169,18 @@ impl<'a> Emitter<'a> {
 
     /// Size and alignment of an FFI type under the C layout rules.
     fn layout(&self, ty: &Ty) -> Option<(usize, usize)> {
+        self.layout_inner(ty, &mut std::collections::HashSet::new())
+    }
+
+    /// Layout with a recursion guard: by-value recursive types
+    /// (`struct Node { next: Option<Node> }`) have infinite size
+    /// and return `None` instead of recursing forever; callers
+    /// report them as `NX0501`.
+    fn layout_inner(
+        &self,
+        ty: &Ty,
+        visiting: &mut std::collections::HashSet<String>,
+    ) -> Option<(usize, usize)> {
         let (size, align) = match ty {
             Ty::Unit => (0, 1),
             Ty::Bool => (1, 1),
@@ -822,24 +1197,37 @@ impl<'a> Emitter<'a> {
             | Ty::Fn { .. }
             | Ty::TaskHandle(_) => (8, 8),
             Ty::Named { name, .. } if name == "Channel" || name == "Vector" => (8, 8),
-            Ty::Named { .. } if self.enum_variants(ty).is_some() => (self.enum_size(ty), 8),
+            Ty::Named { .. } if self.enum_variants(ty).is_some() => {
+                let key = format!("{ty:?}");
+                if !visiting.insert(key.clone()) {
+                    return None;
+                }
+                let variants = self.enum_variants(ty).unwrap_or_default();
+                let mut payload = 0usize;
+                for fields in &variants {
+                    let (_, size) = self.payload_layout_inner(fields, visiting)?;
+                    payload = payload.max(size);
+                }
+                visiting.remove(&key);
+                (8 + payload, 8)
+            }
             Ty::Tuple(items) => {
                 let mut offset = 0usize;
                 let mut align = 1usize;
                 for item in items {
-                    let (size, item_align) = self.layout(item)?;
+                    let (size, item_align) = self.layout_inner(item, visiting)?;
                     offset = offset.div_ceil(item_align) * item_align + size;
                     align = align.max(item_align);
                 }
                 (offset.div_ceil(align) * align, align)
             }
             Ty::Range(inner) => {
-                let (size, align) = self.layout(inner)?;
+                let (size, align) = self.layout_inner(inner, visiting)?;
                 let total = (size.div_ceil(align) * align) + size;
                 (total.div_ceil(align) * align, align)
             }
             Ty::Array { element, len } => {
-                let (elem_size, elem_align) = self.layout(element)?;
+                let (elem_size, elem_align) = self.layout_inner(element, visiting)?;
                 (elem_size * usize::try_from((*len)?).ok()?, elem_align)
             }
             Ty::Named { name, args } if args.is_empty() => {
@@ -858,13 +1246,18 @@ impl<'a> Emitter<'a> {
                 if *opaque {
                     return None;
                 }
+                let key = format!("{ty:?}");
+                if !visiting.insert(key.clone()) {
+                    return None;
+                }
                 let mut offset = 0usize;
                 let mut align = 1usize;
                 for (_, field_ty) in fields {
-                    let (field_size, field_align) = self.layout(field_ty)?;
+                    let (field_size, field_align) = self.layout_inner(field_ty, visiting)?;
                     offset = offset.div_ceil(field_align) * field_align + field_size;
                     align = align.max(field_align);
                 }
+                visiting.remove(&key);
                 (offset.div_ceil(align) * align, align)
             }
             _ => return None,
@@ -996,16 +1389,25 @@ impl<'a> Emitter<'a> {
     /// starts 8 bytes into the value, after the tag), plus the total
     /// payload size. Field alignment is natural, capped at 8.
     fn payload_layout(&self, fields: &[Ty]) -> (Vec<usize>, usize) {
+        self.payload_layout_inner(fields, &mut std::collections::HashSet::new())
+            .unwrap_or_default()
+    }
+
+    fn payload_layout_inner(
+        &self,
+        fields: &[Ty],
+        visiting: &mut std::collections::HashSet<String>,
+    ) -> Option<(Vec<usize>, usize)> {
         let mut offsets = Vec::new();
         let mut offset = 0usize;
         for field in fields {
-            let (size, align) = self.layout(field).unwrap_or((8, 8));
+            let (size, align) = self.layout_inner(field, visiting)?;
             let align = align.clamp(1, 8);
             offset = offset.div_ceil(align) * align;
             offsets.push(offset);
             offset += size;
         }
-        (offsets, offset.div_ceil(8) * 8)
+        Some((offsets, offset.div_ceil(8) * 8))
     }
 
     /// Total size of an enum value: 8-byte tag plus payload slots.
@@ -1034,6 +1436,7 @@ impl<'a> Emitter<'a> {
         let llvm = self.llvm_ty(enum_ty);
         let slot = self.fresh();
         self.line(format!("  {slot} = alloca {llvm}, align 8"));
+        self.line(format!("  store {llvm} zeroinitializer, ptr {slot}"));
         self.line(format!("  store i64 {tag}, ptr {slot}"));
         let variants = self.enum_variants(enum_ty).unwrap_or_default();
         let layout_fields: Vec<Ty> = variants.get(variant).cloned().unwrap_or_default();
@@ -1131,6 +1534,14 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 } else if self.enum_variants(ty).is_some() {
+                    if self.layout(ty).is_none() {
+                        self.unsupported(
+                            &format!(
+                                "recursive by-value type `{ty}` (infinite size; use a Channel, Vector or reference for indirection)"
+                            ),
+                            Span::new(0, 0),
+                        );
+                    }
                     let slots = (self.enum_size(ty) - 8) / 8;
                     format!("{{ i64, [{slots} x i64] }}")
                 } else if args.is_empty()
@@ -1141,10 +1552,7 @@ impl<'a> Emitter<'a> {
                 {
                     format!("%struct.{}", sanitize(name))
                 } else {
-                    self.unsupported(
-                        &format!("type {ty} (generics have no monomorphization yet)"),
-                        Span::new(0, 0),
-                    );
+                    self.unsupported(&format!("type {ty}"), Span::new(0, 0));
                     "i64".to_owned()
                 }
             }
@@ -1209,6 +1617,9 @@ impl<'a> Emitter<'a> {
         for (index, local) in body.locals.iter().enumerate() {
             let ty = self.storage_ty(&local.ty);
             let _ = writeln!(self.out, "  %local{index} = alloca {ty}");
+            // Zero-initialized so dropping a not-yet-assigned or
+            // already-moved local is a safe no-op (null heap leaves).
+            let _ = writeln!(self.out, "  store {ty} zeroinitializer, ptr %local{index}");
         }
         for (i, local) in body.params.iter().enumerate() {
             let ty = self.llvm_ty(body.local_ty(*local));
@@ -1237,9 +1648,15 @@ impl<'a> Emitter<'a> {
                     let value = self.rvalue(rvalue, &place.ty, stmt.span);
                     self.store_place(place, &value);
                 }
+                StatementKind::Drop(place) => {
+                    if self.needs_drop(&place.ty) {
+                        let addr = self.place_addr(place);
+                        let ty = place.ty.clone();
+                        self.drop_value_at(&addr, &ty, true);
+                    }
+                }
                 StatementKind::StorageLive(_)
                 | StatementKind::StorageDead(_)
-                | StatementKind::Drop(_)
                 | StatementKind::Nop => {}
             }
         }
@@ -1249,6 +1666,19 @@ impl<'a> Emitter<'a> {
     fn store_place(&mut self, place: &Place, value: &str) {
         if place.ty == Ty::Unit {
             return;
+        }
+        // Compiler temps are reused across loop iterations: drop a
+        // previous iteration's discarded value before overwriting.
+        // (User locals get an explicit MIR Drop on reassignment, and
+        // let/binding locals are dropped at scope exit.)
+        if place.projections.is_empty() {
+            let is_temp = self.body.is_some_and(|body| {
+                body.locals[place.local.0 as usize].kind == nexa_mir::LocalKind::Temp
+            });
+            if is_temp && self.needs_drop(&place.ty) {
+                let ty = place.ty.clone();
+                self.drop_value_at(&format!("%local{}", place.local.0), &ty, true);
+            }
         }
         let addr = self.place_addr(place);
         let ty = self.llvm_ty(&place.ty);
@@ -1439,6 +1869,13 @@ impl<'a> Emitter<'a> {
                 let ty = self.llvm_ty(&place.ty);
                 let loaded = self.fresh();
                 self.line(format!("  {loaded} = load {ty}, ptr {addr}, align 1"));
+                if matches!(operand, Operand::Move(_)) && self.needs_drop(&place.ty) {
+                    // Ownership transfers to the consumer; null the
+                    // source's heap leaves so its scope drop (and any
+                    // conditional-move path) cannot double-free.
+                    let place_ty = place.ty.clone();
+                    self.drop_value_at(&addr, &place_ty, false);
+                }
                 loaded
             }
             Operand::Constant(constant, ty) => self.constant(constant, ty),
@@ -1644,7 +2081,9 @@ impl<'a> Emitter<'a> {
                 let mut place = collection.clone();
                 place.projections.push(Projection::Index(index.clone()));
                 place.ty = expected.clone();
-                self.operand(&Operand::Copy(place))
+                // Consuming iteration: the binding owns the element,
+                // so null the collection slot like a move.
+                self.operand(&Operand::Move(place))
             }
         }
     }
@@ -1783,9 +2222,20 @@ impl<'a> Emitter<'a> {
             );
             return "0".to_owned();
         }
+        if matches!(lhs_ty, Ty::Reference { .. }) {
+            // Reference equality compares the pointees, exactly like
+            // the VM (`values_equal` dereferences `Value::Ref`): two
+            // distinct `String`/`i64`/etc. values with equal contents
+            // are equal through `&`/`&mut`. Comparing the reference
+            // addresses instead was a VM/native parity bug.
+            return self.reference_binary(op, lhs, rhs, span);
+        }
+        if lhs_ty == Ty::Unit && matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+            return if op == BinaryOp::Eq { "1" } else { "0" }.to_owned();
+        }
         if matches!(
             lhs_ty,
-            Ty::Reference { .. } | Ty::Fn { .. } | Ty::FnPointer { .. } | Ty::TaskHandle(_)
+            Ty::Fn { .. } | Ty::FnPointer { .. } | Ty::TaskHandle(_)
         ) {
             let left = self.operand(lhs);
             let right = self.operand(rhs);
@@ -1905,21 +2355,7 @@ impl<'a> Emitter<'a> {
                 ));
                 out
             }
-            BinaryOp::Eq | BinaryOp::NotEq => {
-                let equal = self.fresh();
-                self.line(format!(
-                    "  {equal} = call i32 @nexa_str_eq(ptr {left}, ptr {right})"
-                ));
-                let byte = self.fresh();
-                self.line(format!("  {byte} = trunc i32 {equal} to i8"));
-                if op == BinaryOp::Eq {
-                    byte
-                } else {
-                    let out = self.fresh();
-                    self.line(format!("  {out} = xor i8 {byte}, 1"));
-                    out
-                }
-            }
+            BinaryOp::Eq | BinaryOp::NotEq => self.string_eq_values(op, &left, &right),
             BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
                 let compared = self.fresh();
                 self.line(format!(
@@ -1939,6 +2375,136 @@ impl<'a> Emitter<'a> {
             }
             _ => {
                 self.unsupported("this operator on String", span);
+                "0".to_owned()
+            }
+        }
+    }
+
+    /// Content equality of two string values (pointers to
+    /// NUL-terminated bytes), for `==`/`!=`.
+    fn string_eq_values(&mut self, op: BinaryOp, left: &str, right: &str) -> String {
+        let equal = self.fresh();
+        self.line(format!(
+            "  {equal} = call i32 @nexa_str_eq(ptr {left}, ptr {right})"
+        ));
+        let byte = self.fresh();
+        self.line(format!("  {byte} = trunc i32 {equal} to i8"));
+        if op == BinaryOp::Eq {
+            byte
+        } else {
+            let out = self.fresh();
+            self.line(format!("  {out} = xor i8 {byte}, 1"));
+            out
+        }
+    }
+
+    /// Identity equality of two pointer-like values, for `==`/`!=`.
+    fn ptr_eq_values(&mut self, op: BinaryOp, left: &str, right: &str) -> String {
+        let pred = if op == BinaryOp::Eq { "eq" } else { "ne" };
+        let cmp = self.fresh();
+        self.line(format!("  {cmp} = icmp {pred} ptr {left}, {right}"));
+        let out = self.fresh();
+        self.line(format!("  {out} = zext i1 {cmp} to i8"));
+        out
+    }
+
+    /// `==`/`!=` on references: compare the pointees, matching the
+    /// VM. Ordering comparisons of references are rejected by
+    /// semantic analysis (`is_orderable`), so they stay `NX0501`
+    /// here as a defensive fallback.
+    fn reference_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: &Operand,
+        rhs: &Operand,
+        span: Span,
+    ) -> String {
+        if !matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+            self.unsupported("ordering comparison of references", span);
+            return "0".to_owned();
+        }
+        let inner = match lhs.ty() {
+            Ty::Reference { inner, .. } => (**inner).clone(),
+            other => other.clone(),
+        };
+        // A reference value is the address of the pointee's slot.
+        let left_addr = self.operand(lhs);
+        let right_addr = self.operand(rhs);
+        self.pointee_eq(op, &inner, &left_addr, &right_addr, span)
+    }
+
+    /// Equality of the values of type `ty` stored at `left_addr` /
+    /// `right_addr` (the pointee comparison behind reference
+    /// equality, recursing through nested references). Scalars and
+    /// strings compare by value/content; pointer-like values
+    /// (raw pointers, function values, task handles, channels)
+    /// compare by identity, as on the VM. Aggregate pointees
+    /// (structs/enums/`Option`/`Result`/`Vector`/tuples/arrays)
+    /// remain `NX0501`, exactly like owned aggregate equality —
+    /// never a silent address comparison.
+    fn pointee_eq(
+        &mut self,
+        op: BinaryOp,
+        ty: &Ty,
+        left_addr: &str,
+        right_addr: &str,
+        span: Span,
+    ) -> String {
+        let load = |emitter: &mut Self, llvm_ty: &str, addr: &str| {
+            let loaded = emitter.fresh();
+            emitter.line(format!("  {loaded} = load {llvm_ty}, ptr {addr}, align 1"));
+            loaded
+        };
+        match ty {
+            Ty::Unit => {
+                if op == BinaryOp::Eq {
+                    "1".to_owned()
+                } else {
+                    "0".to_owned()
+                }
+            }
+            Ty::Str => {
+                let left = load(self, "ptr", left_addr);
+                let right = load(self, "ptr", right_addr);
+                self.string_eq_values(op, &left, &right)
+            }
+            Ty::Reference { inner, .. } => {
+                let left = load(self, "ptr", left_addr);
+                let right = load(self, "ptr", right_addr);
+                let inner = (**inner).clone();
+                self.pointee_eq(op, &inner, &left, &right, span)
+            }
+            Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) => {
+                let llvm_ty = self.llvm_ty(ty);
+                let left = load(self, &llvm_ty, left_addr);
+                let right = load(self, &llvm_ty, right_addr);
+                let pred = match (op, ty.is_float()) {
+                    (BinaryOp::Eq, true) => "oeq",
+                    (BinaryOp::NotEq, true) => "one",
+                    (BinaryOp::Eq, false) => "eq",
+                    _ => "ne",
+                };
+                let cmp_op = if ty.is_float() { "fcmp" } else { "icmp" };
+                let cmp = self.fresh();
+                self.line(format!(
+                    "  {cmp} = {cmp_op} {pred} {llvm_ty} {left}, {right}"
+                ));
+                let out = self.fresh();
+                self.line(format!("  {out} = zext i1 {cmp} to i8"));
+                out
+            }
+            Ty::Pointer { .. } | Ty::Fn { .. } | Ty::FnPointer { .. } | Ty::TaskHandle(_) => {
+                let left = load(self, "ptr", left_addr);
+                let right = load(self, "ptr", right_addr);
+                self.ptr_eq_values(op, &left, &right)
+            }
+            Ty::Named { name, .. } if name == "Channel" => {
+                let left = load(self, "ptr", left_addr);
+                let right = load(self, "ptr", right_addr);
+                self.ptr_eq_values(op, &left, &right)
+            }
+            _ => {
+                self.unsupported(&format!("equality/comparison of aggregate type {ty}"), span);
                 "0".to_owned()
             }
         }
@@ -2136,6 +2702,11 @@ impl<'a> Emitter<'a> {
                     self.line(format!("  {loaded} = load {ty}, ptr {result_ptr}"));
                     self.store_place(destination, &loaded);
                 }
+                // Result loaded (ownership transferred); free the
+                // argument block and task struct.
+                self.line(format!(
+                    "  call void @nexa_task_await_finish(ptr {handle_value})"
+                ));
                 let _ = span;
                 self.line(format!("  br label %bb{}", target.0));
             }
@@ -2150,7 +2721,8 @@ impl<'a> Emitter<'a> {
             );
             return;
         };
-        let (offsets, _, total) = self.task_args_layout(callee);
+        let (offsets, result_offset, total) = self.task_args_layout(callee);
+        let ret_ty = callee.ret_ty.clone();
         let args_ptr = self.fresh();
         self.line(format!(
             "  {args_ptr} = call ptr @nexa_alloc(i64 {})",
@@ -2165,9 +2737,12 @@ impl<'a> Emitter<'a> {
             let addr = self.byte_offset(&args_ptr, offsets.get(index).copied().unwrap_or(0));
             self.line(format!("  store {ty} {value}, ptr {addr}"));
         }
+        let glue = self
+            .glue_name(&ret_ty, true)
+            .map_or_else(|| "null".to_owned(), |g| format!("@{g}"));
         let handle = self.fresh();
         self.line(format!(
-            "  {handle} = call ptr @nexa_task_spawn(ptr @nexa_tramp_{}, ptr {args_ptr})",
+            "  {handle} = call ptr @nexa_task_spawn(ptr @nexa_tramp_{}, ptr {args_ptr}, ptr {glue}, i64 {result_offset})",
             sanitize(function)
         ));
         self.store_place(destination, &handle);
@@ -2254,6 +2829,22 @@ impl<'a> Emitter<'a> {
                     self.line(format!(
                         "  {sent} = call i32 @nexa_channel_send(ptr {channel}, ptr {slot})"
                     ));
+                    if self.needs_drop(value_arg.ty()) {
+                        // Closed channel: the value was not queued, so
+                        // ownership stays here and it is dropped.
+                        let cmp = self.fresh();
+                        self.line(format!("  {cmp} = icmp eq i32 {sent}, 0"));
+                        let id = self.tmp;
+                        self.tmp += 1;
+                        self.line(format!(
+                            "  br i1 {cmp}, label %send_drop{id}, label %send_done{id}"
+                        ));
+                        self.line(format!("send_drop{id}:"));
+                        let value_ty = value_arg.ty().clone();
+                        self.drop_value_at(&slot, &value_ty, true);
+                        self.line(format!("  br label %send_done{id}"));
+                        self.line(format!("send_done{id}:"));
+                    }
                     let byte = self.fresh();
                     self.line(format!("  {byte} = trunc i32 {sent} to i8"));
                     self.store_place(destination, &byte);
@@ -2973,6 +3564,10 @@ impl<'a> Emitter<'a> {
                 self.line(format!(
                     "  call i32 (ptr, ...) @printf(ptr {fmt}, ptr {value})"
                 ));
+                if matches!(arg, Operand::Move(_)) {
+                    // print consumes its argument.
+                    self.line(format!("  call void @nexa_free_owned(ptr {value})"));
+                }
             }
             Ty::Int(int) => {
                 let (fmt, promoted) = if int.bits() >= 64 {
@@ -3026,6 +3621,7 @@ impl<'a> Emitter<'a> {
                 self.line(format!(
                     "  call i32 (ptr, ...) @printf(ptr {fmt}, ptr {text})"
                 ));
+                self.line(format!("  call void @nexa_free_owned(ptr {text})"));
             }
             Ty::Pointer { .. } | Ty::Reference { .. } | Ty::FnPointer { .. } => {
                 let fmt = self.string_global("%p\n");
@@ -3171,7 +3767,7 @@ pub fn is_static_library(path: &Path) -> bool {
 
 #[cfg(test)]
 mod link_args_tests {
-    use super::{library_link_args, PathBuf, TargetOs};
+    use super::{library_link_args, runtime_link_args, PathBuf, TargetOs};
 
     fn dirs() -> Vec<PathBuf> {
         vec![PathBuf::from("/tmp/nexa-libs")]
@@ -3194,6 +3790,13 @@ mod link_args_tests {
     fn elf_link_args_include_rpath() {
         let args = library_link_args(&dirs(), &["dynx".to_owned()], TargetOs::Elf);
         assert!(args.iter().any(|a| a == "-Wl,-rpath,/tmp/nexa-libs"));
+    }
+
+    #[test]
+    fn runtime_link_args_per_os() {
+        assert_eq!(runtime_link_args(TargetOs::Windows), vec!["-lws2_32"]);
+        assert_eq!(runtime_link_args(TargetOs::Elf), vec!["-pthread", "-lm"]);
+        assert_eq!(runtime_link_args(TargetOs::MacOs), vec!["-pthread", "-lm"]);
     }
 
     #[test]

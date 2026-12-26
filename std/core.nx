@@ -1,9 +1,11 @@
 module core;
 
-// Core helpers: comparisons, assertions and Option/Result utilities
-// for the concrete types the standard library uses. NEXA has no
-// monomorphization yet, so these are intentionally concrete
-// (i64/f64/String) rather than generic.
+// Core helpers: comparisons, assertions and Option/Result utilities.
+// Generic functions are monomorphized per instantiation (v0.2.0), so
+// the Option helpers below also come in generic form; comparisons
+// stay concrete (i64/f64) because operators do not apply to a bare
+// type parameter `T` yet, and Vector helpers stay concrete because
+// the vector intrinsics are per element type.
 
 pub fn min_i64(a: i64, b: i64) -> i64 {
     if a < b {
@@ -108,5 +110,28 @@ pub fn is_err_str(value: &Result<String, String>) -> bool {
     match *value {
         Ok(_) => false,
         Err(_) => true,
+    }
+}
+
+// Generic Option helpers (monomorphized per element type). The
+// concrete *_i64 / *_str versions above remain for compatibility.
+pub fn is_some<T>(value: &Option<T>) -> bool {
+    match *value {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pub fn is_none<T>(value: &Option<T>) -> bool {
+    match *value {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+pub fn unwrap_or<T>(value: Option<T>, default_value: T) -> T {
+    match value {
+        Some(inner) => inner,
+        None => default_value,
     }
 }

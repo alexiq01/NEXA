@@ -131,7 +131,7 @@ struct Builder<'a> {
     blocks: Vec<BlockBuilder>,
     current: usize,
     local_map: HashMap<HirLocalId, LocalId>,
-    loop_stack: Vec<(BlockId, BlockId)>, // (break, continue)
+    loop_stack: Vec<(BlockId, BlockId, usize)>, // (break, continue, scope depth)
     scopes: Vec<Vec<LocalId>>,
     borrow_next: u32,
     type_defs: &'a HashMap<String, TypeDef>,
@@ -179,12 +179,16 @@ fn lower_function(function: &HirFunction, type_defs: &HashMap<String, TypeDef>) 
     for param in &params {
         builder.push_stmt(StatementKind::StorageLive(*param), function.span);
     }
-    let result = builder.lower_block(&function.body, Mode::Consume, true);
+    // Parameters live in the outermost scope: they are owned by the
+    // callee and dropped at function exit (or on an early return),
+    // unless moved out into the return place or another owner.
+    let result = builder.lower_block_inner(&function.body, Mode::Consume, true, params.clone());
     builder.assign(
         Place::local(LocalId(0), function.ret.clone(), function.span),
         Rvalue::Use(result),
         function.span,
     );
+    builder.exit_scope(function.span);
     builder.terminate(Terminator::Return);
     let blocks = builder
         .blocks
@@ -197,6 +201,7 @@ fn lower_function(function: &HirFunction, type_defs: &HashMap<String, TypeDef>) 
     Body {
         name: function.qualified_name.clone(),
         is_task: function.is_task,
+        generics: function.generics.clone(),
         params,
         locals: builder.locals,
         blocks,
@@ -250,6 +255,7 @@ impl Builder<'_> {
 
     fn temp(&mut self, ty: Ty, span: Span) -> LocalId {
         let id = LocalId(u32::try_from(self.locals.len()).unwrap_or(u32::MAX));
+        let needs_drop = !is_copy(&ty, self.type_defs);
         self.locals.push(LocalDecl {
             name: None,
             ty,
@@ -257,7 +263,28 @@ impl Builder<'_> {
             kind: LocalKind::Temp,
             span,
         });
+        // A temp holding an owned value is dropped at the end of the
+        // lexical scope that created it, unless it was moved out
+        // first (the native backend nulls moved-from places, so the
+        // drop is then a no-op). This is what frees discarded call
+        // results, concat operands, borrow-of-temporary storage and
+        // similar transient values. Temps whose value escapes the
+        // current scope (block-tail materialization, match/for
+        // ownership scopes) are re-registered by their creators.
+        if needs_drop {
+            self.register_scope_local(id);
+        }
         id
+    }
+
+    /// Remove `local` from the innermost scope's drop list (its
+    /// ownership is managed by an explicit scope or a parent scope).
+    fn unregister_scope_local(&mut self, local: LocalId) {
+        if let Some(scope) = self.scopes.last_mut() {
+            if let Some(pos) = scope.iter().rposition(|l| *l == local) {
+                scope.remove(pos);
+            }
+        }
     }
 
     fn assign(&mut self, place: Place, rvalue: Rvalue, span: Span) {
@@ -316,6 +343,27 @@ impl Builder<'_> {
             }
         }
     }
+
+    /// Emit drops for every local/temp in scopes at or inside
+    /// `depth`, innermost first, without popping the scopes. Used on
+    /// `return` (depth 0), `break` and `continue` (the loop's scope
+    /// depth), where control leaves scopes without reaching their
+    /// normal exit. Values already moved out drop as no-ops.
+    fn drop_scopes_from(&mut self, depth: usize, span: Span) {
+        let locals: Vec<LocalId> = self
+            .scopes
+            .iter()
+            .skip(depth)
+            .rev()
+            .flat_map(|scope| scope.iter().rev().copied())
+            .collect();
+        for local in locals {
+            let ty = self.locals[local.0 as usize].ty.clone();
+            if !is_copy(&ty, self.type_defs) {
+                self.push_stmt(StatementKind::Drop(Place::local(local, ty, span)), span);
+            }
+        }
+    }
 }
 
 impl Builder<'_> {
@@ -342,6 +390,14 @@ impl Builder<'_> {
                 // before the caller reads it.
                 if !outermost && operand.place().is_some() && !self.current_terminated() {
                     let temp = self.temp(tail.ty.clone(), tail.span);
+                    // The materialized value escapes this block, so
+                    // its drop belongs to the parent scope, not the
+                    // block scope that is about to exit.
+                    self.unregister_scope_local(temp);
+                    if self.scopes.len() >= 2 && !is_copy(&tail.ty, self.type_defs) {
+                        let depth = self.scopes.len() - 2;
+                        self.scopes[depth].push(temp);
+                    }
                     self.assign_operand(
                         Place::local(temp, tail.ty.clone(), tail.span),
                         operand,
@@ -354,11 +410,12 @@ impl Builder<'_> {
             }
             None => Operand::Constant(Constant::Unit, Ty::Unit),
         };
-        if outermost {
-            self.scopes.pop();
-        } else {
+        if !outermost {
             self.exit_scope(block.span);
         }
+        // The outermost scope stays on the stack: `lower_function`
+        // assigns the tail value to the return place first, then
+        // exits the scope (dropping params/locals/temps) and returns.
         result
     }
 
@@ -383,15 +440,20 @@ impl Builder<'_> {
                     operand,
                     stmt.span,
                 );
+                // Early return: drop everything still owned (the
+                // return value itself was moved into `_0` above).
+                self.drop_scopes_from(0, stmt.span);
                 self.terminate(Terminator::Return);
             }
             HirStmtKind::Break => {
-                if let Some((target, _)) = self.loop_stack.last().copied() {
+                if let Some((target, _, depth)) = self.loop_stack.last().copied() {
+                    self.drop_scopes_from(depth, stmt.span);
                     self.terminate(Terminator::Goto(target));
                 }
             }
             HirStmtKind::Continue => {
-                if let Some((_, target)) = self.loop_stack.last().copied() {
+                if let Some((_, target, depth)) = self.loop_stack.last().copied() {
+                    self.drop_scopes_from(depth, stmt.span);
                     self.terminate(Terminator::Goto(target));
                 }
             }
@@ -491,7 +553,25 @@ impl Builder<'_> {
             HirExprKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, expr, mode),
             HirExprKind::Assign { target, value } => {
                 let place = self.lower_place(target);
-                let operand = self.lower_expr(value, Mode::Consume);
+                let mut operand = self.lower_expr(value, Mode::Consume);
+                // Self-assignment (`a = a`, `v[0] = v[1]`, `p = p.a`):
+                // materialize the moved value into a temp first, so
+                // dropping the old target value cannot invalidate the
+                // operand (ownership sees a move out, then a move in).
+                if let Operand::Move(source) = &operand {
+                    if places_overlap(source, &place) {
+                        let temp = self.temp(source.ty.clone(), span);
+                        let temp_place = Place::local(temp, source.ty.clone(), span);
+                        self.assign_operand(temp_place.clone(), operand, span);
+                        operand = Operand::Move(temp_place);
+                    }
+                }
+                // Reassignment frees the old value. The new value is
+                // already evaluated (and a self-assignment has moved
+                // the old value out, so its drop is a no-op).
+                if !is_copy(&place.ty, self.type_defs) {
+                    self.push_stmt(StatementKind::Drop(place.clone()), span);
+                }
                 self.assign_operand(place, operand, span);
                 Operand::Constant(Constant::Unit, Ty::Unit)
             }
@@ -513,7 +593,7 @@ impl Builder<'_> {
                     otherwise: exit,
                 });
                 self.switch_to(body_block);
-                self.loop_stack.push((exit, header));
+                self.loop_stack.push((exit, header, self.scopes.len()));
                 self.lower_block(body, Mode::Read, false);
                 self.loop_stack.pop();
                 self.goto(header);
@@ -525,7 +605,7 @@ impl Builder<'_> {
                 let exit = self.new_block();
                 self.goto(header);
                 self.switch_to(header);
-                self.loop_stack.push((exit, header));
+                self.loop_stack.push((exit, header, self.scopes.len()));
                 self.lower_block(body, Mode::Read, false);
                 self.loop_stack.pop();
                 self.goto(header);
@@ -592,6 +672,7 @@ impl Builder<'_> {
                 let operand = self.lower_expr(value, Mode::Consume);
                 let ret_ty = self.locals[0].ty.clone();
                 self.assign_operand(Place::local(LocalId(0), ret_ty, span), operand, span);
+                self.drop_scopes_from(0, span);
                 self.terminate(Terminator::Return);
                 let next = self.new_block();
                 self.switch_to(next);
@@ -900,8 +981,14 @@ impl Builder<'_> {
             );
             (Place::local(temp, scrutinee.ty.clone(), span), Some(temp))
         };
-        self.scopes.push(scrut_temp.into_iter().collect());
+        // The result temp escapes the match, so it is registered in
+        // the enclosing scope; the scrutinee temp is owned by the
+        // scrutinee scope pushed below.
         let result = self.temp(expr.ty.clone(), span);
+        if let Some(scrut_temp) = scrut_temp {
+            self.unregister_scope_local(scrut_temp);
+        }
+        self.scopes.push(scrut_temp.into_iter().collect());
         let join = self.new_block();
         for arm in arms {
             let arm_bb = self.new_block();
@@ -1237,7 +1324,7 @@ impl Builder<'_> {
             Operand::Copy(Place::local(current, binding_ty.clone(), span)),
             span,
         );
-        self.loop_stack.push((exit, increment));
+        self.loop_stack.push((exit, increment, self.scopes.len()));
         self.lower_block_inner(body, Mode::Read, false, vec![binding]);
         self.loop_stack.pop();
         self.goto(increment);
@@ -1302,6 +1389,7 @@ impl Builder<'_> {
             collection_operand,
             span,
         );
+        self.unregister_scope_local(collection);
         self.scopes.push(vec![collection]);
         let index_ty = Ty::Int(IntTy::Usize);
         let index = self.temp(index_ty.clone(), span);
@@ -1370,7 +1458,7 @@ impl Builder<'_> {
                 span,
             );
         }
-        self.loop_stack.push((exit, increment));
+        self.loop_stack.push((exit, increment, self.scopes.len()));
         self.lower_block_inner(body, Mode::Read, false, vec![binding]);
         self.loop_stack.pop();
         self.goto(increment);
@@ -1397,4 +1485,26 @@ impl Builder<'_> {
         self.exit_scope(span);
         Operand::Constant(Constant::Unit, Ty::Unit)
     }
+}
+
+/// Whether two places may refer to overlapping storage: same local
+/// and one projection path is a prefix of the other (index
+/// projections compare by position only, conservatively).
+fn places_overlap(a: &Place, b: &Place) -> bool {
+    if a.local != b.local {
+        return false;
+    }
+    let shared = a.projections.len().min(b.projections.len());
+    a.projections[..shared]
+        .iter()
+        .zip(&b.projections[..shared])
+        .all(|(x, y)| match (x, y) {
+            (Projection::Field { index: i, .. }, Projection::Field { index: j, .. }) => i == j,
+            (Projection::Index(_), Projection::Index(_))
+            | (Projection::Deref, Projection::Deref) => true,
+            (Projection::Downcast { index: i, .. }, Projection::Downcast { index: j, .. }) => {
+                i == j
+            }
+            _ => false,
+        })
 }

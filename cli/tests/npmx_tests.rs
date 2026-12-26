@@ -108,9 +108,8 @@ fn two_package_build_run_vm_and_native() {
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     assert_eq!(out.stdout, "42\n42\n");
 
-    // The native target is NX0501 on Windows (POSIX/pthread runtime);
-    // the VM half above still runs there.
-    if cfg!(not(windows)) && clang_available() {
+    // Native target runs on Windows too (Win32 runtime shim).
+    if clang_available() {
         let out = nexac(&app, &["run", "--target", "native"]);
         assert_eq!(out.code, 0, "stderr: {}", out.stderr);
         assert_eq!(out.stdout, "42\n42\n");
@@ -331,8 +330,6 @@ fn link_libs_reach_native_linker() {
     let (root, app) = two_package_project("link");
     // A bogus library must fail the native link (proving [link]
     // libs are really passed), while the VM build ignores them.
-    // The VM half runs everywhere; the native half is skipped on
-    // Windows, where the native target is NX0501.
     write(
         &root.join("mathlib/nexa.toml"),
         "[package]\nname = \"mathlib\"\nversion = \"1.2.0\"\nedition = \"1\"\n\n\
@@ -341,7 +338,6 @@ fn link_libs_reach_native_linker() {
     let out = nexac(&app, &["build"]);
     assert_eq!(out.code, 0, "vm ignores link libs: {}", out.stderr);
 
-    #[cfg(not(windows))]
     {
         if !clang_available() {
             eprintln!("skipping native link test: clang unavailable");
@@ -355,11 +351,15 @@ fn link_libs_reach_native_linker() {
             out.stderr
         );
 
-        // A real library links fine after update.
+        // A real library links fine after update (libm on POSIX,
+        // Winsock2 on Windows — there is no libm there).
+        let real_lib = if cfg!(windows) { "ws2_32" } else { "m" };
         write(
             &root.join("mathlib/nexa.toml"),
-            "[package]\nname = \"mathlib\"\nversion = \"1.2.0\"\nedition = \"1\"\n\n\
-             [link]\nlibs = [\"m\"]\n",
+            &format!(
+                "[package]\nname = \"mathlib\"\nversion = \"1.2.0\"\nedition = \"1\"\n\n\
+                 [link]\nlibs = [\"{real_lib}\"]\n"
+            ),
         );
         let out = nexac(&app, &["update"]);
         assert_eq!(out.code, 0, "stderr: {}", out.stderr);

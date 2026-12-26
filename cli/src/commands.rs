@@ -546,22 +546,6 @@ fn cmd_check(args: &[String]) -> i32 {
     0
 }
 
-/// Why the native target cannot build on this host OS, if it cannot.
-/// The native runtime (`runtime/native/nexa_runtime.c`) is POSIX
-/// (pthread/unistd), so on Windows the native target is honestly
-/// unsupported for now instead of failing inside clang with a raw
-/// `pthread.h` error. Parameterized by OS name for unit tests.
-fn native_unsupported_reason(os: &str) -> Option<&'static str> {
-    if os == "windows" {
-        Some(
-            "native target is not supported on Windows yet; use --target vm \
-             (the native runtime is POSIX/pthread-based)",
-        )
-    } else {
-        None
-    }
-}
-
 /// Build to `output`; reports errors and returns the exit code on failure.
 fn build_to(
     resolved: &Resolved,
@@ -590,10 +574,6 @@ fn build_to(
             }
         },
         Target::Native => {
-            if let Some(reason) = native_unsupported_reason(std::env::consts::OS) {
-                eprintln!("error[NX0501]: {reason}");
-                return Err(1);
-            }
             let options = CompileOptions {
                 output: output.to_path_buf(),
                 // [link] libs from the project and its dependencies.
@@ -1511,38 +1491,31 @@ vm (default)
 
 native
     LLVM IR compiled and linked with clang into an executable.
-    Not supported on Windows yet (the native runtime is
-    POSIX/pthread-based; NX0501 there — use the vm target).
+    Windows uses the Win32 runtime shim (SRWLOCK/condition
+    variables/CreateThread/Winsock2); it is syntax-checked but
+    not yet verified on a real Windows machine, and repr(C)
+    struct-by-value FFI is NX0501 there (Win64 ABI classification
+    not implemented; scalar/pointer FFI works).
     FFI to C directly and to C++/Rust through C ABI bridges, OS
     threads for tasks, real stdin/stdout/argv. Resource contracts:
-    timeout watchdog and memory via setrlimit (Linux), cpu declared
-    but not pinned. Integer overflow wraps; strings are
-    NUL-terminated (embedded NUL truncates) and native strings and
-    vectors are leaked until process exit. Aggregate (struct/enum/
+    timeout watchdog; memory via setrlimit (Linux) or a job-object
+    process memory limit (Windows); cpu declared but not pinned. Integer overflow wraps; strings are
+    NUL-terminated (embedded NUL truncates); native strings and
+    vectors (including nested aggregates, queued channel elements
+    and un-awaited task results) are freed at scope exit/drop, but
+    values live across a panic are not dropped. Aggregate (struct/enum/
     vector/tuple/array) equality is NX0501; match instead.
 
 both
     Enums, Option/Result and `?`, the full stdlib (std::core,
     strings, collections, io, filesystem, math, time, concurrency,
     networking), multi-module programs, ownership checking.
-    Generics have no monomorphization yet on either target, so the
-    stdlib uses concrete types (Vector<i64>, Option<String>, ...).
+    Generics are monomorphized per concrete instantiation on both
+    targets; stdlib comparisons/Vector helpers use concrete types
+    (Vector<i64>, ...; core Option helpers are generic), and native
+    Vector<T> supports only
+    i64/String elements (NX0501 otherwise).
 "
     );
     0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::native_unsupported_reason;
-
-    #[test]
-    fn native_target_unsupported_on_windows_only() {
-        let reason = native_unsupported_reason("windows").expect("windows unsupported");
-        assert!(reason.contains("not supported on Windows"));
-        assert!(reason.contains("--target vm"));
-        assert!(native_unsupported_reason("linux").is_none());
-        assert!(native_unsupported_reason("macos").is_none());
-        assert!(native_unsupported_reason("android").is_none());
-    }
 }

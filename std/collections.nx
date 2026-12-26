@@ -128,3 +128,38 @@ pub fn contains_str(values: &Vector<String>, needle: &String) -> bool {
     }
     return false;
 }
+
+// Sort strings ascending (lexicographic, like `<` on String).
+// Insertion sort: O(n^2), fine for the small vectors this stdlib
+// targets; sort_i64 uses the runtime's qsort instead.
+pub fn sort_str(values: &mut Vector<String>) {
+    let count = __nexa_vec_len_str(values);
+    var i: i64 = 1;
+    while i < count {
+        var j: i64 = i;
+        while j > 0 {
+            let current = __nexa_vec_get_str(values, j);
+            let previous = __nexa_vec_get_str(values, j - 1);
+            if previous <= current {
+                break;
+            }
+            __nexa_vec_set_str(values, j, previous);
+            __nexa_vec_set_str(values, j - 1, current);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+pub fn reverse_str(values: &mut Vector<String>) {
+    var left: i64 = 0;
+    var right: i64 = __nexa_vec_len_str(values) - 1;
+    while left < right {
+        let a = __nexa_vec_get_str(values, left);
+        let b = __nexa_vec_get_str(values, right);
+        __nexa_vec_set_str(values, left, b);
+        __nexa_vec_set_str(values, right, a);
+        left += 1;
+        right -= 1;
+    }
+}

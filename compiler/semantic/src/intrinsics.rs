@@ -25,8 +25,8 @@
 use crate::types::{FloatTy, IntTy, Ty};
 
 /// The concrete types an intrinsic signature may mention. Intrinsics are
-/// monomorphic by design: there is no generic instantiation yet, so
-/// `Vector<i64>` and `Vector<String>` have separate intrinsics.
+/// monomorphic by design (user generics monomorphize above this layer),
+/// so `Vector<i64>` and `Vector<String>` have separate intrinsics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntrinsicTy {
     Unit,

@@ -47,3 +47,51 @@ pub fn ceil(value: f64) -> f64 {
 pub fn is_nan(value: f64) -> bool {
     return value != value;
 }
+
+// Smaller/larger of two values. Same semantics as std::core's
+// min_i64/max_i64/min_f64/max_f64, provided here so math code does
+// not need a second import. For f64, NaN propagates from the second
+// argument: min_f64(NaN, b) is b and min_f64(a, NaN) is NaN.
+pub fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+pub fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+// Integer power by repeated multiplication. Panics on a negative
+// exponent. Overflow panics on the VM; the native backend wraps
+// (see the language spec), so keep results inside i64.
+pub fn pow_i64(base: i64, exponent: i64) -> i64 {
+    if exponent < 0 {
+        __nexa_panic_str(&"pow_i64 negative exponent");
+    }
+    var result: i64 = 1;
+    var i: i64 = 0;
+    while i < exponent {
+        result *= base;
+        i += 1;
+    }
+    return result;
+}

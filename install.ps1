@@ -3,7 +3,7 @@
 #   irm https://raw.githubusercontent.com/alexiq01/NEXA/main/install.ps1 | iex
 #
 # Environment overrides:
-#   $env:NEXA_VERSION       release to install, e.g. v0.1.0 (default: latest)
+#   $env:NEXA_VERSION       release to install, e.g. v0.2.0 (default: latest)
 #   $env:NEXA_INSTALL_DIR   where nexac.exe/nexa.exe go
 #                           (default: $env:LOCALAPPDATA\NEXA\bin)
 #   $env:NEXA_DOWNLOAD_BASE base URL containing the assets (mirrors/tests)
@@ -18,7 +18,7 @@ if (-not $Version -and -not $env:NEXA_DOWNLOAD_BASE) {
     $release = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest"
     $Version = $release.tag_name
 }
-if (-not $Version) { $Version = "v0.1.0" }
+if (-not $Version) { $Version = "v0.2.0" }
 if (-not $Version.StartsWith("v")) { $Version = "v$Version" }
 
 $Asset = "nexa-$Version-$Target.zip"

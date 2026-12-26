@@ -6,7 +6,61 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+### Fixed
+
+- VM/native parity: native reference equality compared addresses, so
+  `&String == &String` (and `&i64`, `&bool`, etc.) was `false` for
+  distinct values with equal contents while the VM compared
+  contents. Native reference equality now compares pointees —
+  string equality is content-based for owned, borrowed
+  (`&String`/`&mut String`, nested references) and literal operands,
+  for both `==` and `!=` — with differential VM/native tests.
+  Aggregate equality (structs/enums/`Option`/`Result`/`Vector`/
+  tuples/arrays, owned or through a reference) remains `NX0501` on
+  the native target instead of silently comparing addresses; the VM
+  deep-compares aggregates.
+
 ### Added
+
+- Native memory freeing: strings, vectors and nested aggregates
+  (structs/enums/`Option`/`Result`/tuples/arrays containing them),
+  queued channel elements and un-awaited task results are freed at
+  scope exit/drop on the native target via MIR `Drop` insertion and
+  per-type drop glue. Values live across a panic are not dropped.
+  `NEXA_ALLOC_STATS=1` prints live/total registered allocations at
+  native process exit for leak checking.
+- Windows native runtime: the C runtime has a Win32 platform shim
+  (SRWLOCK/CONDITION_VARIABLE mutexes and condition variables,
+  CreateThread tasks, SwitchToThread/Sleep, GetSystemTimeAsFileTime,
+  Winsock2 TCP, job-object process memory limit replacing
+  `setrlimit`), the CLI no longer rejects `--target native` on
+  Windows with `NX0501`, and the backend links `-lws2_32` instead of
+  `-pthread -lm` there. `repr(C)` struct-by-value FFI stays `NX0501`
+  on Windows (Win64 ABI classification not implemented; scalar and
+  pointer FFI works). Honest status: no Windows host or mingw
+  cross-compiler was available, so the shim is syntax-checked
+  against faithful Win32/Winsock declarations
+  (`scripts/check-windows-runtime.sh`) and the native test suites
+  now run on Windows CI, but it has not yet run on a real Windows
+  machine.
+- Stdlib additions (both targets, differential-tested, no new
+  intrinsics): `strings::replace`, `collections::sort_str` /
+  `reverse_str`, `math::min_i64`/`max_i64`/`min_f64`/`max_f64` /
+  `pow_i64`, and generic `core::is_some<T>` / `is_none<T>` /
+  `unwrap_or<T>`. Examples: `examples/calculator.nx`,
+  `examples/guessing_game.nx` (deterministic seed),
+  `examples/word_count.nx`. Arabic quickstart `docs/guide-ar.md`
+  (every snippet verified on VM and native). REPL: multi-line input
+  now continues on unbalanced `()`/`[]` and trailing operators, and
+  braces inside strings/char literals/comments no longer continue.
+- Generics monomorphization: generic functions, structs, enums and
+  `impl` methods compile on both the VM and native targets for each
+  concrete instantiation used. Type arguments are inferred from
+  arguments/destination/expected type (no turbofish); expanding
+  recursive instantiation is rejected with `NX0501` past 256
+  instantiations or type depth 32.
 
 - Android/Termux support: Termux section in `docs/install.md` (build
   from source in Termux today; Linux-gnu binaries do not run on

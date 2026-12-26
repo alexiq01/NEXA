@@ -170,9 +170,13 @@ reads or writes `nexa.lock`.
 Lists the `vm` and `native` targets with their capabilities and
 limits (FFI is native-only and rejected on the VM with `NX0401`;
 enums/`Option`/`Result` and the full stdlib run on both; integer
-overflow is checked on the VM and wraps natively; generics have no
-monomorphization yet on either target, so the stdlib uses concrete
-types).
+overflow is checked on the VM and wraps natively; generics are
+monomorphized per concrete instantiation on both targets since
+v0.2.0; stdlib comparisons/Vector helpers stay concrete, core
+Option helpers are generic). The native target also runs on
+Windows via the Win32 runtime shim (syntax-checked, not yet
+verified on a real Windows machine; struct-by-value FFI is
+NX0501 there).
 
 ### `nexac version` / `--version`, `nexac --help`, `nexac <command> --help`
 

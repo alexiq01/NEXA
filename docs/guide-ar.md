@@ -1,0 +1,285 @@
+# دليل NEXA السريع بالعربي
+
+أهلاً بيك! هذا دليل بداية سريع للغة **NEXA**: تنصيب، أول برنامج،
+الأساسيات، وأهم الأوامر. كل مثال كود هنا برنامج كامل يشتغل على
+الهدفين: الـVM (الافتراضي) والـnative (ملف تنفيذي حقيقي عبر LLVM).
+
+## التنصيب
+
+### لينكس وماك (أمر واحد)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alexiq01/NEXA/main/install.sh | sh
+```
+
+### ويندوز (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/alexiq01/NEXA/main/install.ps1 | iex
+```
+
+### أندرويد (Termux)
+
+ثبّت Termux من F-Droid (نسخة متجر Play قديمة)، وبعدها داخل Termux:
+
+```sh
+pkg update && pkg install curl
+curl -fsSL https://raw.githubusercontent.com/alexiq01/NEXA/main/install.sh | sh
+```
+
+ملاحظة صادقة: ملف أندرويد الجاهز (`aarch64-linux-android`) يجي مع
+الإصدار الجاي؛ إذا ما اشتغل الأمر الواحد بعد، ابنِ من المصدر (جوّه)
+وهو يشتغل اليوم. ملفات لينكس الجاهزة ما تشتغل على أندرويد.
+
+### من المصدر (أي نظام، وTermux أيضاً)
+
+تحتاج Rust (من rustup) وGit. على Termux: `pkg install rust clang git`.
+
+```sh
+git clone https://github.com/alexiq01/NEXA.git
+cd NEXA
+cargo install --path cli
+nexac version
+```
+
+التشغيل على الـVM ما يحتاج شي إضافي؛ الترجمة native تحتاج `clang`
+مثبّت على جهازك (على ويندوز أيضاً: الـruntime صار عنده shim خاص
+بويندوز، بس بعد ما متجرّب على جهاز ويندوز حقيقي — إذا جرّبته واشتغل
+أو خرب، بلّغنا).
+
+## أول برنامج
+
+```sh
+nexac init hello
+cd hello
+nexac run
+```
+
+أو اكتب ملف `main.nx` بنفسك وشغّله مباشرة: `nexac run main.nx`.
+كل ملف يبدي بـ`module main;` والدالة `main` ترجّع `i32` (كود الخروج).
+
+```nexa
+module main;
+
+fn main() -> i32 {
+    let a: i64 = 100;
+    let b: i64 = 200;
+    print("NEXA is running!");
+    print(a + b);
+    return 0;
+}
+```
+
+يطلع:
+
+```text
+NEXA is running!
+300
+```
+
+جرّب الهدف الثاني: `nexac run --target native main.nx` — نفس النتيجة،
+بس يبني ملف تنفيذي حقيقي.
+
+## المتغيرات والدوال
+
+`let` ثابت ما يتغير، `var` يتغير، و`const` ثابت وقت الترجمة.
+الأنواع تنكتب أو تُستنتج من القيمة.
+
+```nexa
+module main;
+
+const LIMIT: i64 = 10;
+
+fn double(n: i64) -> i64 {
+    return n * 2;
+}
+
+fn main() -> i32 {
+    let name: String = "Daj";
+    var score: i64 = 21;
+    score += 1;
+    print(name);
+    print(double(score));
+    if score > LIMIT {
+        print("above the limit");
+    } else {
+        print("below the limit");
+    }
+    var i: i64 = 0;
+    while i < 3 {
+        print(i);
+        i += 1;
+    }
+    return 0;
+}
+```
+
+## الستركت والـmatch
+
+```nexa
+module main;
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+enum Shape {
+    Circle(f64),
+    Empty,
+}
+
+fn describe(shape: Shape) -> String {
+    match shape {
+        Circle(r) => "circle",
+        Empty => "empty",
+    }
+}
+
+fn main() -> i32 {
+    let p = Point { x: 3, y: 4 };
+    print(p.x + p.y);
+    print(describe(Shape::Circle(2.5)));
+    print(describe(Shape::Empty));
+    return 0;
+}
+```
+
+## المكتبة القياسية وOption
+
+استورد بـ`use std::...;`. الأخطاء قيم (`Option`/`Result`) مو استثناءات:
+`parse_int` يرجّع `Option<i64>`، وتتعامل وياه بـ`match`.
+
+```nexa
+module main;
+
+use std::collections;
+use std::core;
+use std::io;
+use std::math;
+use std::strings;
+
+fn main() -> i32 {
+    let text: String = "  hello, NEXA  ";
+    print(strings::trim(&text));
+    print(strings::contains(&text, &"NEXA"));
+    print(strings::replace(&"hello world", &"o", &"0"));
+    match strings::parse_int(&"42") {
+        Some(value) => print(value + 1),
+        None => print("not a number"),
+    }
+    var names = collections::new_str();
+    collections::push_str(&mut names, "bob");
+    collections::push_str(&mut names, "ana");
+    collections::sort_str(&mut names);
+    print(strings::join(&names, &", "));
+    print(math::min_i64(3, 7));
+    print(math::sqrt(16.0));
+    let maybe: Option<i64> = None;
+    print(core::unwrap_or(maybe, 9));
+    io::println(&"done");
+    return 0;
+}
+```
+
+أمثلة جاهزة أكبر: `examples/calculator.nx` (حاسبة)،
+`examples/guessing_game.nx` (لعبة تخمين برقم سرّي ثابت حسب الـseed)،
+`examples/word_count.nx` (عدّ أسطر وكلمات ملف).
+
+## المهام والقنوات (tasks)
+
+`task fn` دالة تشتغل كمهمة، `spawn` يشغّلها، و`await` ينتظر نتيجتها.
+على الـVM المهام تعاونية، وعلى native هي ثريدات نظام حقيقية.
+
+```nexa
+module main;
+
+task fn worker(id: i64) -> i64 {
+    return id * 14;
+}
+
+fn main() -> i32 {
+    let a = spawn worker(1);
+    let b = spawn worker(2);
+    print(await a + await b);
+    let ch: Channel<i64> = channel();
+    print(ch.send(11));
+    print(ch.recv());
+    ch.close();
+    return 0;
+}
+```
+
+## عقود الموارد (resource)
+
+تعلن حدود برنامجك بالكود نفسه، والـruntime يفرضها: مهلة زمنية
+(timeout) على الهدفين، وذاكرة (على لينكس `setrlimit`، على ويندوز
+job object). `cpu` إعلان توازي، ما ينثبّت على أنوية معينة.
+
+```nexa
+module main;
+
+resource system {
+    memory: 256 MiB;
+    cpu: 2 cores;
+    timeout: 10 seconds;
+}
+
+fn main() -> i32 {
+    print(100 + 200);
+    return 0;
+}
+```
+
+## التجربة التفاعلية (REPL)
+
+شغّل `nexa` بدون وسائط: تكتب تعبير ويطبع نتيجته، تعرّف دوال،
+والإدخال متعدد الأسطر يكمل وحده إذا الأقواس ما انسدّت أو السطر
+انتهى بعامل مثل `+`. الأوامر: `:help` و`:quit` و`:reset`.
+
+```text
+nexa> let x = 40;
+nexa> x + 2
+42
+nexa> fn double(n: i64) -> i64 {
+...>     return n * 2;
+...> }
+nexa> double(x)
+80
+```
+
+## أوامر nexac المهمة
+
+| الأمر | شنو يسوي |
+|---|---|
+| `nexac init <name>` | ينشئ مشروع جديد |
+| `nexac run [file]` | يشغّل على الـVM؛ `--target native` للتنفيذي |
+| `nexac run file.nx -- a b` | الوسائط بعد `--` توصل للبرنامج |
+| `nexac build [--target vm\|native] [-o out]` | يبني bytecode أو تنفيذي |
+| `nexac check [file]` | فحص أنواع وملكية بس، بدون تشغيل |
+| `nexac test [dir]` | يشغّل اختبارات `tests/*.nx` |
+| `nexac fmt [files]` | ينسّق الكود (`--check` للفحص بس) |
+| `nexac target` | يشرح الفرق بين الهدفين بصراحة |
+| `nexac version` | النسخة |
+| `nexa` | الـREPL التفاعلي |
+
+## أخطاء شائعة
+
+كل خطأ عنده كود ثابت ومكان دقيق (ملف/سطر/عمود) وتلميح أحياناً:
+
+- `NX0107` نسيت فاصلة منقوطة `;` بنهاية الجملة.
+- `NX0201` اسم غير معرّف — راجع الإملاء أو عرّفه قبل الاستخدام.
+- `NX0204` نوع ما يطابق: أعلنت `i64` وأسندت `String` مثلاً.
+- `NX0301` استخدمت قيمة بعد ما انتقلت ملكيتها (moved) — مرّرها
+  بالمرجع `&value` أو انسخها. النصوص والمتجهات تنتقل، الأرقام تنسخ.
+- `NX0501` شي بعده ما مدعوم على هذا الهدف (مثلاً مساواة ستركتات
+  بـ`==`، أو FFI بستركت بالقيمة على ويندوز) — الرسالة تقول البديل.
+- البرنامج يطبع `error[NX0701]` وينتهي بكود 124: تجاوز عقد الموارد
+  (مهلة أو ذاكرة) اللي أنت أعلنته.
+
+## وين تكمل؟
+
+- المكتبة القياسية كاملة: [stdlib.md](stdlib.md)
+- التنصيب بالتفصيل: [install.md](install.md)
+- مواصفة اللغة: [../specs/language-spec-v1.md](../specs/language-spec-v1.md)
+- أمثلة: `examples/` (stdlib، runtime، ffi، وحاسبة/لعبة/عدّاد كلمات)

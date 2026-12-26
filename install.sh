@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/alexiq01/NEXA/main/install.sh | sh
 #
 # Environment overrides:
-#   NEXA_VERSION      release to install, e.g. v0.1.0 (default: latest)
+#   NEXA_VERSION      release to install, e.g. v0.2.0 (default: latest)
 #   NEXA_INSTALL_DIR  where nexac/nexa go (default: ~/.local/bin,
 #                     or $PREFIX/bin inside Termux)
 #   NEXA_DOWNLOAD_BASE  base URL or file:// dir containing the assets
@@ -57,11 +57,11 @@ if [ -z "$version" ] && [ -z "${NEXA_DOWNLOAD_BASE:-}" ]; then
   version="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
     | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   if [ -z "$version" ]; then
-    echo "error: could not determine the latest release; set NEXA_VERSION=v0.1.0" >&2
+    echo "error: could not determine the latest release; set NEXA_VERSION=v0.2.0" >&2
     exit 1
   fi
 fi
-version="${version:-v0.1.0}"
+version="${version:-v0.2.0}"
 case "$version" in v*) ;; *) version="v$version" ;; esac
 
 asset="nexa-$version-$target.tar.gz"

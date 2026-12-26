@@ -70,7 +70,7 @@ fn run(cmd: &mut Command) {
 /// Compile `source` to `dir/prog` and run it, returning (stdout, exit code).
 fn compile_and_run(dir: &Path, source: &str, options: &CompileOptions) -> (String, i32) {
     let file = SourceFile::new("main.nx", source);
-    let exe = dir.join("prog");
+    let exe = dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
     let mut options = options.clone();
     options.output.clone_from(&exe);
     match compile_source(&file, &options) {
@@ -177,6 +177,12 @@ fn main() -> i32 {
 
 #[test]
 fn repr_c_struct_by_value_and_pointer_mutation() {
+    if cfg!(windows) {
+        // Aggregate FFI is NX0501 on Windows (Win64 ABI classification
+        // not implemented); scalar/pointer FFI tests still run there.
+        eprintln!("skipping aggregate FFI test on Windows");
+        return;
+    }
     if !have("clang") || !have("cc") || !have("ar") {
         return;
     }
@@ -302,6 +308,12 @@ fn main() -> i32 {
 
 #[test]
 fn rust_through_c_abi() {
+    if cfg!(windows) {
+        // Aggregate FFI is NX0501 on Windows (Win64 ABI classification
+        // not implemented); scalar/pointer FFI tests still run there.
+        eprintln!("skipping aggregate FFI test on Windows");
+        return;
+    }
     if !have("clang") || !have("rustc") {
         return;
     }
@@ -547,7 +559,7 @@ fn main() -> i32 { return unsafe { definitely_not_a_real_symbol_xyz(1) }; }
 "#;
     let file = SourceFile::new("main.nx", source);
     let options = CompileOptions {
-        output: dir.join("prog"),
+        output: dir.join(if cfg!(windows) { "prog.exe" } else { "prog" }),
         ..CompileOptions::default()
     };
     match compile_source(&file, &options) {
@@ -566,16 +578,16 @@ fn unsupported_backend_construct_is_nx0501() {
     if !have("clang") {
         return;
     }
-    // Generics have no monomorphization yet (enums/Option/Result are
-    // supported since Milestone 9): it must be a clear NX0501
+    // Aggregate equality is not supported natively yet (generics are
+    // monomorphized since v0.2.0): it must be a clear NX0501
     // diagnostic, never a silent miscompile.
     let dir = temp_dir("unsupported");
-    let exe = dir.join("prog");
+    let exe = dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
     let options = CompileOptions {
         output: exe,
         ..Default::default()
     };
-    let source = "module main; fn id<T>(x: T) -> T { return x; } fn main() -> i32 { print(id(1)); return 0; }";
+    let source = "module main; struct P { x: i64 } fn main() -> i32 { let a = P { x: 1 }; let b = P { x: 1 }; print(a == b); return 0; }";
     let file = SourceFile::new("main.nx", source);
     match compile_source(&file, &options) {
         Err(CompileError::Diagnostics(ds)) => {
@@ -590,6 +602,12 @@ fn unsupported_backend_construct_is_nx0501() {
 
 #[test]
 fn large_struct_byval_sret_and_float_struct() {
+    if cfg!(windows) {
+        // Aggregate FFI is NX0501 on Windows (Win64 ABI classification
+        // not implemented); scalar/pointer FFI tests still run there.
+        eprintln!("skipping aggregate FFI test on Windows");
+        return;
+    }
     if !have("clang") || !have("cc") || !have("ar") {
         return;
     }

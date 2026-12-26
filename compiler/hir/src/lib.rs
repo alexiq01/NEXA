@@ -711,7 +711,7 @@ impl Lowerer<'_> {
             name: decl.name.name.clone(),
             qualified_name: qualified_name.to_owned(),
             is_task: decl.is_task,
-            generics: generic_names(&decl.generics),
+            generics: info.map_or_else(|| generic_names(&decl.generics), |i| i.generics.clone()),
             params,
             ret,
             locals,
@@ -1768,13 +1768,28 @@ impl Lowerer<'_> {
                     String::new()
                 };
                 let index = self.variant_index(&enum_name, ctor).unwrap_or(0);
+                // Substitute the scrutinee's type arguments into the
+                // variant field types (`Maybe<String>` matching
+                // `Just(s)` binds `s: String`, not `s: T`).
+                let substitutions: HashMap<String, Ty> = match scrut_ty {
+                    Ty::Named { args, .. } => match self.semantic.definitions.get(&enum_name) {
+                        Some(DefinitionInfo::Enum { generics, .. }) => {
+                            generics.iter().cloned().zip(args.iter().cloned()).collect()
+                        }
+                        _ => HashMap::new(),
+                    },
+                    _ => HashMap::new(),
+                };
                 let field_tys = match self.variant_info(&enum_name, ctor) {
-                    Some(VariantInfo::Tuple(tys)) => tys.clone(),
+                    Some(VariantInfo::Tuple(tys)) => {
+                        tys.iter().map(|ty| ty.substitute(&substitutions)).collect()
+                    }
                     // Struct variants match positionally, in
                     // declaration order.
-                    Some(VariantInfo::Struct(fields)) => {
-                        fields.iter().map(|(_, ty)| ty.clone()).collect()
-                    }
+                    Some(VariantInfo::Struct(fields)) => fields
+                        .iter()
+                        .map(|(_, ty)| ty.substitute(&substitutions))
+                        .collect(),
                     _ => Vec::new(),
                 };
                 (enum_name, index, field_tys)

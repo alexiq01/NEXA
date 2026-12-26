@@ -1,0 +1,59 @@
+module main;
+
+// Guess the secret number between 1 and 100.
+//
+//   nexac run examples/guessing_game.nx          (seed 42)
+//   nexac run examples/guessing_game.nx -- 7     (seed 7)
+//
+// The secret comes from a small deterministic generator seeded by
+// the first argument, so the same seed always picks the same
+// number (seed 42 picks 28) — handy for tests. Type guesses, one
+// per line; an empty line (or end of input) gives up.
+
+use std::core;
+use std::io;
+use std::strings;
+
+fn secret_for_seed(seed: i64) -> i64 {
+    // Classic glibc-style LCG; state stays below 2^31 so the
+    // multiplication cannot overflow i64.
+    var state = seed % 2147483648;
+    if state < 0 {
+        state = -state;
+    }
+    state = (state * 1103515245 + 12345) % 2147483648;
+    return state % 100 + 1;
+}
+
+fn main() -> i32 {
+    var seed: i64 = 42;
+    if io::arg_count() >= 1 {
+        seed = core::unwrap_or(strings::parse_int(&io::arg(0)), 42);
+    }
+    let secret = secret_for_seed(seed);
+    print("I picked a number between 1 and 100. Guess it!");
+    var attempts: i64 = 0;
+    while true {
+        let line = strings::trim(&io::read_line());
+        if strings::is_empty(&line) {
+            print("Giving up? The number was " + strings::to_string(secret) + ".");
+            return 0;
+        }
+        let guess = strings::parse_int(&line);
+        if core::is_none(&guess) {
+            print("That is not a number. Try again.");
+        } else {
+            attempts += 1;
+            let value = core::unwrap_or(guess, 0);
+            if value < secret {
+                print("Too low.");
+            } else if value > secret {
+                print("Too high.");
+            } else {
+                print("Correct! You needed " + strings::to_string(attempts) + " attempt(s).");
+                return 0;
+            }
+        }
+    }
+    return 0;
+}

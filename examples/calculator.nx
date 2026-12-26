@@ -1,0 +1,71 @@
+module main;
+
+// Integer calculator. Two ways to run it:
+//
+//   nexac run examples/calculator.nx -- 6 '*' 7
+//   echo "6 * 7" | nexac run examples/calculator.nx
+//
+// Operators: + - * / % ^ (power). Division is integer division.
+// Prints just the result, or an `error: ...` line.
+
+use std::collections;
+use std::core;
+use std::io;
+use std::math;
+use std::strings;
+
+fn calculate(left: i64, op: &String, right: i64) -> String {
+    if strings::equals(op, &"+") {
+        return strings::to_string(left + right);
+    }
+    if strings::equals(op, &"-") {
+        return strings::to_string(left - right);
+    }
+    if strings::equals(op, &"*") {
+        return strings::to_string(left * right);
+    }
+    if strings::equals(op, &"/") {
+        if right == 0 {
+            return "error: division by zero";
+        }
+        return strings::to_string(left / right);
+    }
+    if strings::equals(op, &"%") {
+        if right == 0 {
+            return "error: division by zero";
+        }
+        return strings::to_string(left % right);
+    }
+    if strings::equals(op, &"^") {
+        if right < 0 {
+            return "error: negative exponent";
+        }
+        return strings::to_string(math::pow_i64(left, right));
+    }
+    return "error: unknown operator " + *op;
+}
+
+fn run(left_text: &String, op: &String, right_text: &String) {
+    let left = strings::parse_int(&strings::trim(left_text));
+    let right = strings::parse_int(&strings::trim(right_text));
+    if core::is_none(&left) || core::is_none(&right) {
+        print("error: expected integers, like: 6 * 7");
+        return;
+    }
+    print(calculate(core::unwrap_or(left, 0), op, core::unwrap_or(right, 0)));
+}
+
+fn main() -> i32 {
+    if io::arg_count() >= 3 {
+        run(&io::arg(0), &io::arg(1), &io::arg(2));
+        return 0;
+    }
+    let line = io::read_line();
+    let parts = strings::split(&strings::trim(&line), &" ");
+    if collections::len_str(&parts) != 3 {
+        print("error: expected: <integer> <operator> <integer>");
+        return 0;
+    }
+    run(&core::unwrap_or_str(collections::get_str(&parts, 0), ""), &core::unwrap_or_str(collections::get_str(&parts, 1), ""), &core::unwrap_or_str(collections::get_str(&parts, 2), ""));
+    return 0;
+}

@@ -49,8 +49,13 @@ Module errors are `NX0801`–`NX0807`. The standard library
 `time`, `concurrency`, `networking`) is specified in
 `docs/stdlib.md`; it is written in NEXA over reserved `__nexa_`
 intrinsics (user definitions in that namespace are `NX0225`) and runs
-on both targets. Generics have no monomorphization yet, so library
-functions use concrete types. Struct variants match positionally
+on both targets. Generic functions, structs and enums are
+monomorphized per concrete instantiation on both targets (v0.2.0);
+type arguments must be inferable from arguments, the destination,
+or the expected type (there is no turbofish syntax), and expanding
+recursive instantiation is rejected with `NX0501` past 256
+instantiations or type depth 32. Library functions still use
+concrete types. Struct variants match positionally
 (`Shape::Rect(w, h)`); qualified unit variants match as
 `Sign::Negative`. String indexing `s[i]` reads the char at a char
 index. Reference arguments to calls are reborrows.

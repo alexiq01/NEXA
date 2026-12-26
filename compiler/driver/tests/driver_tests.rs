@@ -92,16 +92,21 @@ fn run_vm_config(source: &str, config: VmConfig) -> String {
     }
 }
 
-/// Compile and run natively; `None` when clang is unavailable or on
-/// Windows, where the native target is unsupported (NX0501 at the CLI).
+/// Compile and run natively; `None` when clang is unavailable. Runs
+/// on Windows too (Win32 runtime shim), where clang appends `.exe`.
 fn run_native(source: &str, args: &[&str], stdin: &str) -> Option<(String, String, i32)> {
-    if cfg!(windows) {
-        eprintln!("skipping native run: native target unsupported on Windows");
-        return None;
-    }
+    run_native_env(source, args, stdin, &[])
+}
+
+fn run_native_env(
+    source: &str,
+    args: &[&str],
+    stdin: &str,
+    env: &[(&str, &str)],
+) -> Option<(String, String, i32)> {
     let dir = temp_dir("native");
     let loaded = nexa_driver::load_program_str("main.nx", source, &dir, &[]);
-    let output = dir.join("prog");
+    let output = dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
     let options = CompileOptions {
         output: output.clone(),
         ..CompileOptions::default()
@@ -118,6 +123,7 @@ fn run_native(source: &str, args: &[&str], stdin: &str) -> Option<(String, Strin
     }
     let mut child = Command::new(&output)
         .args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1080,6 +1086,148 @@ fn main() -> i32 {{
 }
 
 #[test]
+fn differential_stdlib_replace_sort_str_math_and_generic_core() {
+    // v0.2.0 stdlib additions, identical on VM and native, with no
+    // leaked native allocations (sort_str/reverse_str swap owned
+    // string copies through set_str).
+    let source = r#"
+module main;
+use std::strings;
+use std::math;
+use std::collections;
+use std::core;
+use std::io;
+
+fn main() -> i32 {
+    print(strings::replace(&"aaa", &"aa", &"b"));
+    print(strings::replace(&"hello world", &"o", &"0"));
+    print(strings::replace(&"abc", &"", &"x"));
+    print(strings::replace(&"abc", &"z", &"x"));
+    print(strings::contains(&"hello", &"ell"));
+    print(strings::trim(&"  hi  "));
+    print(math::abs_i64(-5));
+    print(math::min_i64(3, 7));
+    print(math::max_i64(3, 7));
+    print(math::min_f64(2.5, 1.5));
+    print(math::max_f64(2.5, 1.5));
+    print(math::pow(2.0, 10.0));
+    print(math::sqrt(16.0));
+    print(math::pow_i64(2, 10));
+    var names = collections::new_str();
+    collections::push_str(&mut names, "bob");
+    collections::push_str(&mut names, "ana");
+    collections::push_str(&mut names, "cid");
+    collections::push_str(&mut names, "ana");
+    collections::sort_str(&mut names);
+    print(strings::join(&names, &","));
+    collections::reverse_str(&mut names);
+    print(strings::join(&names, &","));
+    print(collections::contains_str(&names, &"cid"));
+    var values: Vector<i64> = [5, 3, 9];
+    collections::sort_i64(&mut values);
+    collections::reverse_i64(&mut values);
+    print(values[0] + values[2]);
+    print(collections::contains_i64(&values, 3));
+    let some: Option<i64> = Some(3);
+    let none: Option<String> = None;
+    print(core::is_some(&some));
+    print(core::is_none(&none));
+    print(core::unwrap_or(some, 9));
+    print(core::unwrap_or(none, "fallback"));
+    print(io::read_line());
+    return 0;
+}
+"#;
+    let expected = "ba\nhell0 w0rld\nabc\nabc\ntrue\nhi\n5\n3\n7\n1.5\n2.5\n1024\n4\n1024\nana,ana,bob,cid\ncid,bob,ana,ana\ntrue\n12\ntrue\ntrue\ntrue\n3\nfallback\nfrom-stdin\n";
+    let loaded = load(source);
+    let config = VmConfig {
+        stdin: Some(vec!["from-stdin".to_owned()]),
+        ..VmConfig::default()
+    };
+    let output = nexa_driver::run_vm(&loaded, config)
+        .unwrap_or_else(|e| panic!("{e:?}\n{}", diagnostics_text(&loaded)));
+    assert_eq!(output.stdout, expected, "VM output");
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "from-stdin\n", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected, "native output");
+        assert!(
+            stderr.contains("nexa-alloc-stats: live=0 "),
+            "leaked native allocations: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn examples_calculator_guessing_game_word_count() {
+    // Shipped examples run identically on VM and native; the
+    // guessing game is deterministic for a given seed (42 -> 28).
+    let calculator = include_str!("../../../examples/calculator.nx");
+    let guessing = include_str!("../../../examples/guessing_game.nx");
+    let word_count = include_str!("../../../examples/word_count.nx");
+
+    let run_example =
+        |source: &str, args: &[&str], stdin_lines: &[&str], stdin: &str, expected: &str| {
+            let loaded = load(source);
+            let config = VmConfig {
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                stdin: Some(stdin_lines.iter().map(|line| (*line).to_owned()).collect()),
+                ..VmConfig::default()
+            };
+            let output = nexa_driver::run_vm(&loaded, config)
+                .unwrap_or_else(|e| panic!("{e:?}\n{}", diagnostics_text(&loaded)));
+            assert_eq!(output.stdout, expected, "VM output");
+            if let Some((stdout, stderr, code)) = run_native(source, args, stdin) {
+                assert_eq!(code, 0, "native stderr: {stderr}");
+                assert_eq!(stdout, expected, "native output");
+            }
+        };
+
+    run_example(calculator, &["6", "*", "7"], &[], "", "42\n");
+    run_example(calculator, &[], &["2 ^ 10"], "2 ^ 10\n", "1024\n");
+    run_example(
+        calculator,
+        &["1", "/", "0"],
+        &[],
+        "",
+        "error: division by zero\n",
+    );
+    run_example(
+        guessing,
+        &[],
+        &["50", "10", "28"],
+        "50\n10\n28\n",
+        "I picked a number between 1 and 100. Guess it!\nToo high.\nToo low.\nCorrect! You needed 3 attempt(s).\n",
+    );
+    run_example(
+        guessing,
+        &["42"],
+        &[],
+        "",
+        "I picked a number between 1 and 100. Guess it!\nGiving up? The number was 28.\n",
+    );
+    let dir = temp_dir("example-word-count");
+    let path = dir.join("words.txt");
+    std::fs::write(&path, "hello world\nsecond line\n").expect("write words file");
+    let path_text = path.display().to_string();
+    run_example(
+        word_count,
+        &[&path_text],
+        &[],
+        "",
+        "lines: 2\nwords: 4\nchars: 24\n",
+    );
+    run_example(
+        word_count,
+        &[],
+        &["hello world", "second line"],
+        "hello world\nsecond line\n",
+        "lines: 2\nwords: 4\nchars: 24\n",
+    );
+}
+
+#[test]
 fn stdlib_examples_run() {
     assert_eq!(
         run_vm(include_str!("../../../examples/stdlib/strings.nx")),
@@ -1109,4 +1257,652 @@ fn stdlib_examples_run() {
     let output = nexa_driver::run_vm(&loaded, config)
         .unwrap_or_else(|e| panic!("{e:?}\n{}", diagnostics_text(&loaded)));
     assert_eq!(output.stdout, "1\nfirst\nname? hello, nexa\n");
+}
+
+// ---------------------------------------------------------------------
+// v0.2.0: native memory freeing (drop glue) and generics
+// monomorphization. Differential tests run identical programs on the
+// VM and native target; allocation-stats tests additionally require
+// zero live registered allocations at native process exit.
+// ---------------------------------------------------------------------
+
+/// Parse `nexa-alloc-stats: live=N total=M` from native stderr.
+fn alloc_stats(stderr: &str) -> (u64, u64) {
+    let line = stderr
+        .lines()
+        .find(|line| line.starts_with("nexa-alloc-stats:"))
+        .unwrap_or_else(|| panic!("no allocation stats in stderr: {stderr}"));
+    let mut live_count = None;
+    let mut total = None;
+    for field in line.split_whitespace() {
+        if let Some(value) = field.strip_prefix("live=") {
+            live_count = value.parse().ok();
+        }
+        if let Some(value) = field.strip_prefix("total=") {
+            total = value.parse().ok();
+        }
+    }
+    (live_count.expect("live count"), total.expect("total count"))
+}
+
+#[test]
+fn native_loop_allocations_are_freed() {
+    // 20k iterations allocating strings and Vector<String>: with drop
+    // glue every allocation is freed at scope exit, so the live
+    // count at exit is zero despite hundreds of thousands allocated.
+    let source = r#"
+module main;
+use std::collections;
+fn make() -> String { return "item-" + "x"; }
+fn main() -> i32 {
+    var i: i64 = 0;
+    var total: i64 = 0;
+    while i < 20000 {
+        var s = make() + make();
+        s = s + "y";
+        var v = collections::new_str();
+        collections::push_str(&mut v, s);
+        collections::push_str(&mut v, make());
+        total += collections::len_str(&v);
+        i += 1;
+    }
+    print(total);
+    return 0;
+}
+"#;
+    assert_eq!(run_vm(source), "40000\n");
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, "40000\n");
+        let (live, total) = alloc_stats(&stderr);
+        assert!(total > 100_000, "expected many allocations, got {total}");
+        assert_eq!(live, 0, "allocations leaked: {stderr}");
+    }
+}
+
+#[test]
+fn native_nested_structures_drop_recursively() {
+    let source = r#"
+module main;
+use std::collections;
+use std::strings;
+struct Person { name: String, tags: Vector<String> }
+enum Wrap { Text(String), Pair(Person, String), Empty }
+fn main() -> i32 {
+    var p = Person { name: "an" + "a", tags: collections::new_str() };
+    collections::push_str(&mut p.tags, "t" + "1");
+    collections::push_str(&mut p.tags, "t2");
+    p.name = "bo" + "b";
+    print(strings::len(&p.name));
+    var w = Wrap::Pair(p, "end" + "!");
+    match w {
+        Text(t) => print(t),
+        Pair(person, tail) => {
+            print(person.name);
+            print(tail);
+            for tag in person.tags {
+                print(tag);
+            }
+        }
+        Empty => print("empty"),
+    }
+    var arr: [String; 3] = ["a" + "1", "b2", "c" + "3"];
+    arr[1] = "B" + "2";
+    for item in arr {
+        print(item);
+    }
+    let opt: Option<String> = Some("opt" + "ion");
+    match opt {
+        Some(v) => print(v),
+        None => print("none"),
+    }
+    let res: Result<String, String> = Err("err" + "or");
+    match res {
+        Ok(v) => print(v),
+        Err(e) => print(e),
+    }
+    return 0;
+}
+"#;
+    let expected = "3\nbob\nend!\nt1\nt2\na1\nB2\nc3\noption\nerror\n";
+    assert_eq!(run_vm(source), expected);
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        assert_eq!(alloc_stats(&stderr).0, 0, "leaked: {stderr}");
+    }
+}
+
+#[test]
+fn native_early_return_break_continue_free_locals() {
+    let source = r#"
+module main;
+use std::collections;
+fn early(flag: bool) -> String {
+    var s = "a" + "b";
+    var v = collections::new_str();
+    collections::push_str(&mut v, "x" + "y");
+    if flag {
+        return s;
+    }
+    return "z" + "w";
+}
+fn main() -> i32 {
+    print(early(true));
+    print(early(false));
+    var i: i64 = 0;
+    while i < 10 {
+        var s = "iter" + "ation";
+        if i == 3 {
+            i += 1;
+            continue;
+        }
+        if i == 5 {
+            break;
+        }
+        print(s);
+        i += 1;
+    }
+    return 0;
+}
+"#;
+    let expected = "ab\nzw\niteration\niteration\niteration\niteration\n";
+    assert_eq!(run_vm(source), expected);
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        assert_eq!(alloc_stats(&stderr).0, 0, "leaked: {stderr}");
+    }
+}
+
+#[test]
+fn native_reassignment_and_discarded_temps_free_old_values() {
+    let source = r#"
+module main;
+use std::collections;
+use std::strings;
+struct Pair { a: String, b: String }
+fn make() -> String { return "ma" + "de"; }
+fn consume(s: String) -> i64 { return strings::len(&s); }
+fn main() -> i32 {
+    var i: i64 = 0;
+    var total: i64 = 0;
+    while i < 5000 {
+        make();
+        make() + make();
+        total += consume(make() + "x");
+        var s = make();
+        if i == 2500 {
+            s = make() + "y";
+        }
+        total += strings::len(&s);
+        var v = collections::new_str();
+        collections::push_str(&mut v, make());
+        collections::push_str(&mut v, "lit");
+        collections::set_str(&mut v, 0, make() + "z");
+        match collections::pop_str(&mut v) {
+            Some(popped) => total += strings::len(&popped),
+            None => total += 0,
+        }
+        for item in v {
+            total += strings::len(&item);
+        }
+        i += 1;
+    }
+    print(total);
+    var a = "first" + "!";
+    var b = "second" + "!";
+    var tmp = a;
+    a = b;
+    b = tmp;
+    a = a;
+    print(a);
+    print(b);
+    var p = Pair { a: "A" + "1", b: "B" + "2" };
+    p.a = p.b;
+    print(p.a);
+    var v2 = collections::new_str();
+    collections::push_str(&mut v2, "one" + "1");
+    collections::push_str(&mut v2, "two" + "2");
+    v2[0] = v2[1];
+    print(v2[0]);
+    return 0;
+}
+"#;
+    let expected = "85001\nsecond!\nfirst!\nB2\ntwo2\n";
+    assert_eq!(run_vm(source), expected);
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        assert_eq!(alloc_stats(&stderr).0, 0, "leaked: {stderr}");
+    }
+}
+
+#[test]
+fn native_conditional_move_then_drop_is_safe() {
+    let source = r#"
+module main;
+use std::strings;
+fn main() -> i32 {
+    var i: i64 = 0;
+    var total: i64 = 0;
+    while i < 1000 {
+        var s = "cond" + "move";
+        if i % 2 == 0 {
+            var taken = s;
+            total += strings::len(&taken);
+        }
+        i += 1;
+    }
+    print(total);
+    return 0;
+}
+"#;
+    assert_differential(source, "4000\n");
+    if let Some((_, stderr, code)) = run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")]) {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(alloc_stats(&stderr).0, 0, "leaked: {stderr}");
+    }
+}
+
+#[test]
+fn native_channel_and_task_values_are_freed() {
+    // Queued channel elements drop with the last channel reference;
+    // a send on a closed channel drops the unsent value; an
+    // un-awaited task handle drop releases its result. The sleep
+    // lets the detached task finish before process exit so the
+    // allocation counter can observe the release.
+    let source = r#"
+module main;
+task fn worker(msg: String) -> String {
+    var local = msg + "!";
+    return local;
+}
+fn main() -> i32 {
+    let ch: Channel<String> = channel();
+    let ch2 = ch.clone();
+    ch.send("queued" + "1");
+    ch2.send("queued2");
+    print(ch.recv());
+    ch.close();
+    print(ch.send("lost" + "value"));
+    let h = spawn worker("hel" + "lo");
+    print(await h);
+    let h2 = spawn worker("drop" + "me");
+    print("spawned");
+    sleep_ms(200);
+    return 0;
+}
+"#;
+    let expected = "queued1\nfalse\nhello!\nspawned\n";
+    assert_eq!(run_vm(source), expected);
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        assert_eq!(alloc_stats(&stderr).0, 0, "leaked: {stderr}");
+    }
+}
+
+#[test]
+fn generics_multiple_instantiations_differential() {
+    let source = r#"
+module main;
+struct Box<T> { value: T }
+enum Maybe<T> { Just(T), Nothing }
+fn identity<T>(value: T) -> T { return value; }
+fn wrap<T>(value: T) -> Box<T> { return Box { value: value }; }
+fn unwrap<T>(boxed: Box<T>) -> T { return boxed.value; }
+fn twice<T>(value: T) -> T { return identity(identity(value)); }
+fn first<A, B>(a: A, b: B) -> A { return a; }
+task fn echo<T>(value: T) -> T { return value; }
+impl<T> Box<T> {
+    fn get(self: Self) -> T { return self.value; }
+    fn map<U>(self: Self, other: U) -> U { return other; }
+}
+fn main() -> i32 {
+    print(identity(42));
+    print(identity("text" + "!"));
+    print(identity(true));
+    print(identity(2.5));
+    print(unwrap(wrap(7)));
+    print(unwrap(wrap("boxed" + "str")));
+    print(twice(9));
+    print(first("a" + "b", 3));
+    print(first(5, "ignored" + "x"));
+    let b = wrap(11);
+    print(b.get());
+    let c = wrap("hi" + "!");
+    print(c.get());
+    let c2 = wrap(5);
+    print(c2.map(123));
+    let m: Maybe<String> = Maybe::Just("maybe" + "!");
+    match m {
+        Just(v) => print(v),
+        Nothing => print("nothing"),
+    }
+    let n: Maybe<i64> = Maybe::Nothing;
+    match n {
+        Just(v) => print(v),
+        Nothing => print("nothing"),
+    }
+    let h = spawn echo("task" + "gen");
+    print(await h);
+    let f: fn(i64) -> i64 = identity;
+    print(f(33));
+    return 0;
+}
+"#;
+    let expected =
+        "42\ntext!\ntrue\n2.5\n7\nboxedstr\n9\nab\n5\n11\nhi!\n123\nmaybe!\nnothing\ntaskgen\n33\n";
+    assert_eq!(run_vm(source), expected);
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        assert_eq!(alloc_stats(&stderr).0, 0, "leaked: {stderr}");
+    }
+}
+
+#[test]
+fn generics_recursive_same_type_differential() {
+    let source = r#"
+module main;
+fn countdown<T>(value: T, n: i64) -> T {
+    if n <= 0 {
+        return value;
+    }
+    return countdown(value, n - 1);
+}
+fn main() -> i32 {
+    print(countdown("deep" + "!", 100));
+    print(countdown(42, 3));
+    return 0;
+}
+"#;
+    assert_differential(source, "deep!\n42\n");
+}
+
+#[test]
+fn generics_expanding_recursion_is_nx0501() {
+    let source = r"
+module main;
+fn grow<T>(value: T) -> i64 {
+    return grow([value]);
+}
+fn main() -> i32 {
+    print(grow(1));
+    return 0;
+}
+";
+    let loaded = load(source);
+    let diagnostics = diagnostics_text(&loaded);
+    assert!(
+        diagnostics.contains("NX0501"),
+        "expected NX0501, got: {diagnostics}"
+    );
+}
+
+#[test]
+fn generics_unused_definitions_do_not_break_backends() {
+    let source = r"
+module main;
+struct Unused<T> { value: T }
+enum UnusedEnum<T> { One(T), None }
+fn unused<T>(value: T) -> T { return value; }
+fn main() -> i32 {
+    print(1);
+    return 0;
+}
+";
+    assert_differential(source, "1\n");
+}
+
+#[test]
+fn generics_imported_from_sibling_module_differential() {
+    let dir = temp_dir("generic-sibling");
+    std::fs::write(
+        dir.join("helper.nx"),
+        r"
+module helper;
+
+pub struct Box<T> {
+    pub value: T,
+}
+
+pub fn identity<T>(value: T) -> T {
+    return value;
+}
+
+pub fn wrap<T>(value: T) -> Box<T> {
+    return Box { value: value };
+}
+",
+    )
+    .expect("write helper");
+    let main_source = r#"
+module main;
+use helper;
+
+fn main() -> i32 {
+    print(helper::identity(42));
+    print(helper::identity("from" + "helper"));
+    let boxed = helper::wrap("boxed" + "!");
+    print(boxed.value);
+    return 0;
+}
+"#;
+    std::fs::write(dir.join("main.nx"), main_source).expect("write main");
+    let loaded = nexa_driver::load_program(&dir.join("main.nx"), &[]);
+    let output = nexa_driver::run_vm(&loaded, VmConfig::default())
+        .unwrap_or_else(|e| panic!("{e:?}\n{}", diagnostics_text(&loaded)));
+    assert_eq!(output.stdout, "42\nfromhelper\nboxed!\n");
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let exe = dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
+        let options = CompileOptions {
+            output: exe.clone(),
+            ..CompileOptions::default()
+        };
+        nexa_driver::compile_native(&loaded, &options)
+            .unwrap_or_else(|e| panic!("native compile failed: {e:?}"));
+        let run = Command::new(&exe)
+            .env("NEXA_ALLOC_STATS", "1")
+            .output()
+            .expect("run native program");
+        assert!(
+            run.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "42\nfromhelper\nboxed!\n"
+        );
+        assert_eq!(
+            alloc_stats(&String::from_utf8_lossy(&run.stderr)).0,
+            0,
+            "leaked"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
+// String/reference equality parity: native `&String == &String` used
+// to compare addresses while the VM compared contents. Reference
+// equality now compares pointees on both targets; aggregate
+// equality (owned or through a reference) stays NX0501 natively.
+// ---------------------------------------------------------------------
+
+#[test]
+fn string_equality_owned_borrowed_literal_differential() {
+    let source = r#"
+module main;
+fn eq_ref(a: &String, b: &String) -> bool { return a == b; }
+fn ne_ref(a: &String, b: &String) -> bool { return a != b; }
+fn eq_generic<T>(a: &T, b: &T) -> bool { return a == b; }
+fn main() -> i32 {
+    var a: String = "he" + "llo";
+    var b: String = "hel" + "lo";
+    let c: String = "world";
+    let empty1: String = "";
+    let empty2: String = "" + "";
+    // Owned / literal combinations.
+    print(a == b);
+    print(a == "hello");
+    print("hello" == a);
+    print("hello" == "hello");
+    print(a != c);
+    print(a == c);
+    // Borrowed combinations: distinct allocations, equal contents.
+    print(&a == &b);
+    print(&a == &"hello");
+    print(&"hello" == &a);
+    print(&"hello" == &"hello");
+    print(&mut a == &mut b);
+    print(&a != &c);
+    print(&a == &c);
+    print(eq_ref(&a, &b));
+    print(ne_ref(&a, &c));
+    print(eq_generic(&a, &b));
+    print(eq_generic(&"x", &"x"));
+    // Nested references and dereference combinations.
+    let ra: &String = &a;
+    let rb: &String = &b;
+    print(&ra == &rb);
+    print(*&a == b);
+    print(a == *&b);
+    print(*ra == *rb);
+    // Empty strings.
+    print(&empty1 == &empty2);
+    print(&empty1 != &a);
+    return 0;
+}
+"#;
+    let expected = "true\ntrue\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n";
+    assert_eq!(run_vm(source), expected, "VM output");
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected, "native output");
+        assert_eq!(alloc_stats(&stderr).0, 0, "leaked: {stderr}");
+    }
+}
+
+#[test]
+fn reference_equality_scalars_differential() {
+    // The same parity bug applied to every reference type: the VM
+    // dereferences, so `&x == &y` is pointee equality, not identity.
+    let source = r"
+module main;
+fn main() -> i32 {
+    var x: i64 = 42;
+    var y: i64 = 42;
+    var z: i64 = 43;
+    print(&x == &y);
+    print(&x != &z);
+    print(&x == &z);
+    var t: bool = true;
+    var u: bool = true;
+    print(&t == &u);
+    var ch1: char = 'x';
+    var ch2: char = 'x';
+    print(&ch1 == &ch2);
+    var f: f64 = 1.5;
+    var g: f64 = 1.5;
+    var h: f64 = 2.5;
+    print(&f == &g);
+    print(&f != &h);
+    let rx: &i64 = &x;
+    let ry: &i64 = &y;
+    print(&rx == &ry);
+    return 0;
+}
+";
+    assert_differential(source, "true\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\n");
+}
+
+#[test]
+fn aggregate_equality_native_nx0501_vm_deep() {
+    // Audit of the neighbouring cases: the VM deep-compares
+    // aggregates, so native must refuse with NX0501 (owned and
+    // through a reference alike) instead of comparing addresses.
+    let cases = [
+        // Owned struct equality.
+        r#"
+module main;
+struct P { x: i64, s: String }
+fn main() -> i32 {
+    let p: P = P { x: 1, s: "a" };
+    let q: P = P { x: 1, s: "a" };
+    print(p == q);
+    return 0;
+}
+"#,
+        // Borrowed struct equality.
+        r#"
+module main;
+struct P { x: i64, s: String }
+fn main() -> i32 {
+    let p: P = P { x: 1, s: "a" };
+    let q: P = P { x: 1, s: "a" };
+    print(&p == &q);
+    return 0;
+}
+"#,
+        // Borrowed Vector / Option / array equality.
+        r"
+module main;
+fn main() -> i32 {
+    var v: Vector<i64> = [1, 2];
+    var w: Vector<i64> = [1, 2];
+    print(&v == &w);
+    return 0;
+}
+",
+        r"
+module main;
+fn main() -> i32 {
+    let a: Option<i64> = Some(1);
+    let b: Option<i64> = Some(1);
+    print(&a == &b);
+    return 0;
+}
+",
+        r"
+module main;
+fn main() -> i32 {
+    var a: [i64; 2] = [1, 2];
+    var b: [i64; 2] = [1, 2];
+    print(&a == &b);
+    return 0;
+}
+",
+    ];
+    for source in cases {
+        assert_eq!(run_vm(source), "true\n", "VM deep equality: {source}");
+        let loaded = load(source);
+        let dir = temp_dir("aggregate-eq");
+        let options = CompileOptions {
+            output: dir.join("prog"),
+            ..CompileOptions::default()
+        };
+        match nexa_driver::compile_native(&loaded, &options) {
+            Err(error) => assert!(
+                format!("{error:?}").contains("NX0501"),
+                "expected NX0501, got {error:?} for {source}"
+            ),
+            Ok(_) => panic!("native aggregate equality must be NX0501: {source}"),
+        }
+    }
 }

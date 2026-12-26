@@ -108,3 +108,14 @@ pub fn join(parts: &Vector<String>, separator: &String) -> String {
     }
     return out;
 }
+
+// Replace every non-overlapping occurrence of `from` with `to`,
+// scanning left to right ("aaa" replace "aa"->"b" is "ba"). An
+// empty `from` returns a copy of the text unchanged.
+pub fn replace(text: &String, from: &String, to: &String) -> String {
+    if __nexa_str_len(from) == 0 {
+        return __nexa_str_concat(text, &"");
+    }
+    let parts = split(text, from);
+    return join(&parts, to);
+}
