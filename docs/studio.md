@@ -1,6 +1,6 @@
 # NEXA Studio
 
-<p align="center"><img src="../assets/logo.png" alt="NEXA logo" width="360"></p>
+<p align="center"><img src="https://nexa-studio-tau.vercel.app/assets/logo.jpg" alt="NEXA logo" width="360"></p>
 
 NEXA Studio is the official web IDE for NEXA: a VSCode-like editor that
 runs in the browser or on a phone, with **real NEXA execution** — the

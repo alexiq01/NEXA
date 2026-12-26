@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" alt="NEXA logo" width="420"></p>
+<p align="center"><img src="https://nexa-studio-tau.vercel.app/assets/logo.jpg" alt="NEXA logo" width="420"></p>
 
 # NEXA
 
