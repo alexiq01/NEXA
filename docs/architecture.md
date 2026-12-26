@@ -19,7 +19,7 @@ nexa-lexer      tokens with spans            [Milestone 2 — done]
 nexa-parser     AST                          [Milestone 3 — done]
    │
    ▼
-nexa-semantic   name resolution, type check  [Milestone 4]
+nexa-semantic   name resolution, type check  [Milestone 4 — done]
    │
    ▼
 nexa-hir        desugared high-level IR      [Milestone 5]
@@ -56,6 +56,7 @@ compiler/
   source/     nexa-source
   lexer/      nexa-lexer
   parser/     nexa-parser
+  semantic/   nexa-semantic
   ...
 specs/        language specification and grammar
 docs/         architecture and ADRs

@@ -20,6 +20,14 @@ uses [Semantic Versioning](https://semver.org/).
   the full v1 grammar — items, generics, types, statements, expressions
   with grammar precedence, patterns, resource blocks, `spawn`/`await` —
   with error recovery and diagnostics `NX0101`–`NX0108`.
+- `nexa-semantic` crate (Milestone 4): symbol table, lexical scopes and
+  a strict type checker — inference with literal adoption, literal range
+  checks, immutability, operator/call/field/index rules, return and
+  control-flow checks, struct literals, enum construction, exhaustive
+  match checking for enums/`Option`/`Result`/`bool`, const-expression
+  validation, `spawn`/`await` checking, resource-block validation and
+  `main` signature checking — diagnostics `NX0201`–`NX0224`, with an
+  `Unknown` recovery type so errors do not cascade.
 - Example program `examples/hello.nx` (the v0.1.0 acceptance program).
 - CI workflow definition (`.github/workflows/ci.yml`): build, test,
   rustfmt check and Clippy on Linux, Windows and macOS. Note: pushing it

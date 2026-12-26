@@ -4,6 +4,7 @@ members = [
     "compiler/source",
     "compiler/lexer",
     "compiler/parser",
+    "compiler/semantic",
 ]
 
 [workspace.package]
