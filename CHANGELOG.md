@@ -21,5 +21,7 @@ uses [Semantic Versioning](https://semver.org/).
   with grammar precedence, patterns, resource blocks, `spawn`/`await` —
   with error recovery and diagnostics `NX0101`–`NX0108`.
 - Example program `examples/hello.nx` (the v0.1.0 acceptance program).
-- CI workflow: build, test, rustfmt check and Clippy on Linux, Windows
-  and macOS.
+- CI workflow definition (`.github/workflows/ci.yml`): build, test,
+  rustfmt check and Clippy on Linux, Windows and macOS. Note: pushing it
+  needs the GitHub App `workflows` permission, which is not yet granted,
+  so it is not live on GitHub yet.
