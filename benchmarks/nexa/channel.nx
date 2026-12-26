@@ -1,0 +1,16 @@
+module main;
+task fn producer(ch: Channel<i64>, n: i64) {
+    var i: i64 = 0;
+    while i < n { ch.send(i); i += 1; }
+    ch.close();
+}
+fn main() -> i32 {
+    let ch: Channel<i64> = channel();
+    let h = spawn producer(ch.clone(), 20000);
+    var sum: i64 = 0;
+    var i: i64 = 0;
+    while i < 20000 { sum += ch.recv(); i += 1; }
+    await h;
+    print(sum);
+    return 0;
+}

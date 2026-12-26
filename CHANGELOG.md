@@ -4,9 +4,25 @@ All notable changes to NEXA are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-26
+
+First release. Everything below shipped in 0.1.0; see
+`docs/release-notes-v0.1.0.md` for the summary and known limitations,
+`docs/benchmarks.md` for measured performance and
+`docs/security-review-v0.1.md` for the security review.
 
 ### Added
+
+- Benchmarks (Milestone 10): `benchmarks/` programs (fib, sieve,
+  strings, sort, channel, FFI call overhead, startup) with C/Rust
+  equivalents and a runner verifying identical output across targets;
+  results and methodology in `docs/benchmarks.md`. No superiority
+  claims.
+- Security review (Milestone 10): deterministic fuzz harnesses for
+  hostile source and corrupted bytecode; fixed a native heap-corruption
+  overflow in channel allocation and an NPMX checksum hang via symlink
+  cycles, both with regression tests. See
+  `docs/security-review-v0.1.md`.
 
 - Language Specification v1 (draft) and formal EBNF grammar (`specs/`).
 - Architecture document and ADR 0001 (hybrid execution, resource model).

@@ -1,0 +1,15 @@
+module main;
+use std::collections;
+fn main() -> i32 {
+    var values = collections::new_i64();
+    var x: i64 = 123456789;
+    var i: i64 = 0;
+    while i < 20000 {
+        x = (x * 1103515245 + 12345) % 2147483648;
+        collections::push_i64(&mut values, x % 100000);
+        i += 1;
+    }
+    collections::sort_i64(&mut values);
+    print(values[0] + values[19999]);
+    return 0;
+}

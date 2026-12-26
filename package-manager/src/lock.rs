@@ -463,13 +463,29 @@ pub fn package_checksum(package_dir: &Path) -> Result<String, PackageError> {
 }
 
 fn collect_nx(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
+    collect_nx_depth(dir, base, out, 0);
+}
+
+fn collect_nx_depth(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>, depth: usize) {
+    // Symlinks are not followed: a symlinked directory cycle inside a
+    // package must not hang checksum computation, and hashed content
+    // must live inside the package tree. Depth is capped as well.
+    if depth > 32 {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
-            collect_nx(&path, base, out);
+        if file_type.is_dir() {
+            collect_nx_depth(&path, base, out, depth + 1);
         } else if path.extension().is_some_and(|ext| ext == "nx") {
             if let Ok(relative) = path.strip_prefix(base) {
                 let relative = relative
@@ -530,5 +546,20 @@ mod tests {
             let error = Lockfile::parse(bad).expect_err("rejected");
             assert_eq!(error.code, "NX0908", "{bad:?}: {error}");
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn checksum_ignores_symlink_cycles() {
+        // Regression (Milestone 10): collect_nx followed symlinked
+        // directories, so a cycle inside src/ hung checksum forever.
+        let dir = std::env::temp_dir().join(format!("nexa-lock-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir");
+        std::fs::write(dir.join("nexa.toml"), "[package]\nname = \"x\"\n").expect("toml");
+        std::fs::write(dir.join("src/lib.nx"), "module x;\n").expect("lib");
+        std::os::unix::fs::symlink(&dir, dir.join("src/loop")).expect("symlink");
+        let checksum = package_checksum(&dir).expect("checksum completes");
+        assert!(checksum.starts_with("sha256:"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,7 @@
 #include <setjmp.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -62,6 +63,30 @@ void nexa_runtime_init(int64_t timeout_ms, int64_t memory_bytes,
             pthread_detach(thread);
         }
     }
+}
+
+void *nexa_alloc(int64_t size);
+
+/* Checked array allocation: count * elem_size must not overflow.
+ * A wrapped product would under-allocate and corrupt the heap when
+ * the caller writes count elements (e.g. channel_bounded(huge)). */
+static void *nexa_alloc_array(size_t count, size_t elem_size) {
+    if (elem_size != 0 && count > SIZE_MAX / elem_size) {
+        fprintf(stderr,
+                "error[NX0701]: resource limit exceeded: allocation size "
+                "overflow (%zu x %zu bytes)\n",
+                count, elem_size);
+        _Exit(124);
+    }
+    size_t total = count * elem_size;
+    if (total > (size_t)INT64_MAX) {
+        fprintf(stderr,
+                "error[NX0701]: resource limit exceeded: allocation of "
+                "%zu bytes is too large\n",
+                total);
+        _Exit(124);
+    }
+    return nexa_alloc((int64_t)total);
 }
 
 void *nexa_alloc(int64_t size) {
@@ -225,8 +250,8 @@ void *nexa_channel_new(int64_t elem_size, int64_t capacity) {
     channel->elem_size = elem_size > 0 ? (size_t)elem_size : 1;
     channel->capacity = capacity > 0 ? (size_t)capacity : 0;
     channel->allocated = channel->capacity ? channel->capacity : 16;
-    channel->slots = (unsigned char *)nexa_alloc(
-        (int64_t)(channel->allocated * channel->elem_size));
+    channel->slots = (unsigned char *)nexa_alloc_array(channel->allocated,
+                                                       channel->elem_size);
     atomic_init(&channel->refs, 1);
     return channel;
 }
@@ -272,8 +297,8 @@ int nexa_channel_send(void *handle, const void *value) {
     }
     if (channel->count == channel->allocated) {
         size_t grown = channel->allocated * 2;
-        unsigned char *slots = (unsigned char *)nexa_alloc(
-            (int64_t)(grown * channel->elem_size));
+        unsigned char *slots =
+            (unsigned char *)nexa_alloc_array(grown, channel->elem_size);
         for (size_t i = 0; i < channel->count; i++) {
             size_t from = (channel->head + i) % channel->allocated;
             memcpy(slots + i * channel->elem_size,
@@ -620,7 +645,7 @@ void *nexa_vec_new(void) {
 static void nexa_vec_reserve(NexaVector *vector, size_t elem_size) {
     if (vector->len == vector->cap) {
         int64_t grown = vector->cap ? vector->cap * 2 : 8;
-        void *data = nexa_alloc(grown * (int64_t)elem_size);
+        void *data = nexa_alloc_array((size_t)grown, elem_size);
         if (vector->data) {
             memcpy(data, vector->data, (size_t)vector->len * elem_size);
             free(vector->data);
@@ -868,8 +893,8 @@ static int64_t nexa_tcp_register(int fd, int kind) {
     pthread_mutex_lock(&nexa_tcp_mutex);
     if (nexa_tcp_count == nexa_tcp_capacity) {
         size_t grown = nexa_tcp_capacity ? nexa_tcp_capacity * 2 : 16;
-        NexaTcpEntry *entries =
-            (NexaTcpEntry *)nexa_alloc((int64_t)(grown * sizeof(NexaTcpEntry)));
+        NexaTcpEntry *entries = (NexaTcpEntry *)nexa_alloc_array(
+            grown, sizeof(NexaTcpEntry));
         if (nexa_tcp_entries) {
             memcpy(entries, nexa_tcp_entries,
                    nexa_tcp_count * sizeof(NexaTcpEntry));
