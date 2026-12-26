@@ -32,6 +32,31 @@ fn have(tool: &str) -> bool {
     ok
 }
 
+/// File name for a shared library fixture. macOS's linker searches
+/// `lib<name>.dylib` (not `.so`), and dyld only consults the
+/// executable's rpath — which the backend sets to the library
+/// directory — when the library's install name starts with `@rpath/`.
+/// A `.so` built the Linux way records a bare relative install name
+/// and the program dies in dyld before `main`.
+fn dyn_lib_file(name: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("lib{name}.dylib")
+    } else if cfg!(windows) {
+        format!("{name}.dll")
+    } else {
+        format!("lib{name}.so")
+    }
+}
+
+/// Extra compiler arguments when building a shared-library fixture.
+fn dyn_lib_args(name: &str) -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        vec![format!("-Wl,-install_name,@rpath/{}", dyn_lib_file(name))]
+    } else {
+        Vec::new()
+    }
+}
+
 fn run(cmd: &mut Command) {
     let output = cmd.output().expect("spawn command");
     assert!(
@@ -128,7 +153,9 @@ fn c_dynamic_link() {
     let dir = temp_dir("c-dynamic");
     std::fs::write(dir.join("dyn.c"), "int dyn_answer(void) { return 42; }\n").unwrap();
     run(Command::new("cc")
-        .args(["-shared", "-fPIC", "dyn.c", "-o", "libdynx.so"])
+        .args(["-shared", "-fPIC", "dyn.c", "-o"])
+        .arg(dyn_lib_file("dynx"))
+        .args(dyn_lib_args("dynx"))
         .current_dir(&dir));
     let source = r#"
 module main;
@@ -237,14 +264,9 @@ void counter_free(Counter *c) { delete c; }
     )
     .unwrap();
     run(Command::new("g++")
-        .args([
-            "-shared",
-            "-fPIC",
-            "-std=c++17",
-            "counter.cpp",
-            "-o",
-            "libcounter.so",
-        ])
+        .args(["-shared", "-fPIC", "-std=c++17", "counter.cpp", "-o"])
+        .arg(dyn_lib_file("counter"))
+        .args(dyn_lib_args("counter"))
         .current_dir(&dir));
     let source = r#"
 module main;
@@ -306,7 +328,8 @@ pub extern "C" fn rust_checked_div(a: i32, b: i32) -> i32 {
     )
     .unwrap();
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
-    run(Command::new(rustc)
+    let mut rustc_cmd = Command::new(rustc);
+    rustc_cmd
         .args([
             "--crate-type",
             "cdylib",
@@ -314,9 +337,19 @@ pub extern "C" fn rust_checked_div(a: i32, b: i32) -> i32 {
             "panic=unwind",
             "rustx.rs",
             "-o",
-            "librustx.so",
         ])
-        .current_dir(&dir));
+        .arg(dyn_lib_file("rustx"));
+    if cfg!(target_os = "macos") {
+        // Match the @rpath install name convention dyld expects.
+        rustc_cmd.args([
+            "-C",
+            &format!(
+                "link-arg=-Wl,-install_name,@rpath/{}",
+                dyn_lib_file("rustx")
+            ),
+        ]);
+    }
+    run(rustc_cmd.current_dir(&dir));
     let source = r#"
 module main;
 #[repr(C)]

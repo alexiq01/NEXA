@@ -64,7 +64,9 @@ nexac init hello && cd hello && nexac run
 ```
 
 Full guide — per-OS prerequisites, checksum verification, PATH setup,
-update/uninstall: [docs/install.md](docs/install.md).
+update/uninstall: [docs/install.md](docs/install.md). Note: on Windows
+only the VM target is supported for now; `--target native` fails with
+a clear `NX0501` diagnostic (the native runtime is POSIX-based).
 
 ## Status
 
