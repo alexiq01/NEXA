@@ -4,6 +4,19 @@ All notable changes to NEXA are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Installation for every platform: `install.sh` (Linux/macOS) and
+  `install.ps1` (Windows) one-line installers with SHA-256 verification,
+  `scripts/package.sh` / `scripts/package.ps1` producing
+  `nexa-v<version>-<target>.tar.gz`/`.zip` release assets plus
+  `SHA256SUMS`, a tag-triggered release workflow building Linux
+  x86_64/ARM64, Windows x86_64, and macOS Intel/Apple Silicon assets,
+  and `docs/install.md` (with an Arabic summary) covering downloads,
+  source builds, PATH setup, update and uninstall.
+
 ## [0.1.0] - 2026-12-26
 
 First release. Everything below shipped in 0.1.0; see
