@@ -29,10 +29,17 @@ nexa-mir        control-flow graph, ownership analysis  [Milestone 5 — done]
    │            (+ nexa-ffi ownership/target validation, Milestone 6)
    ├──► nexa-llvm ──────► native executable  [Milestone 6 — done]
    └──► nexa-bytecode ──► nexa-vm (NEXA VM)  [Milestone 7 — done]
+
+nexa-runtime       resource-contract model + declared-vs-enforced
+                   reporting [Milestone 8 — done]; runtime/native/
+                   holds the C runtime (pthread tasks, channels,
+                   watchdog timeout, Linux setrlimit) the LLVM driver
+                   links when a program needs it. The VM scheduler is
+                   cooperative and deterministic (FIFO, virtual sleep
+                   clock, deadlock diagnostic NX0704).
 ```
 
-Supporting crates arrive with their milestones: `nexa-runtime` (memory,
-scheduler, resources, I/O — Milestone 8), the standard library
+Supporting crates arrive with their milestones: the standard library
 (Milestone 9), `nexac` CLI and NPMX (Milestone 9).
 
 Milestone 6 was reordered (ADR 0003): polyglot native interoperability
@@ -70,7 +77,8 @@ backend/
   llvm/       nexa-llvm (LLVM IR backend and clang driver)
   bytecode/   nexa-bytecode (format, MIR compiler, verifier)
 vm/
-  engine/     nexa-vm (stack interpreter)
+  engine/     nexa-vm (stack interpreter + task scheduler)
+runtime/      nexa-runtime + native/ C runtime
 specs/        language specification and grammar
 docs/         architecture and ADRs
 examples/     .nx programs that must keep working

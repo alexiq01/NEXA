@@ -11,12 +11,20 @@
 //! locals, branches, loops, `match` on scalars, direct and indirect calls,
 //! `print`/`panic`/`is_null` builtins, string literals as C strings,
 //! `repr(C)` and plain structs by value, arrays, tuples, references and
-//! raw pointers, function pointers (callbacks), casts, ranges in `for`.
+//! raw pointers, function pointers (callbacks), casts, ranges in `for`,
+//! and (Milestone 8) tasks/channels/sleep/yield plus resource contracts
+//! via the C runtime in `runtime/native/nexa_runtime.c`, which the driver
+//! compiles and links (with `-pthread`) when a program needs it. Native
+//! tasks are OS threads; cancellation is cooperative (observed at
+//! yield/sleep/channel/await checkpoints); a task panic is reported at
+//! `await` as `NX0702` and exits 101. Deadlock is not detected natively
+//! (threads block; a `timeout` contract bounds it). Timeout is enforced
+//! by a watchdog thread, memory by `setrlimit(RLIMIT_AS)` on Linux, and
+//! `cpu` cores are declared-not-pinned (see `nexa-runtime`).
 //! Not yet supported: enums/`Option`/`Result` layout, `Vector`, `String`
-//! operations beyond literals/`print`, tasks (`spawn`/`await`), generics
-//! (no monomorphization yet), and the resource runtime. Those arrive with
-//! later milestones; the VM target does not support native FFI at all
-//! (see `nexa_ffi::check_target`).
+//! operations beyond literals/`print`, and generics (no
+//! monomorphization yet). The VM target does not support native FFI at
+//! all (see `nexa_ffi::check_target`).
 //!
 //! ABI notes: `bool` is one byte (0/1) everywhere, matching C `_Bool`;
 //! `char` is `i32` (Unicode scalar); `isize`/`usize` are 64-bit on the
@@ -89,6 +97,57 @@ impl std::error::Error for CompileError {}
 
 static TEMP_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The native runtime C source, shipped in the repository and embedded
+/// so the driver can compile it next to the generated IR.
+const RUNTIME_C: &str = include_str!("../../../runtime/native/nexa_runtime.c");
+const RUNTIME_H: &str = include_str!("../../../runtime/native/nexa_runtime.h");
+
+const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
+    declare ptr @nexa_alloc(i64)\n\
+    declare ptr @nexa_task_spawn(ptr, ptr)\n\
+    declare ptr @nexa_task_await(ptr)\n\
+    declare i32 @nexa_task_cancel(ptr)\n\
+    declare i32 @nexa_task_is_done(ptr)\n\
+    declare void @nexa_yield_now()\n\
+    declare void @nexa_sleep_ms(i64)\n\
+    declare void @nexa_panic(ptr) noreturn\n\
+    declare ptr @nexa_channel_new(i64, i64)\n\
+    declare i32 @nexa_channel_send(ptr, ptr)\n\
+    declare i32 @nexa_channel_recv(ptr, ptr)\n\
+    declare void @nexa_channel_close(ptr)\n\
+    declare ptr @nexa_channel_clone(ptr)\n";
+
+const RUNTIME_BUILTINS: [&str; 10] = [
+    "sleep_ms",
+    "yield_now",
+    "channel",
+    "channel_bounded",
+    "channel_send",
+    "channel_recv",
+    "channel_close",
+    "channel_clone",
+    "task_cancel",
+    "task_is_done",
+];
+
+/// Does this program need the native runtime library linked?
+fn needs_runtime(mir: &Program) -> bool {
+    if !mir.resources.is_empty() {
+        return true;
+    }
+    mir.functions.iter().any(|body| {
+        body.is_task
+            || body.blocks.iter().any(|block| match &block.terminator {
+                Terminator::Spawn { .. } | Terminator::Await { .. } => true,
+                Terminator::Call { func, .. } => matches!(
+                    func,
+                    Operand::Function(name, _) if RUNTIME_BUILTINS.contains(&name.as_str())
+                ),
+                _ => false,
+            })
+    })
+}
+
 /// Compile a `.nx` source file to a native executable via LLVM IR + clang.
 ///
 /// # Errors
@@ -130,6 +189,17 @@ pub fn compile_source(
         .arg(&tmp_ir)
         .arg("-o")
         .arg(&options.output);
+    let mut tmp_runtime: Option<PathBuf> = None;
+    if needs_runtime(&mir) {
+        let dir =
+            std::env::temp_dir().join(format!("nexa-runtime-src-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(CompileError::Io)?;
+        std::fs::write(dir.join("nexa_runtime.h"), RUNTIME_H).map_err(CompileError::Io)?;
+        let runtime_c = dir.join("nexa_runtime.c");
+        std::fs::write(&runtime_c, RUNTIME_C).map_err(CompileError::Io)?;
+        cmd.arg(&runtime_c).arg("-pthread");
+        tmp_runtime = Some(dir);
+    }
     for dir in &options.include_dirs {
         cmd.arg(format!("-I{}", dir.display()));
     }
@@ -157,6 +227,9 @@ pub fn compile_source(
     }
     let output = cmd.output().map_err(CompileError::Io)?;
     let _ = std::fs::remove_file(&tmp_ir);
+    if let Some(dir) = &tmp_runtime {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let diagnostics = missing_symbol_diagnostics(&stderr, &mir);
@@ -225,6 +298,7 @@ enum AbiClass {
 
 struct Emitter<'a> {
     mir: &'a Program,
+    runtime: bool,
     out: String,
     diagnostics: Vec<Diagnostic>,
     strings: Vec<String>,
@@ -239,6 +313,7 @@ struct Emitter<'a> {
 impl<'a> Emitter<'a> {
     fn new(mir: &'a Program) -> Self {
         Self {
+            runtime: needs_runtime(mir),
             mir,
             out: String::new(),
             diagnostics: Vec::new(),
@@ -287,6 +362,115 @@ impl<'a> Emitter<'a> {
         for body in &self.mir.functions {
             self.emit_function(body);
         }
+        if self.runtime {
+            for body in &self.mir.functions {
+                if body.is_task {
+                    self.emit_task_trampoline(body);
+                }
+            }
+            self.emit_main_wrapper();
+        }
+    }
+
+    /// Argument-block layout for a spawned task: parameters in order,
+    /// then the result slot. Returns (param offsets, result offset,
+    /// total size).
+    fn task_args_layout(&self, body: &Body) -> (Vec<usize>, usize, usize) {
+        let mut offsets = Vec::new();
+        let mut offset = 0usize;
+        for param in &body.params {
+            let (size, align) = self.layout(body.local_ty(*param)).unwrap_or((8, 8));
+            offset = offset.div_ceil(align) * align;
+            offsets.push(offset);
+            offset += size;
+        }
+        let (ret_size, ret_align) = self.layout(&body.ret_ty).unwrap_or((8, 8));
+        let result_offset = offset.div_ceil(ret_align) * ret_align;
+        (offsets, result_offset, result_offset + ret_size)
+    }
+
+    fn emit_task_trampoline(&mut self, body: &'a Body) {
+        let (offsets, result_offset, _) = self.task_args_layout(body);
+        let symbol = self.fn_symbol(&body.name);
+        let _ = writeln!(
+            self.out,
+            "define ptr @nexa_tramp_{}(ptr %args) {{",
+            sanitize(&body.name)
+        );
+        self.out.push_str("entry:\n");
+        let mut arg_text = Vec::new();
+        for (index, param) in body.params.iter().enumerate() {
+            let ty = body.local_ty(*param);
+            let llvm = self.llvm_ty(ty);
+            if llvm == "void" {
+                continue;
+            }
+            let addr = if offsets[index] == 0 {
+                "%args".to_owned()
+            } else {
+                let addr = format!("%argaddr{index}");
+                let _ = writeln!(
+                    self.out,
+                    "  {addr} = getelementptr inbounds i8, ptr %args, i64 {}",
+                    offsets[index]
+                );
+                addr
+            };
+            let loaded = format!("%argval{index}");
+            let _ = writeln!(self.out, "  {loaded} = load {llvm}, ptr {addr}");
+            arg_text.push(format!("{llvm} {loaded}"));
+        }
+        let ret_ty = self.llvm_ty(&body.ret_ty);
+        if ret_ty == "void" {
+            let _ = writeln!(self.out, "  call void @{symbol}({})", arg_text.join(", "));
+            self.out.push_str("  ret ptr null\n");
+        } else {
+            let _ = writeln!(
+                self.out,
+                "  %result = call {ret_ty} @{symbol}({})",
+                arg_text.join(", ")
+            );
+            if result_offset == 0 {
+                let _ = writeln!(self.out, "  store {ret_ty} %result, ptr %args");
+                self.out.push_str("  ret ptr %args\n");
+            } else {
+                let _ = writeln!(
+                    self.out,
+                    "  %resultaddr = getelementptr inbounds i8, ptr %args, i64 {result_offset}"
+                );
+                let _ = writeln!(self.out, "  store {ret_ty} %result, ptr %resultaddr");
+                self.out.push_str("  ret ptr %resultaddr\n");
+            }
+        }
+        self.out.push_str("}\n\n");
+    }
+
+    fn emit_main_wrapper(&mut self) {
+        let Some(main) = self.mir.functions.iter().find(|b| b.name == "main") else {
+            return;
+        };
+        let contract = nexa_runtime::ResourceContract::from_resources(&self.mir.resources);
+        let ret_ty = self.llvm_ty(&main.ret_ty);
+        self.out.push_str("define i32 @main() {\nentry:\n");
+        let _ = writeln!(
+            self.out,
+            "  call void @nexa_runtime_init(i64 {}, i64 {}, i64 {})",
+            contract.timeout_ms.unwrap_or(0),
+            contract.memory_bytes.unwrap_or(0),
+            contract.cpu_cores.unwrap_or(0)
+        );
+        if ret_ty == "void" {
+            self.out
+                .push_str("  call void @nexa_main_entry()\n  ret i32 0\n");
+        } else if ret_ty == "i32" {
+            self.out
+                .push_str("  %code = call i32 @nexa_main_entry()\n  ret i32 %code\n");
+        } else {
+            let _ = writeln!(self.out, "  %code = call {ret_ty} @nexa_main_entry()");
+            let _ = writeln!(self.out, "  %code32 = trunc {ret_ty} %code to i32");
+            self.out.push_str("  ret i32 %code32\n");
+        }
+        self.out.push_str("}\n\n");
     }
 
     fn collect_strings(&mut self) {
@@ -307,7 +491,17 @@ impl<'a> Emitter<'a> {
         }
         // Print format strings.
         for fmt in [
-            "%s\n", "%lld\n", "%llu\n", "%d\n", "%u\n", "%g\n", "%c\n", "%p\n", "true", "false",
+            "%s\n",
+            "%lld\n",
+            "%llu\n",
+            "%d\n",
+            "%u\n",
+            "%g\n",
+            "%c\n",
+            "%p\n",
+            "true",
+            "false",
+            "NX0705: recv on a closed, empty channel",
         ] {
             self.string_global(fmt);
         }
@@ -361,7 +555,11 @@ impl<'a> Emitter<'a> {
             }
         }
         header.push_str("\ndeclare i32 @printf(ptr, ...)\n");
-        header.push_str("declare void @exit(i32) noreturn\n\n");
+        header.push_str("declare void @exit(i32) noreturn\n");
+        if self.runtime {
+            header.push_str(RUNTIME_DECLS);
+        }
+        header.push('\n');
         // Extern declarations with exact link symbols and C ABI coercion
         // for repr(C) structs (see `abi_class`).
         for extern_fn in &self.mir.extern_functions {
@@ -422,7 +620,9 @@ impl<'a> Emitter<'a> {
             | Ty::Reference { .. }
             | Ty::Pointer { .. }
             | Ty::FnPointer { .. }
-            | Ty::Fn { .. } => (8, 8),
+            | Ty::Fn { .. }
+            | Ty::TaskHandle(_) => (8, 8),
+            Ty::Named { name, .. } if name == "Channel" => (8, 8),
             Ty::Array { element, len } => {
                 let (elem_size, elem_align) = self.layout(element)?;
                 (elem_size * usize::try_from((*len)?).ok()?, elem_align)
@@ -559,12 +759,16 @@ impl<'a> Emitter<'a> {
             Ty::Int(int) => format!("i{}", int.bits()),
             Ty::Float(FloatTy::F32) => "float".to_owned(),
             Ty::Float(FloatTy::F64) => "double".to_owned(),
-            Ty::Str => "ptr".to_owned(),
-            Ty::Reference { .. } | Ty::Pointer { .. } | Ty::FnPointer { .. } | Ty::Fn { .. } => {
-                "ptr".to_owned()
-            }
+            Ty::Str
+            | Ty::Reference { .. }
+            | Ty::Pointer { .. }
+            | Ty::FnPointer { .. }
+            | Ty::Fn { .. }
+            | Ty::TaskHandle(_) => "ptr".to_owned(),
             Ty::Named { name, args } => {
-                if args.is_empty() && self.mir.type_defs.contains_key(name) {
+                if name == "Channel" {
+                    "ptr".to_owned()
+                } else if args.is_empty() && self.mir.type_defs.contains_key(name) {
                     format!("%struct.{}", sanitize(name))
                 } else {
                     self.unsupported(&format!("type {ty}"), Span::new(0, 0));
@@ -583,10 +787,6 @@ impl<'a> Emitter<'a> {
                 format!("{{ {inner}, {inner} }}")
             }
             Ty::Unknown => "i64".to_owned(),
-            Ty::TaskHandle(_) => {
-                self.unsupported("task handles (spawn/await)", Span::new(0, 0));
-                "ptr".to_owned()
-            }
         }
     }
 
@@ -601,7 +801,13 @@ impl<'a> Emitter<'a> {
 
     fn fn_symbol(&self, name: &str) -> String {
         if name == "main" {
-            return "main".to_owned();
+            // With the runtime linked, the generated `@main` wrapper
+            // initializes it and calls the user entry point.
+            return if self.runtime {
+                "nexa_main_entry".to_owned()
+            } else {
+                "main".to_owned()
+            };
         }
         if let Some(extern_fn) = self.mir.extern_functions.iter().find(|f| f.name == name) {
             return extern_fn.link_name.clone();
@@ -613,9 +819,6 @@ impl<'a> Emitter<'a> {
         self.body = Some(body);
         self.tmp = 0;
         self.lines = Vec::new();
-        if body.is_task {
-            self.unsupported("task functions", body.span);
-        }
         let ret_ty = self.llvm_ty(&body.ret_ty);
         let params: Vec<String> = body
             .params
@@ -1274,19 +1477,203 @@ impl<'a> Emitter<'a> {
             }
             Terminator::Unreachable => self.line("  unreachable".to_owned()),
             Terminator::Panic { message, .. } => {
-                // Print the message, then exit(101) like a Rust panic.
                 let value = self.operand(message);
-                let fmt = self.string_global("%s\n");
+                if self.runtime {
+                    // Caught at the task boundary; in main it prints
+                    // and exits 101 (see nexa_runtime.c).
+                    self.line(format!("  call void @nexa_panic(ptr {value})"));
+                } else {
+                    // Print the message, then exit(101) like a Rust panic.
+                    let fmt = self.string_global("%s\n");
+                    self.line(format!(
+                        "  call i32 (ptr, ...) @printf(ptr {fmt}, ptr {value})"
+                    ));
+                    self.line("  call void @exit(i32 101)".to_owned());
+                }
+                self.line("  unreachable".to_owned());
+            }
+            Terminator::Spawn {
+                function,
+                args,
+                destination,
+                target,
+                span,
+            } => {
+                self.spawn(function, args, destination, *span);
+                self.line(format!("  br label %bb{}", target.0));
+            }
+            Terminator::Await {
+                handle,
+                destination,
+                target,
+                span,
+            } => {
+                let handle_value = self.operand(handle);
+                let result_ptr = self.fresh();
                 self.line(format!(
-                    "  call i32 (ptr, ...) @printf(ptr {fmt}, ptr {value})"
+                    "  {result_ptr} = call ptr @nexa_task_await(ptr {handle_value})"
                 ));
-                self.line("  call void @exit(i32 101)".to_owned());
-                self.line("  unreachable".to_owned());
+                if destination.ty != Ty::Unit {
+                    let ty = self.llvm_ty(&destination.ty);
+                    let loaded = self.fresh();
+                    self.line(format!("  {loaded} = load {ty}, ptr {result_ptr}"));
+                    self.store_place(destination, &loaded);
+                }
+                let _ = span;
+                self.line(format!("  br label %bb{}", target.0));
             }
-            Terminator::Spawn { span, .. } | Terminator::Await { span, .. } => {
-                self.unsupported("spawn/await (task runtime)", *span);
-                self.line("  unreachable".to_owned());
+        }
+    }
+
+    fn spawn(&mut self, function: &str, args: &[Operand], destination: &Place, span: Span) {
+        let Some(callee) = self.mir.functions.iter().find(|b| b.name == function) else {
+            self.unsupported(
+                &format!("spawn of unknown task function `{function}`"),
+                span,
+            );
+            return;
+        };
+        let (offsets, _, total) = self.task_args_layout(callee);
+        let args_ptr = self.fresh();
+        self.line(format!(
+            "  {args_ptr} = call ptr @nexa_alloc(i64 {})",
+            total.max(8)
+        ));
+        for (index, arg) in args.iter().enumerate() {
+            let value = self.operand(arg);
+            let ty = self.llvm_ty(arg.ty());
+            if ty == "void" {
+                continue;
             }
+            let addr = self.byte_offset(&args_ptr, offsets.get(index).copied().unwrap_or(0));
+            self.line(format!("  store {ty} {value}, ptr {addr}"));
+        }
+        let handle = self.fresh();
+        self.line(format!(
+            "  {handle} = call ptr @nexa_task_spawn(ptr @nexa_tramp_{}, ptr {args_ptr})",
+            sanitize(function)
+        ));
+        self.store_place(destination, &handle);
+    }
+
+    /// Load the handle/channel pointer behind a borrowed receiver
+    /// argument (`&channel`, `&handle`).
+    fn receiver_ptr(&mut self, arg: &Operand) -> String {
+        let value = self.operand(arg);
+        if matches!(arg.ty(), Ty::Reference { .. }) {
+            let loaded = self.fresh();
+            self.line(format!("  {loaded} = load ptr, ptr {value}"));
+            loaded
+        } else {
+            value
+        }
+    }
+
+    fn channel_recv(&mut self, receiver: &Operand, destination: &Place) {
+        let channel = self.receiver_ptr(receiver);
+        let elem_ty = self.llvm_ty(&destination.ty);
+        let align = self.layout(&destination.ty).map_or(8, |(_, a)| a);
+        let slot = self.fresh();
+        self.line(format!("  {slot} = alloca {elem_ty}, align {align}"));
+        let ok = self.fresh();
+        self.line(format!(
+            "  {ok} = call i32 @nexa_channel_recv(ptr {channel}, ptr {slot})"
+        ));
+        let cmp = self.fresh();
+        self.line(format!("  {cmp} = icmp eq i32 {ok}, 0"));
+        let id = self.tmp;
+        self.tmp += 1;
+        self.line(format!(
+            "  br i1 {cmp}, label %recv_closed{id}, label %recv_ok{id}"
+        ));
+        self.line(format!("recv_closed{id}:"));
+        let message = self.string_global("NX0705: recv on a closed, empty channel");
+        self.line(format!("  call void @nexa_panic(ptr {message})"));
+        self.line("  unreachable".to_owned());
+        self.line(format!("recv_ok{id}:"));
+        let loaded = self.fresh();
+        self.line(format!("  {loaded} = load {elem_ty}, ptr {slot}"));
+        self.store_place(destination, &loaded);
+    }
+
+    fn runtime_builtin(&mut self, name: &str, args: &[Operand], destination: &Place, span: Span) {
+        match name {
+            "sleep_ms" => {
+                if let Some(arg) = args.first() {
+                    let value = self.operand(arg);
+                    let ms = self.cast_int(&value, arg.ty(), 64);
+                    self.line(format!("  call void @nexa_sleep_ms(i64 {ms})"));
+                }
+            }
+            "yield_now" => {
+                self.line("  call void @nexa_yield_now()".to_owned());
+            }
+            "channel" | "channel_bounded" => {
+                let element = match &destination.ty {
+                    Ty::Named { args, .. } => args.first().cloned().unwrap_or(Ty::Unknown),
+                    _ => Ty::Unknown,
+                };
+                let elem_size = self.layout(&element).map_or(8, |(size, _)| size);
+                let capacity = if name == "channel_bounded" {
+                    args.first().map_or("-1".to_owned(), |arg| {
+                        let value = self.operand(arg);
+                        self.cast_int(&value, arg.ty(), 64)
+                    })
+                } else {
+                    "-1".to_owned()
+                };
+                let channel = self.fresh();
+                self.line(format!(
+                    "  {channel} = call ptr @nexa_channel_new(i64 {elem_size}, i64 {capacity})"
+                ));
+                self.store_place(destination, &channel);
+            }
+            "channel_send" => {
+                if let (Some(receiver), Some(value_arg)) = (args.first(), args.get(1)) {
+                    let channel = self.receiver_ptr(receiver);
+                    let value = self.operand(value_arg);
+                    let slot = self.spill(value_arg.ty(), &value);
+                    let sent = self.fresh();
+                    self.line(format!(
+                        "  {sent} = call i32 @nexa_channel_send(ptr {channel}, ptr {slot})"
+                    ));
+                    let byte = self.fresh();
+                    self.line(format!("  {byte} = trunc i32 {sent} to i8"));
+                    self.store_place(destination, &byte);
+                }
+            }
+            "channel_recv" => {
+                if let Some(receiver) = args.first() {
+                    self.channel_recv(receiver, destination);
+                }
+            }
+            "channel_close" => {
+                if let Some(receiver) = args.first() {
+                    let channel = self.receiver_ptr(receiver);
+                    self.line(format!("  call void @nexa_channel_close(ptr {channel})"));
+                }
+            }
+            "channel_clone" => {
+                if let Some(receiver) = args.first() {
+                    let channel = self.receiver_ptr(receiver);
+                    let cloned = self.fresh();
+                    self.line(format!(
+                        "  {cloned} = call ptr @nexa_channel_clone(ptr {channel})"
+                    ));
+                    self.store_place(destination, &cloned);
+                }
+            }
+            "task_cancel" | "task_is_done" => {
+                if let Some(receiver) = args.first() {
+                    let handle = self.receiver_ptr(receiver);
+                    let result = self.fresh();
+                    self.line(format!("  {result} = call i32 @nexa_{name}(ptr {handle})"));
+                    let byte = self.fresh();
+                    self.line(format!("  {byte} = trunc i32 {result} to i8"));
+                    self.store_place(destination, &byte);
+                }
+            }
+            _ => self.unsupported(&format!("runtime builtin `{name}`"), span),
         }
     }
 
@@ -1403,6 +1790,10 @@ impl<'a> Emitter<'a> {
                     if let Some(arg) = args.first() {
                         self.print(arg, span);
                     }
+                    return;
+                }
+                name if RUNTIME_BUILTINS.contains(&name) => {
+                    self.runtime_builtin(name, args, destination, span);
                     return;
                 }
                 "is_null" => {

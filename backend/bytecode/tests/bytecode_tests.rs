@@ -21,6 +21,7 @@ fn module_with_code(code: Vec<u8>, max_stack: u16) -> Module {
         constants: vec![Constant::Str("Point".to_owned())],
         functions: vec![Function {
             name: "main".to_owned(),
+            is_task: false,
             arity: 0,
             locals: 2,
             max_stack,
@@ -28,6 +29,7 @@ fn module_with_code(code: Vec<u8>, max_stack: u16) -> Module {
             lines: Vec::new(),
         }],
         entry: Some(0),
+        resources: nexa_runtime::ResourceContract::default(),
     }
 }
 
@@ -253,17 +255,29 @@ fn verifier_rejects_fallthrough_and_empty_code() {
 }
 
 #[test]
-fn spawn_is_unsupported_nx0601() {
-    let src = "module main;\ntask fn worker(id: i32) { print(id); }\nfn main() -> i32 { let a = spawn worker(1); await a; return 0; }";
-    let file = SourceFile::new("test.nx", src);
-    let pipeline = nexa_mir::check_source(&file);
-    assert!(
-        pipeline.diagnostics.is_empty(),
-        "{:?}",
-        pipeline.diagnostics
+fn spawn_and_await_compile_to_scheduler_instructions() {
+    let module = compile(
+        "module main;\ntask fn worker(id: i32) { print(id); }\nfn main() -> i32 { let a = spawn worker(1); await a; return 0; }",
     );
-    let errors = compile_mir(pipeline.mir.as_ref().expect("mir"), &file).unwrap_err();
-    assert!(errors.iter().all(|d| d.code == "NX0601"), "{errors:?}");
+    verify(&module).expect("verify");
+    let text = module.disassemble();
+    assert!(text.contains("Spawn"), "{text}");
+    assert!(text.contains("Await"), "{text}");
+    assert!(text.contains("[task]"), "{text}");
+    let decoded = Module::decode(&module.encode()).expect("decode");
+    assert_eq!(decoded, module);
+}
+
+#[test]
+fn resource_contract_is_stored_in_module() {
+    let module = compile(
+        "module main;\nresource system { memory: 256 MiB; cpu: 2 cores; timeout: 10 seconds; }\nfn main() -> i32 { return 0; }",
+    );
+    assert_eq!(module.resources.memory_bytes, Some(256 * 1024 * 1024));
+    assert_eq!(module.resources.cpu_cores, Some(2));
+    assert_eq!(module.resources.timeout_ms, Some(10_000));
+    let decoded = Module::decode(&module.encode()).expect("decode");
+    assert_eq!(decoded.resources, module.resources);
 }
 
 #[test]

@@ -44,8 +44,8 @@ is marked honestly; nothing is advertised before it works and is tested.
 | 5 | HIR, MIR, ownership analysis (`nexa-hir`, `nexa-mir`) | ✅ Done |
 | 6 | Polyglot FFI (C, C++, Rust) + minimal LLVM native backend | ✅ Done |
 | 7 | Bytecode + NEXA VM (verified, stack-based) | ✅ Done |
-| 8 | Runtime, tasks, resource enforcement | ⏳ Next |
-| 9 | Standard library, `nexac` CLI, NPMX package manager | Planned |
+| 8 | Runtime, tasks, resource enforcement | ✅ Done |
+| 9 | Standard library, `nexac` CLI, NPMX package manager | ⏳ Next |
 | 10 | Benchmarks, security review, v1.0 preparation | Planned |
 
 ## Language at a glance
@@ -55,9 +55,12 @@ is marked honestly; nothing is advertised before it works and is tested.
 - Integers `i8`–`i128` / `u8`–`u128`, `f32`/`f64`, `bool`, `char`,
   `String`, `Array`, `Vector`, `Option`, `Result`
 - Ownership, move semantics, borrowing and lifetimes — no mandatory GC
-- `task fn`, `spawn`, `await` with a real runtime scheduler
-- `resource` contracts validated by the compiler, enforced by the runtime
-  where the OS allows
+- `task fn`, `spawn`, `await` with a real runtime scheduler (cooperative
+  FIFO on the VM, OS threads natively), `Channel<T>`, `sleep_ms`,
+  cooperative cancellation — see `examples/runtime/`
+- `resource` contracts validated by the compiler and enforced by the
+  runtime (timeout both targets; memory via VM heap accounting /
+  Linux `setrlimit`; `cpu` declared-not-pinned)
 - Errors as values (`Option`/`Result`), no exceptions by default
 - Native FFI: call C directly, C++ and Rust through a C ABI bridge,
   with checked ownership annotations (`extern "C"`, `#[repr(C)]`,
@@ -90,10 +93,11 @@ compiler/mir/      Control-flow-graph MIR and ownership analysis
 compiler/ffi/      FFI ownership validation and target checks
 backend/llvm/      LLVM IR backend + clang driver (native executables)
 backend/bytecode/  Bytecode format, MIR compiler and verifier
-vm/engine/         NEXA VM interpreter
+vm/engine/         NEXA VM interpreter (cooperative task scheduler)
+runtime/           nexa-runtime contract model + native C runtime
 specs/             Language specification, grammar, FFI + bytecode specs
 docs/              Architecture, ADRs, FFI guides (C / C++ / Rust)
-examples/          Example .nx programs (ffi/ and vm/ subdirectories)
+examples/          Example .nx programs (ffi/, vm/ and runtime/)
 ```
 
 ## Contributing

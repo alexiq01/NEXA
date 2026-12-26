@@ -1,8 +1,11 @@
 //! MIR-to-bytecode compiler.
 //!
-//! Unsupported constructs (native FFI, `spawn`/`await` until the
-//! runtime milestone, raw pointers, generics without monomorphization)
-//! are `NX0601` diagnostics, never silent miscompilation.
+//! Unsupported constructs (native FFI, raw pointers, generics without
+//! monomorphization) are `NX0601` diagnostics, never silent
+//! miscompilation. Tasks, channels and resource contracts are
+//! supported since Milestone 8: `spawn`/`await` compile to scheduler
+//! instructions and the merged resource contract is stored in the
+//! module for the VM to enforce.
 
 use crate::{
     compute_max_stack, AggregateKind as BcAggregateKind, BinOp, Constant, Function, Instruction,
@@ -56,6 +59,7 @@ pub fn compile_mir(mir: &Program, file: &SourceFile) -> Result<Module, Vec<Diagn
             constants: compiler.constants,
             functions,
             entry: compiler.function_ids.get("main").copied(),
+            resources: nexa_runtime::ResourceContract::from_resources(&mir.resources),
         })
     } else {
         Err(compiler.diagnostics)
@@ -130,6 +134,7 @@ impl Compiler<'_> {
         }
         Function {
             name: body.name.clone(),
+            is_task: body.is_task,
             arity: u16::try_from(body.params.len()).unwrap_or(u16::MAX),
             locals: u16::try_from(body.locals.len()).unwrap_or(u16::MAX),
             max_stack: compute_max_stack(&bc.code),
@@ -141,12 +146,12 @@ impl Compiler<'_> {
     fn check_ty_supported(&mut self, ty: &Ty, span: Span) {
         match ty {
             Ty::Pointer { .. } => self.unsupported("raw pointers", span),
-            Ty::TaskHandle(_) => self.unsupported("task handles (spawn/await)", span),
+            Ty::TaskHandle(inner) => self.check_ty_supported(inner, span),
             Ty::FnPointer { extern_c: true, .. } => {
                 self.unsupported("extern \"C\" function pointers", span);
             }
             Ty::Named { name, args } => {
-                if !matches!(name.as_str(), "Option" | "Result" | "Vector")
+                if !matches!(name.as_str(), "Option" | "Result" | "Vector" | "Channel")
                     && !self.mir.type_defs.contains_key(name)
                 {
                     self.unsupported(
@@ -196,7 +201,7 @@ impl Compiler<'_> {
             Ty::Tuple(items) => items.iter().all(|t| self.is_copy_ty(t, depth + 1)),
             Ty::Named { name, args } => match name.as_str() {
                 "Option" | "Result" => args.iter().all(|t| self.is_copy_ty(t, depth + 1)),
-                "Vector" => false,
+                "Vector" | "Channel" => false,
                 _ => match self.mir.type_defs.get(name) {
                     Some(TypeDef::Struct { fields, .. }) => {
                         fields.iter().all(|(_, t)| self.is_copy_ty(t, depth + 1))
@@ -319,15 +324,52 @@ impl BodyCompiler<'_, '_> {
                 target,
                 span,
             } => self.call(func, args, destination, *target, *span),
-            Terminator::Spawn { span, .. } => {
-                self.compiler
-                    .unsupported("spawn (tasks arrive with the runtime milestone)", *span);
-                self.emit(Instruction::Trap, *span);
+            Terminator::Spawn {
+                function,
+                args,
+                destination,
+                target,
+                span,
+            } => {
+                if !destination.projections.is_empty() {
+                    self.place_address(destination);
+                }
+                if let Some(index) = self.compiler.function_ids.get(function).copied() {
+                    {
+                        for arg in args {
+                            self.operand(arg);
+                        }
+                        self.emit(
+                            Instruction::Spawn(
+                                u16::try_from(index).unwrap_or(u16::MAX),
+                                u8::try_from(args.len()).unwrap_or(u8::MAX),
+                            ),
+                            *span,
+                        );
+                        self.store_destination(destination, *span);
+                        self.emit_jump(Instruction::Jump, *target, *span);
+                    }
+                } else {
+                    self.compiler.unsupported(
+                        &format!("spawn of unknown task function `{function}`"),
+                        *span,
+                    );
+                    self.emit(Instruction::Trap, *span);
+                }
             }
-            Terminator::Await { span, .. } => {
-                self.compiler
-                    .unsupported("await (tasks arrive with the runtime milestone)", *span);
-                self.emit(Instruction::Trap, *span);
+            Terminator::Await {
+                handle,
+                destination,
+                target,
+                span,
+            } => {
+                if !destination.projections.is_empty() {
+                    self.place_address(destination);
+                }
+                self.operand(handle);
+                self.emit(Instruction::Await, *span);
+                self.store_destination(destination, *span);
+                self.emit_jump(Instruction::Jump, *target, *span);
             }
             Terminator::Return => {
                 self.emit(Instruction::LoadLocal(0), self.body.span);
@@ -379,6 +421,32 @@ impl BodyCompiler<'_, '_> {
                     self.compiler
                         .unsupported("is_null (raw pointers are native-only)", span);
                     self.emit(Instruction::Trap, span);
+                    return;
+                }
+                "sleep_ms" | "yield_now" | "channel" | "channel_bounded" | "channel_send"
+                | "channel_recv" | "channel_close" | "channel_clone" | "task_cancel"
+                | "task_is_done" => {
+                    if !destination.projections.is_empty() {
+                        self.place_address(destination);
+                    }
+                    for arg in args {
+                        self.operand(arg);
+                    }
+                    let instr = match name.as_str() {
+                        "sleep_ms" => Instruction::SleepMs,
+                        "yield_now" => Instruction::YieldNow,
+                        "channel" => Instruction::ChannelNew,
+                        "channel_bounded" => Instruction::ChannelBounded,
+                        "channel_send" => Instruction::ChannelSend,
+                        "channel_recv" => Instruction::ChannelRecv,
+                        "channel_close" => Instruction::ChannelClose,
+                        "channel_clone" => Instruction::ChannelClone,
+                        "task_cancel" => Instruction::TaskCancel,
+                        _ => Instruction::TaskIsDone,
+                    };
+                    self.emit(instr, span);
+                    self.store_destination(destination, span);
+                    self.jump_target(target, span);
                     return;
                 }
                 _ => {}

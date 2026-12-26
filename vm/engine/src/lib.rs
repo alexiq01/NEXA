@@ -1,4 +1,16 @@
-//! Stack-based bytecode virtual machine for NEXA (Milestone 7).
+//! Stack-based bytecode virtual machine for NEXA (Milestones 7–8).
+//!
+//! Milestone 8 adds the runtime: a cooperative task scheduler
+//! (FIFO ready queue; yield points are `spawn`, `await` on an
+//! unfinished task, `yield_now`, `sleep_ms`, blocking channel
+//! operations, and a fixed instruction quantum so compute-bound
+//! tasks cannot starve others), channels, cancellation, and
+//! resource-contract enforcement (timeout via virtual + wall clock,
+//! memory via cumulative heap-allocation accounting; `cpu` cores are
+//! reported as declared-not-enforced — see `nexa-runtime`).
+//! `sleep_ms` advances a virtual clock instead of sleeping in real
+//! time, which keeps scheduling deterministic and tests fast; the
+//! native target sleeps in real time.
 //!
 //! Executes verified [`nexa_bytecode::Module`]s. The value model uses
 //! reference-counted heap objects for strings, aggregates and arrays,
@@ -21,7 +33,9 @@ use nexa_bytecode::{verify, AggregateKind, BinOp, Constant, Instruction, Module,
 use nexa_semantic::{FloatTy, IntTy};
 use nexa_source::{Diagnostic, SourceFile};
 use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy)]
 pub struct VmConfig {
@@ -44,6 +58,8 @@ impl Default for VmConfig {
 pub struct RunOutput {
     pub stdout: String,
     pub exit_code: i32,
+    /// Declared resource contract and what the VM enforced.
+    pub resources: nexa_runtime::ResourceReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,15 +156,32 @@ pub fn run_module(module: &Module, config: VmConfig) -> Result<RunOutput, VmErro
         module,
         config,
         output: String::new(),
-        frames: Vec::new(),
+        tasks: Vec::new(),
+        ready: VecDeque::new(),
+        current: 0,
         executed: 0,
+        virtual_now_ms: 0,
+        started: Instant::now(),
+        heap_bytes: 0,
+        next_channel_id: 1,
+        accounted_consts: HashSet::new(),
     };
-    vm.push_frame(entry as usize, Vec::new())
+    let frame = vm
+        .make_frame(entry as usize, Vec::new())
         .map_err(VmError::Runtime)?;
+    vm.tasks.push(Task {
+        frames: vec![frame],
+        state: TaskState::Ready,
+        cancel_requested: false,
+        resume_push: None,
+        name: module.functions[entry as usize].name.clone(),
+    });
+    vm.ready.push_back(0);
     let exit_code = vm.run().map_err(VmError::Runtime)?;
     Ok(RunOutput {
         stdout: vm.output,
         exit_code,
+        resources: nexa_runtime::ResourceReport::vm(module.resources),
     })
 }
 
@@ -175,6 +208,14 @@ struct Aggregate {
     fields: Vec<Cell>,
 }
 
+#[derive(Debug)]
+struct ChannelState {
+    id: u64,
+    queue: VecDeque<Value>,
+    capacity: Option<usize>,
+    closed: bool,
+}
+
 #[derive(Debug, Clone)]
 enum Value {
     Unit,
@@ -188,10 +229,42 @@ enum Value {
     Array(Rc<RefCell<Vec<Cell>>>),
     Ref(Cell),
     Fn(u32),
+    /// Channel handle (shared queue; clone shares).
+    Channel(Rc<RefCell<ChannelState>>),
+    /// Task handle (scheduler task id).
+    Task(u32),
 }
 
 fn cell(value: Value) -> Cell {
     Rc::new(RefCell::new(value))
+}
+
+/// Approximate heap footprint for resource accounting.
+fn value_size(value: &Value, depth: usize) -> u64 {
+    if depth > 64 {
+        return 64;
+    }
+    match value {
+        Value::Str(text) => 32 + text.len() as u64,
+        Value::Aggregate(agg) => {
+            64 + agg
+                .borrow()
+                .fields
+                .iter()
+                .map(|field| 16 + value_size(&field.borrow(), depth + 1))
+                .sum::<u64>()
+        }
+        Value::Array(items) => {
+            32 + items
+                .borrow()
+                .iter()
+                .map(|item| 16 + value_size(&item.borrow(), depth + 1))
+                .sum::<u64>()
+        }
+        Value::Channel(_) => 128,
+        Value::Task(_) => 64,
+        _ => 16,
+    }
 }
 
 fn deep_clone(value: &Value, depth: usize) -> Result<Value, String> {
@@ -262,7 +335,8 @@ fn values_equal(a: &Value, b: &Value, depth: usize) -> bool {
         (Value::Ref(left), Value::Ref(right)) => {
             Rc::ptr_eq(left, right) || values_equal(&left.borrow(), &right.borrow(), depth + 1)
         }
-        (Value::Fn(x), Value::Fn(y)) => x == y,
+        (Value::Fn(x), Value::Fn(y)) | (Value::Task(x), Value::Task(y)) => x == y,
+        (Value::Channel(x), Value::Channel(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
 }
@@ -319,6 +393,8 @@ fn format_value(value: &Value, depth: usize) -> String {
         Value::Str(s) => s.to_string(),
         Value::Ref(inner) => format_value(&inner.borrow(), depth + 1),
         Value::Fn(_) => "<fn>".to_owned(),
+        Value::Channel(_) => "<channel>".to_owned(),
+        Value::Task(id) => format!("<task {id}>"),
         Value::Array(items) => {
             let items = items.borrow();
             let parts: Vec<String> = items
@@ -358,17 +434,73 @@ struct Frame {
     stack: Vec<Value>,
 }
 
+/// Instructions a task may run before the scheduler preempts it at a
+/// quantum boundary (only when other tasks are ready).
+const TASK_QUANTUM: u64 = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockReason {
+    Await(usize),
+    Recv(u64),
+    Send(u64),
+    Sleep(u64),
+}
+
+enum TaskState {
+    Ready,
+    Blocked(BlockReason),
+    Done(Value),
+    Panicked(RuntimeError),
+    Cancelled,
+}
+
+struct Task {
+    frames: Vec<Frame>,
+    state: TaskState,
+    cancel_requested: bool,
+    /// Value pushed onto the operand stack when the task resumes
+    /// (sleep/yield completion).
+    resume_push: Option<Value>,
+    name: String,
+}
+
+enum SliceOutcome {
+    /// Task suspended (state already set) or finished.
+    Suspended,
+    /// Main task returned; program is done.
+    MainDone(i32),
+}
+
 struct Vm<'a> {
     module: &'a Module,
     config: VmConfig,
     output: String,
-    frames: Vec<Frame>,
+    tasks: Vec<Task>,
+    ready: VecDeque<usize>,
+    current: usize,
     executed: u64,
+    virtual_now_ms: u64,
+    started: Instant,
+    heap_bytes: u64,
+    next_channel_id: u64,
+    accounted_consts: HashSet<u32>,
 }
 
 impl Vm<'_> {
+    fn frames(&self) -> &[Frame] {
+        &self.tasks[self.current].frames
+    }
+
+    fn frames_mut(&mut self) -> &mut Vec<Frame> {
+        &mut self.tasks[self.current].frames
+    }
+
     fn error(&self, message: impl Into<String>) -> RuntimeError {
-        let (function, line, column) = self.frames.last().map_or_else(
+        self.error_code("NX0604", message)
+    }
+
+    fn error_code(&self, code: &'static str, message: impl Into<String>) -> RuntimeError {
+        let (function, line, column) = self.frames().last().map_or_else(
             || ("<vm>".to_owned(), None, None),
             |frame| {
                 let func = &self.module.functions[frame.function];
@@ -379,7 +511,7 @@ impl Vm<'_> {
             },
         );
         RuntimeError {
-            code: "NX0604",
+            code,
             message: message.into(),
             function,
             line,
@@ -387,13 +519,7 @@ impl Vm<'_> {
         }
     }
 
-    fn push_frame(&mut self, function: usize, args: Vec<Value>) -> Result<(), RuntimeError> {
-        if self.frames.len() >= self.config.max_call_depth {
-            return Err(self.error(format!(
-                "stack overflow: call depth limit {} exceeded",
-                self.config.max_call_depth
-            )));
-        }
+    fn make_frame(&self, function: usize, args: Vec<Value>) -> Result<Frame, RuntimeError> {
         let func = self
             .module
             .functions
@@ -413,41 +539,212 @@ impl Vm<'_> {
                 *slot = cell(arg);
             }
         }
-        self.frames.push(Frame {
+        Ok(Frame {
             function,
             pc: 0,
             locals,
             stack: Vec::new(),
-        });
+        })
+    }
+
+    fn push_frame(&mut self, function: usize, args: Vec<Value>) -> Result<(), RuntimeError> {
+        if self.frames().len() >= self.config.max_call_depth {
+            return Err(self.error(format!(
+                "stack overflow: call depth limit {} exceeded",
+                self.config.max_call_depth
+            )));
+        }
+        let frame = self.make_frame(function, args)?;
+        self.frames_mut().push(frame);
         Ok(())
     }
 
     fn pop(&mut self) -> Result<Value, RuntimeError> {
-        self.frames
+        self.frames_mut()
             .last_mut()
             .and_then(|frame| frame.stack.pop())
             .ok_or_else(|| self.error("operand stack underflow"))
     }
 
+    fn peek(&self) -> Result<Value, RuntimeError> {
+        self.frames()
+            .last()
+            .and_then(|frame| frame.stack.last().cloned())
+            .ok_or_else(|| self.error("operand stack underflow"))
+    }
+
     fn push(&mut self, value: Value) {
-        if let Some(frame) = self.frames.last_mut() {
+        if let Some(frame) = self.frames_mut().last_mut() {
             frame.stack.push(value);
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    // -- resource enforcement -------------------------------------------
+
+    fn account_heap(&mut self, bytes: u64) -> Result<(), RuntimeError> {
+        self.heap_bytes = self.heap_bytes.saturating_add(bytes);
+        if let Some(limit) = self.module.resources.memory_bytes {
+            if self.heap_bytes > limit {
+                return Err(self.error_code(
+                    "NX0701",
+                    format!(
+                        "resource limit exceeded: memory {} bytes allocated, limit is {limit} bytes (declared in `resource` contract, enforced by VM heap accounting)",
+                        self.heap_bytes
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_timeout(&self) -> Result<(), RuntimeError> {
+        if let Some(limit) = self.module.resources.timeout_ms {
+            let wall_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if self.virtual_now_ms > limit || wall_ms > limit {
+                return Err(self.error_code(
+                    "NX0701",
+                    format!(
+                        "resource limit exceeded: timeout {limit} ms (virtual clock {} ms, wall clock {wall_ms} ms; declared in `resource` contract, enforced by the VM)",
+                        self.virtual_now_ms
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // -- scheduler --------------------------------------------------------
+
+    fn wake_where(&mut self, mut pred: impl FnMut(BlockReason) -> bool) {
+        for index in 0..self.tasks.len() {
+            if let TaskState::Blocked(reason) = self.tasks[index].state {
+                if pred(reason) {
+                    self.tasks[index].state = TaskState::Ready;
+                    self.ready.push_back(index);
+                }
+            }
+        }
+    }
+
+    fn finish_task(&mut self, index: usize, state: TaskState) {
+        self.tasks[index].state = state;
+        self.tasks[index].frames.clear();
+        self.wake_where(|reason| reason == BlockReason::Await(index));
+    }
+
+    /// Scheduler loop: FIFO ready queue, cooperative suspension at
+    /// yield points and quantum boundaries.
     fn run(&mut self) -> Result<i32, RuntimeError> {
         loop {
+            if self.ready.is_empty() {
+                // Advance the virtual clock to the next sleeper, or
+                // report deadlock instead of hanging.
+                let next_wake = self
+                    .tasks
+                    .iter()
+                    .filter_map(|task| match task.state {
+                        TaskState::Blocked(BlockReason::Sleep(wake)) => Some(wake),
+                        _ => None,
+                    })
+                    .min();
+                if let Some(wake) = next_wake {
+                    {
+                        self.virtual_now_ms = self.virtual_now_ms.max(wake);
+                        self.check_timeout()?;
+                        let now = self.virtual_now_ms;
+                        self.wake_where(
+                            |reason| matches!(reason, BlockReason::Sleep(at) if at <= now),
+                        );
+                    }
+                } else {
+                    {
+                        let blocked: Vec<String> = self
+                            .tasks
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, task)| match task.state {
+                                TaskState::Blocked(reason) => Some(format!(
+                                    "task {index} (`{}`) blocked on {}",
+                                    task.name,
+                                    match reason {
+                                        BlockReason::Await(id) => format!("await of task {id}"),
+                                        BlockReason::Recv(_) => "channel recv".to_owned(),
+                                        BlockReason::Send(_) => "channel send (full)".to_owned(),
+                                        BlockReason::Sleep(_) => "sleep".to_owned(),
+                                    }
+                                )),
+                                _ => None,
+                            })
+                            .collect();
+                        return Err(self.error_code(
+                            "NX0704",
+                            format!(
+                                "deadlock: no task can make progress ({})",
+                                blocked.join("; ")
+                            ),
+                        ));
+                    }
+                }
+            }
+            let Some(current) = self.ready.pop_front() else {
+                continue;
+            };
+            self.current = current;
+            if self.tasks[current].cancel_requested && current != 0 {
+                self.finish_task(current, TaskState::Cancelled);
+                continue;
+            }
+            if let Some(value) = self.tasks[current].resume_push.take() {
+                self.push(value);
+            }
+            match self.run_slice() {
+                Ok(SliceOutcome::MainDone(code)) => return Ok(code),
+                Ok(SliceOutcome::Suspended) => {
+                    if matches!(self.tasks[current].state, TaskState::Ready) {
+                        self.ready.push_back(current);
+                    }
+                }
+                Err(err) => {
+                    if current == 0 {
+                        return Err(err);
+                    }
+                    // Task panic/error: stored for the awaiter (NX0702
+                    // at the await point), other tasks keep running.
+                    self.finish_task(current, TaskState::Panicked(err));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_slice(&mut self) -> Result<SliceOutcome, RuntimeError> {
+        let mut slice_instructions = 0u64;
+        loop {
             self.executed += 1;
+            slice_instructions += 1;
             if self.executed > self.config.max_instructions {
                 return Err(self.error(format!(
                     "instruction limit {} exceeded (possible infinite loop)",
                     self.config.max_instructions
                 )));
             }
+            if self.executed % 1024 == 0 {
+                self.check_timeout()?;
+            }
+            if slice_instructions >= TASK_QUANTUM && !self.ready.is_empty() {
+                // Quantum expiry is a yield point (and a cancellation
+                // observation point).
+                if self.tasks[self.current].cancel_requested && self.current != 0 {
+                    let current = self.current;
+                    self.finish_task(current, TaskState::Cancelled);
+                } else {
+                    self.tasks[self.current].state = TaskState::Ready;
+                }
+                return Ok(SliceOutcome::Suspended);
+            }
             let (function_index, pc) = {
                 let frame = self
-                    .frames
+                    .frames()
                     .last()
                     .ok_or_else(|| self.error("no call frame"))?;
                 (frame.function, frame.pc)
@@ -455,12 +752,17 @@ impl Vm<'_> {
             let code = &self.module.functions[function_index].code;
             let (instr, len) = Instruction::decode(code, pc)
                 .map_err(|diag| self.error(format!("invalid instruction: {}", diag.message)))?;
-            if let Some(frame) = self.frames.last_mut() {
+            if let Some(frame) = self.frames_mut().last_mut() {
                 frame.pc = pc + len;
             }
             match instr {
                 Instruction::Const(index) => {
                     let value = self.constant_value(index)?;
+                    if let Value::Str(text) = &value {
+                        if self.accounted_consts.insert(index) {
+                            self.account_heap(32 + text.len() as u64)?;
+                        }
+                    }
                     self.push(value);
                 }
                 Instruction::LoadLocal(local) => {
@@ -481,7 +783,7 @@ impl Vm<'_> {
                 }
                 Instruction::Dup => {
                     let value = self
-                        .frames
+                        .frames()
                         .last()
                         .and_then(|frame| frame.stack.last().cloned())
                         .ok_or_else(|| self.error("operand stack underflow"))?;
@@ -490,6 +792,7 @@ impl Vm<'_> {
                 Instruction::DeepClone => {
                     let value = self.pop()?;
                     let cloned = deep_clone(&value, 0).map_err(|e| self.error(e))?;
+                    self.account_heap(value_size(&cloned, 0))?;
                     self.push(cloned);
                 }
                 Instruction::LocalRef(local) => {
@@ -576,6 +879,9 @@ impl Vm<'_> {
                     let rhs = self.pop()?;
                     let lhs = self.pop()?;
                     let value = self.binary(op, tag, &lhs, &rhs)?;
+                    if let Value::Str(text) = &value {
+                        self.account_heap(32 + text.len() as u64)?;
+                    }
                     self.push(value);
                 }
                 Instruction::Unary(op, tag) => {
@@ -613,13 +919,18 @@ impl Vm<'_> {
                 }
                 Instruction::Return => {
                     let value = self.pop()?;
-                    self.frames.pop();
-                    if self.frames.is_empty() {
-                        return Ok(match value {
-                            Value::Int(v) => i32::try_from(v).unwrap_or(0),
-                            Value::UInt(v) => i32::try_from(v).unwrap_or(0),
-                            _ => 0,
-                        });
+                    self.frames_mut().pop();
+                    if self.frames().is_empty() {
+                        if self.current == 0 {
+                            return Ok(SliceOutcome::MainDone(match value {
+                                Value::Int(v) => i32::try_from(v).unwrap_or(0),
+                                Value::UInt(v) => i32::try_from(v).unwrap_or(0),
+                                _ => 0,
+                            }));
+                        }
+                        let current = self.current;
+                        self.finish_task(current, TaskState::Done(value));
+                        return Ok(SliceOutcome::Suspended);
                     }
                     self.push(value);
                 }
@@ -634,6 +945,7 @@ impl Vm<'_> {
                         fields.push(self.pop()?);
                     }
                     fields.reverse();
+                    self.account_heap(64 + (fields.len() as u64) * 16)?;
                     let value = if kind == AggregateKind::Array {
                         Value::Array(Rc::new(RefCell::new(
                             fields.into_iter().map(cell).collect(),
@@ -667,12 +979,247 @@ impl Vm<'_> {
                 Instruction::Trap => {
                     return Err(self.error("unreachable code reached"));
                 }
+                Instruction::Spawn(function, arg_count) => {
+                    let args = self.pop_args(arg_count)?;
+                    let frame = self.make_frame(usize::from(function), args)?;
+                    self.account_heap(1024)?;
+                    let name = self.module.functions[usize::from(function)].name.clone();
+                    let id = self.tasks.len();
+                    self.tasks.push(Task {
+                        frames: vec![frame],
+                        state: TaskState::Ready,
+                        cancel_requested: false,
+                        resume_push: None,
+                        name,
+                    });
+                    self.ready.push_back(id);
+                    self.push(Value::Task(u32::try_from(id).unwrap_or(u32::MAX)));
+                    // Spawn is a yield point: the child runs before the
+                    // spawner continues (deterministic FIFO order).
+                    self.tasks[self.current].state = TaskState::Ready;
+                    return Ok(SliceOutcome::Suspended);
+                }
+                Instruction::Await => {
+                    let handle = self.peek()?;
+                    let id = self.task_id_of(&handle)?;
+                    match &self.tasks[id].state {
+                        TaskState::Done(value) => {
+                            let value = value.clone();
+                            self.pop()?;
+                            self.push(value);
+                        }
+                        TaskState::Panicked(err) => {
+                            let (code, message) = (err.code, err.message.clone());
+                            let name = self.tasks[id].name.clone();
+                            return Err(self.error_code(
+                                "NX0702",
+                                format!("task {id} (`{name}`) panicked: [{code}] {message}"),
+                            ));
+                        }
+                        TaskState::Cancelled => {
+                            let name = self.tasks[id].name.clone();
+                            return Err(self.error_code(
+                                "NX0703",
+                                format!("task {id} (`{name}`) was cancelled"),
+                            ));
+                        }
+                        TaskState::Ready | TaskState::Blocked(_) => {
+                            // Re-execute the await when woken; the
+                            // handle stays on the operand stack.
+                            if let Some(frame) = self.frames_mut().last_mut() {
+                                frame.pc = pc;
+                            }
+                            self.tasks[self.current].state =
+                                TaskState::Blocked(BlockReason::Await(id));
+                            return Ok(SliceOutcome::Suspended);
+                        }
+                    }
+                }
+                Instruction::SleepMs => {
+                    let value = self.pop()?;
+                    let ms = match value {
+                        Value::Int(v) => u64::try_from(v.max(0)).unwrap_or(0),
+                        Value::UInt(v) => u64::try_from(v).unwrap_or(u64::MAX),
+                        _ => return Err(self.error("sleep_ms expects an integer")),
+                    };
+                    let wake = self.virtual_now_ms.saturating_add(ms);
+                    self.tasks[self.current].state = TaskState::Blocked(BlockReason::Sleep(wake));
+                    self.tasks[self.current].resume_push = Some(Value::Unit);
+                    return Ok(SliceOutcome::Suspended);
+                }
+                Instruction::YieldNow => {
+                    self.tasks[self.current].state = TaskState::Ready;
+                    self.tasks[self.current].resume_push = Some(Value::Unit);
+                    return Ok(SliceOutcome::Suspended);
+                }
+                Instruction::ChannelNew | Instruction::ChannelBounded => {
+                    let capacity = if instr == Instruction::ChannelBounded {
+                        let value = self.pop()?;
+                        let cap = match value {
+                            Value::Int(v) => usize::try_from(v.max(1)).unwrap_or(1),
+                            Value::UInt(v) => usize::try_from(v.max(1)).unwrap_or(usize::MAX),
+                            _ => return Err(self.error("channel capacity must be an integer")),
+                        };
+                        Some(cap)
+                    } else {
+                        None
+                    };
+                    self.account_heap(128)?;
+                    let id = self.next_channel_id;
+                    self.next_channel_id += 1;
+                    self.push(Value::Channel(Rc::new(RefCell::new(ChannelState {
+                        id,
+                        queue: VecDeque::new(),
+                        capacity,
+                        closed: false,
+                    }))));
+                }
+                Instruction::ChannelSend => {
+                    // Stack: [..., channel_ref, value]; peek both so a
+                    // blocked send can re-execute unchanged.
+                    let frame = self
+                        .frames()
+                        .last()
+                        .ok_or_else(|| self.error("no call frame"))?;
+                    let value = frame
+                        .stack
+                        .last()
+                        .cloned()
+                        .ok_or_else(|| self.error("operand stack underflow"))?;
+                    let channel_value = frame
+                        .stack
+                        .get(frame.stack.len().wrapping_sub(2))
+                        .cloned()
+                        .ok_or_else(|| self.error("operand stack underflow"))?;
+                    let channel = self.channel_of(&channel_value)?;
+                    let (channel_id, closed, full) = {
+                        let state = channel.borrow();
+                        (
+                            state.id,
+                            state.closed,
+                            state.capacity.is_some_and(|cap| state.queue.len() >= cap),
+                        )
+                    };
+                    if closed {
+                        self.pop()?;
+                        self.pop()?;
+                        self.push(Value::Bool(false));
+                    } else if full {
+                        if let Some(frame) = self.frames_mut().last_mut() {
+                            frame.pc = pc;
+                        }
+                        self.tasks[self.current].state =
+                            TaskState::Blocked(BlockReason::Send(channel_id));
+                        return Ok(SliceOutcome::Suspended);
+                    } else {
+                        self.pop()?;
+                        self.pop()?;
+                        channel.borrow_mut().queue.push_back(value);
+                        self.push(Value::Bool(true));
+                        self.wake_where(|reason| reason == BlockReason::Recv(channel_id));
+                    }
+                }
+                Instruction::ChannelRecv => {
+                    let channel_value = self.peek()?;
+                    let channel = self.channel_of(&channel_value)?;
+                    let (channel_id, closed, next) = {
+                        let mut state = channel.borrow_mut();
+                        (state.id, state.closed, state.queue.pop_front())
+                    };
+                    match next {
+                        Some(value) => {
+                            self.pop()?;
+                            self.push(value);
+                            self.wake_where(|reason| reason == BlockReason::Send(channel_id));
+                        }
+                        None if closed => {
+                            return Err(
+                                self.error_code("NX0705", "recv on a closed, empty channel")
+                            );
+                        }
+                        None => {
+                            if let Some(frame) = self.frames_mut().last_mut() {
+                                frame.pc = pc;
+                            }
+                            self.tasks[self.current].state =
+                                TaskState::Blocked(BlockReason::Recv(channel_id));
+                            return Ok(SliceOutcome::Suspended);
+                        }
+                    }
+                }
+                Instruction::ChannelClose => {
+                    let channel_value = self.pop()?;
+                    let channel = self.channel_of(&channel_value)?;
+                    let channel_id = {
+                        let mut state = channel.borrow_mut();
+                        state.closed = true;
+                        state.id
+                    };
+                    self.push(Value::Unit);
+                    self.wake_where(|reason| {
+                        reason == BlockReason::Recv(channel_id)
+                            || reason == BlockReason::Send(channel_id)
+                    });
+                }
+                Instruction::ChannelClone => {
+                    let channel_value = self.pop()?;
+                    let channel = self.channel_of(&channel_value)?;
+                    self.push(Value::Channel(channel));
+                }
+                Instruction::TaskCancel => {
+                    let handle = self.pop()?;
+                    let id = self.task_id_of(&handle)?;
+                    let unfinished = matches!(
+                        self.tasks[id].state,
+                        TaskState::Ready | TaskState::Blocked(_)
+                    );
+                    if unfinished {
+                        self.tasks[id].cancel_requested = true;
+                        // Wake a blocked task so it observes the
+                        // cancellation instead of sleeping on.
+                        if matches!(self.tasks[id].state, TaskState::Blocked(_)) {
+                            self.tasks[id].state = TaskState::Ready;
+                            self.ready.push_back(id);
+                        }
+                    }
+                    self.push(Value::Bool(unfinished));
+                }
+                Instruction::TaskIsDone => {
+                    let handle = self.pop()?;
+                    let id = self.task_id_of(&handle)?;
+                    let done = matches!(
+                        self.tasks[id].state,
+                        TaskState::Done(_) | TaskState::Panicked(_) | TaskState::Cancelled
+                    );
+                    self.push(Value::Bool(done));
+                }
             }
         }
     }
 
+    fn channel_of(&self, value: &Value) -> Result<Rc<RefCell<ChannelState>>, RuntimeError> {
+        match self.deref_value(value)? {
+            Value::Channel(channel) => Ok(channel),
+            _ => Err(self.error("operation on a non-channel value")),
+        }
+    }
+
+    fn task_id_of(&self, value: &Value) -> Result<usize, RuntimeError> {
+        match self.deref_value(value)? {
+            Value::Task(id) => {
+                let id = id as usize;
+                if id < self.tasks.len() {
+                    Ok(id)
+                } else {
+                    Err(self.error(format!("unknown task handle {id}")))
+                }
+            }
+            _ => Err(self.error("operation on a non-task value")),
+        }
+    }
+
     fn set_pc(&mut self, target: u32) -> Result<(), RuntimeError> {
-        let Some(frame) = self.frames.last_mut() else {
+        let Some(frame) = self.frames_mut().last_mut() else {
             return Err(self.error("no call frame"));
         };
         frame.pc = target as usize;
@@ -698,7 +1245,7 @@ impl Vm<'_> {
     }
 
     fn local_cell(&self, local: u16) -> Result<Cell, RuntimeError> {
-        self.frames
+        self.frames()
             .last()
             .and_then(|frame| frame.locals.get(usize::from(local)).cloned())
             .ok_or_else(|| self.error(format!("local index {local} is out of range")))

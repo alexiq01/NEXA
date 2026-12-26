@@ -1,7 +1,8 @@
-# NEXA Bytecode Format and VM Semantics (v1)
+# NEXA Bytecode Format and VM Semantics (v2)
 
-Status: implemented in Milestone 7 (`backend/bytecode` = `nexa-bytecode`,
-`vm/engine` = `nexa-vm`). This document is the contract both crates and
+Status: implemented in Milestone 7, extended in Milestone 8 (format v2:
+tasks, channels, resource contract) in `backend/bytecode` =
+`nexa-bytecode`, `vm/engine` = `nexa-vm`, `runtime` = `nexa-runtime`. This document is the contract both crates and
 future tooling (`nexac`) build against.
 
 ## 1. File format (`.nxbc`)
@@ -11,19 +12,21 @@ All integers are little-endian. Strings are `u32` byte length + UTF-8.
 | Field | Encoding |
 |---|---|
 | Magic | `NXBC` (4 bytes) |
-| Version | `u16`, currently `1` |
+| Version | `u16`, currently `2` |
 | Flags | `u16`, currently `0` (reserved) |
 | Module name | string |
 | Constant pool | `u32` count, then entries (below) |
 | Function table | `u32` count, then entries (below) |
 | Entry function | `u32` index, or `0xFFFFFFFF` for none |
+| Resource contract | memory, cpu, timeout as `u64` (`u64::MAX` = none) |
 
 Constant entries start with a tag byte: `1` integer (16-byte magnitude,
 `u8` negative flag, `u8` type tag), `2` float (`f64` bits), `3` string,
 `4` char (`u32` scalar), `5` bool (`u8`), `6` unit, `7` function
 (`u32` function-table index, pushed as a function value).
 
-Function entries: name (string), arity (`u16`), local count (`u16`,
+Function entries: name (string), `is_task` (`u8`), arity (`u16`),
+local count (`u16`,
 including the return place `_0` and parameters `_1..`), maximum
 operand-stack depth (`u16`), code (`u32` length + bytes), and a line
 table (`u32` count of `{offset u32, line u32, column u32}`) mapping
@@ -48,6 +51,7 @@ signedness and formatting match the source type exactly.
 | Arithmetic | `Binary` (`+ - * / % == != < <= > >= & \| ^ << >>`), `Unary` (`- ! ~`), `Cast` |
 | Control | `Jump`, `JumpIfTrue`, `JumpIfFalse`, `Call`, `CallIndirect`, `Return` |
 | Builtins/traps | `Print` (value + newline, native-identical formatting incl. `%g` floats), `Panic` (message), `Trap` (unreachable) |
+| Runtime (v2) | `Spawn` (function index + argc; spawner yields), `Await`, `SleepMs` (virtual clock), `YieldNow`, `ChannelNew`, `ChannelBounded`, `ChannelSend`, `ChannelRecv`, `ChannelClose`, `ChannelClone`, `TaskCancel`, `TaskIsDone` |
 
 Short-circuit `&&`/`||`, `match`, `?`, `for` and compound assignment
 are already control flow in MIR, so they need no dedicated opcodes.
@@ -62,6 +66,7 @@ Every module is verified before execution (`NX0603` on failure):
   call argument counts match callee arity; aggregate names are string
   constants;
 - jump targets land on instruction boundaries;
+- `Spawn` targets exist, are `task fn`s, and match the argument count;
 - operand-stack depth is consistent at every control-flow join
   (abstract interpretation), never underflows, `Return` has exactly
   one value, control never falls off the end, and the declared
@@ -91,6 +96,16 @@ corrupt the host process.
   and unbounded recursion terminate with a diagnostic.
 - `main`'s `i32` return value is the exit code; `print` output is
   captured by the embedding API.
+- Tasks (v2): cooperative FIFO scheduler; each task is a resumable
+  execution state. Yield points: `Spawn`, `Await` on an unfinished
+  task, blocking channel operations, `SleepMs`, `YieldNow`, and a
+  10,000-instruction quantum. `SleepMs` uses a virtual clock. A task
+  panic/cancellation is reported at `Await` as `NX0702`/`NX0703`;
+  all-blocked deadlock is `NX0704`; `recv` on a closed, empty channel
+  is `NX0705`. The module resource contract is enforced: timeout
+  (virtual + wall clock) and cumulative heap-allocation accounting as
+  `NX0701`; `cpu` cores are declared-not-enforced (single-threaded
+  scheduler) and reported as such.
 
 Note: the native backend currently emits wrapping LLVM arithmetic, so
 overflow behavior differs between targets until native checked
@@ -108,8 +123,8 @@ Not supported yet, each a clear diagnostic, never silent:
 
 - native FFI on the VM target — `NX0401` (the VM does not load native
   libraries);
-- `spawn`/`await`/task handles (runtime milestone), raw pointers and
-  `is_null`, generics without monomorphization — `NX0601`.
+- raw pointers and `is_null`, generics without monomorphization —
+  `NX0601`. (`spawn`/`await`/channels run since Milestone 8.)
 
 The native backend supports the complementary subset (FFI, pointers,
 callbacks, structs/arrays) and rejects enum/`Option`/`Result` layout

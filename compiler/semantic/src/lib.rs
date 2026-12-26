@@ -41,8 +41,11 @@
 //! - `NX0408` unhandled foreign error boundary
 //!
 //! Documented limits of this milestone:
-//! - `print` and `panic` are builtins until the standard library lands
-//!   (Milestone 9); a user function with the same name shadows them.
+//! - `print`, `panic`, `is_null`, `sleep_ms`, `yield_now`, `channel`
+//!   and `channel_bounded` are builtins until the standard library
+//!   lands (Milestone 9); a user function with the same name shadows
+//!   them. `Channel<T>` is a builtin type with `send`/`recv`/`close`/
+//!   `clone` methods, and task handles have `cancel`/`is_done`.
 //! - Types and values from other modules (`use` imports, multi-segment
 //!   paths) resolve to `Unknown` without error: cross-module checking
 //!   arrives with the module system.
@@ -1269,7 +1272,7 @@ impl Analyzer {
                     Ty::Unknown
                 });
             }
-            "Option" | "Vector" => {
+            "Option" | "Vector" | "Channel" => {
                 self.check_generic_arity(name, 1, resolved_args.len(), span);
                 return Ty::Named {
                     name: name.to_owned(),
@@ -2458,6 +2461,16 @@ impl Analyzer {
                     }
                     return Ty::Bool;
                 }
+                // Runtime builtins (Milestone 8, shadowed by user
+                // definitions like `print`).
+                if matches!(
+                    name,
+                    "sleep_ms" | "yield_now" | "channel" | "channel_bounded"
+                ) && !matches!(self.symbols.get(name), Some(Symbol::Fn(_)))
+                    && self.lookup(name).is_none()
+                {
+                    return self.check_runtime_builtin(name, args, expected, span);
+                }
                 // Builtins (shadowed by user definitions).
                 if (name == "print" || name == "panic")
                     && !matches!(self.symbols.get(name), Some(Symbol::Fn(_)))
@@ -2750,8 +2763,201 @@ impl Analyzer {
         sig.ret.substitute(&substitutions)
     }
 
+    fn check_runtime_builtin(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Ty {
+        let channel_ty = |expected: Option<&Ty>| match expected {
+            Some(Ty::Named { name, args }) if name == "Channel" => Ty::Named {
+                name: "Channel".to_owned(),
+                args: vec![args.first().cloned().unwrap_or(Ty::Unknown)],
+            },
+            _ => Ty::Named {
+                name: "Channel".to_owned(),
+                args: vec![Ty::Unknown],
+            },
+        };
+        match name {
+            "sleep_ms" | "channel_bounded" => {
+                if args.len() != 1 {
+                    self.error(
+                        "NX0206",
+                        format!("`{name}` expects 1 argument, got {}", args.len()),
+                        span,
+                    );
+                }
+                for arg in args {
+                    let ty = self.check_expr(arg, None);
+                    if !ty.is_integer() && !ty.is_unknown() {
+                        self.error(
+                            "NX0204",
+                            format!("`{name}` expects an integer, found {ty}"),
+                            arg.span,
+                        );
+                    }
+                }
+                if name == "sleep_ms" {
+                    Ty::Unit
+                } else {
+                    if !matches!(expected, Some(Ty::Named { name, .. }) if name == "Channel") {
+                        self.error_help(
+                            "NX0204",
+                            "cannot infer the channel element type",
+                            span,
+                            "annotate the binding, e.g. `let ch: Channel<i64> = channel_bounded(4);`",
+                        );
+                    }
+                    channel_ty(expected)
+                }
+            }
+            "yield_now" => {
+                if !args.is_empty() {
+                    self.error(
+                        "NX0206",
+                        format!("`yield_now` expects 0 arguments, got {}", args.len()),
+                        span,
+                    );
+                }
+                for arg in args {
+                    self.check_expr(arg, None);
+                }
+                Ty::Unit
+            }
+            _ => {
+                // channel()
+                if !args.is_empty() {
+                    self.error(
+                        "NX0206",
+                        format!("`channel` expects 0 arguments, got {}", args.len()),
+                        span,
+                    );
+                }
+                for arg in args {
+                    self.check_expr(arg, None);
+                }
+                if !matches!(expected, Some(Ty::Named { name, .. }) if name == "Channel") {
+                    self.error_help(
+                        "NX0204",
+                        "cannot infer the channel element type",
+                        span,
+                        "annotate the binding, e.g. `let ch: Channel<i64> = channel();`",
+                    );
+                }
+                channel_ty(expected)
+            }
+        }
+    }
+
+    /// Methods on builtin runtime types (`Channel<T>`, task handles).
+    /// Returns `None` when the receiver is not such a type.
+    /// Check a zero-argument runtime method call; extra arguments are
+    /// still checked so their own errors surface.
+    fn check_no_args(&mut self, name: &Ident, args: &[Expr], span: Span) {
+        if !args.is_empty() {
+            self.error(
+                "NX0206",
+                format!("`{}` expects 0 arguments, got {}", name.name, args.len()),
+                span,
+            );
+        }
+        for arg in args {
+            self.check_expr(arg, None);
+        }
+    }
+
+    fn check_runtime_method(
+        &mut self,
+        base_ty: &Ty,
+        name: &Ident,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        match deref_ty(base_ty) {
+            Ty::TaskHandle(_) => Some(match name.name.as_str() {
+                "cancel" | "is_done" => {
+                    self.check_no_args(name, args, span);
+                    Ty::Bool
+                }
+                _ => {
+                    self.error_help(
+                        "NX0212",
+                        format!("task handle has no method `{}`", name.name),
+                        name.span,
+                        "task handles support `cancel()` and `is_done()`; use `await` for the result",
+                    );
+                    for arg in args {
+                        self.check_expr(arg, None);
+                    }
+                    Ty::Unknown
+                }
+            }),
+            Ty::Named {
+                name: type_name,
+                args: type_args,
+            } if type_name == "Channel" => {
+                let element = type_args.first().cloned().unwrap_or(Ty::Unknown);
+                Some(match name.name.as_str() {
+                    "send" => {
+                        if args.len() != 1 {
+                            self.error(
+                                "NX0206",
+                                format!("`send` expects 1 argument, got {}", args.len()),
+                                span,
+                            );
+                        }
+                        for arg in args {
+                            let got = self.check_expr(arg, Some(&element));
+                            if !got.compatible_with(&element) {
+                                self.error(
+                                    "NX0204",
+                                    format!("channel element type is {element}, found {got}"),
+                                    arg.span,
+                                );
+                            }
+                        }
+                        Ty::Bool
+                    }
+                    "recv" => {
+                        self.check_no_args(name, args, span);
+                        element
+                    }
+                    "close" => {
+                        self.check_no_args(name, args, span);
+                        Ty::Unit
+                    }
+                    "clone" => {
+                        self.check_no_args(name, args, span);
+                        Ty::Named {
+                            name: "Channel".to_owned(),
+                            args: vec![element],
+                        }
+                    }
+                    _ => {
+                        self.error_help(
+                            "NX0212",
+                            format!("channel has no method `{}`", name.name),
+                            name.span,
+                            "channels support `send(value)`, `recv()`, `close()` and `clone()`",
+                        );
+                        for arg in args {
+                            self.check_expr(arg, None);
+                        }
+                        Ty::Unknown
+                    }
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn check_method_call(&mut self, base: &Expr, name: &Ident, args: &[Expr], span: Span) -> Ty {
         let base_ty = self.check_expr(base, None);
+        if let Some(ty) = self.check_runtime_method(&base_ty, name, args, span) {
+            return ty;
+        }
         let type_name = match deref_ty(&base_ty) {
             Ty::Named { name, .. } => Some(name),
             Ty::Str => Some("String".to_owned()),

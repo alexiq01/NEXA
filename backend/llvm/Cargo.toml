@@ -15,5 +15,7 @@ nexa-hir = { path = "../../compiler/hir" }
 nexa-mir = { path = "../../compiler/mir" }
 nexa-ffi = { path = "../../compiler/ffi" }
 
+nexa-runtime = { path = "../../runtime" }
+
 [lints]
 workspace = true

@@ -1,0 +1,17 @@
+module main;
+
+// Declared resource contract. The VM enforces timeout and memory
+// and reports cpu as declared-not-enforced; the native target
+// enforces timeout (watchdog) and memory (setrlimit on Linux).
+resource system {
+    memory: 256 MiB;
+    cpu: 2 cores;
+    timeout: 10 seconds;
+}
+
+fn main() -> i32 {
+    let a: i64 = 100;
+    let b: i64 = 200;
+    print(a + b);
+    return 0;
+}

@@ -1,0 +1,15 @@
+[package]
+name = "nexa-runtime"
+description = "Runtime contracts for NEXA: resource limits, task and channel semantics shared by both targets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nexa-hir = { path = "../compiler/hir" }
+nexa-source = { path = "../compiler/source" }
+
+[lints]
+workspace = true

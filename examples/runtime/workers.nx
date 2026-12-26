@@ -1,0 +1,19 @@
+module main;
+
+// Two workers run cooperatively on the VM scheduler and on OS
+// threads natively; `await` collects their results in spawn order.
+task fn worker(id: i64) -> i64 {
+    if id == 1 {
+        print("worker 1");
+    } else {
+        print("worker 2");
+    }
+    return id * 14;
+}
+
+fn main() -> i32 {
+    let a = spawn worker(1);
+    let b = spawn worker(2);
+    print(await a + await b);
+    return 0;
+}

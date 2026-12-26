@@ -138,33 +138,82 @@ resource system {
 - Units: `B`, `KiB`, `MiB`, `GiB` for memory; `cores` for CPU;
   `milliseconds`, `seconds`, `minutes` for time.
 - The compiler validates contracts statically (unknown keys, bad units and
-  contradictory limits are errors).
-- The runtime monitors usage and reports violations with diagnostics.
-  Enforcement uses OS facilities (e.g. `setrlimit`, job objects) where
-  available; where enforcement is impossible the runtime says so instead of
-  pretending.
+  contradictory limits are errors). Multiple `resource` blocks compose:
+  the strictest (smallest) limit per key wins.
+- The runtime reports what was **declared** and what was actually
+  **enforced**; the two are never conflated:
+  - `timeout` is enforced on both targets (VM: virtual sleep clock plus
+    wall clock; native: watchdog thread, exit code 124) as `NX0701`.
+  - `memory` is enforced on the VM by cumulative heap-allocation
+    accounting (total allocated over the run, not live heap size) as
+    `NX0701`, and natively on Linux via `setrlimit(RLIMIT_AS)`; on other
+    platforms it is declared-not-enforced and the runtime warns.
+  - `cpu` cores are declared parallelism, not enforced: the VM scheduler
+    is single-threaded and native threads are scheduled by the OS without
+    pinning.
 
 ## 10. Concurrency (Milestone 8)
 
 ```nexa
-task fn worker(id: i32) {
-    print(id);
+task fn worker(id: i64) -> i64 {
+    return id * 14;
 }
 
 fn main() -> i32 {
     let a = spawn worker(1);
     let b = spawn worker(2);
-    await a;
-    await b;
+    print(await a + await b);
     return 0;
 }
 ```
 
-`task fn` declares an asynchronous function. `spawn` starts it as a task and
-returns a handle; `await` waits for completion and propagates its result or
-error. Tasks are cooperatively scheduled by the NEXA runtime; cancellation
-is explicit through the task handle. There is no fake asynchrony: a spawned
-task runs independently of the spawner.
+`task fn` declares a task function. `spawn` starts it as an independent
+task and returns a `Task<T>` handle; `await` suspends the current task
+until the target completes and yields its result. There is no fake
+asynchrony: a spawned task really interleaves with its spawner (tested by
+output ordering). Scheduling differs by target, semantics do not:
+
+- **VM**: cooperative, deterministic FIFO ready queue. A task yields at
+  `await` on an unfinished task, blocking channel operations, `sleep_ms`,
+  `yield_now()`, `spawn` (the child runs before the spawner continues),
+  and after a 10,000-instruction quantum while others are ready.
+- **Native**: tasks are OS threads; `await` joins. Only await/channel
+  ordering is deterministic.
+
+Task failure is reported at the `await` point: awaiting a panicked task
+is `NX0702` (carrying the original panic), awaiting a cancelled task is
+`NX0703`. A panic never unwinds into other tasks. When `main` returns,
+pending tasks are abandoned.
+
+`handle.cancel()` requests cooperative cancellation (returns whether the
+task was still running) and `handle.is_done()` reports completion.
+Cancellation is observed at checkpoints — `yield_now()`, `sleep_ms`,
+channel send/recv, `await`, and VM quantum expiry. A compute loop that
+never reaches a checkpoint cannot be cancelled; this limit is explicit.
+
+`sleep_ms(n)` suspends the current task for `n` milliseconds (negative
+means zero). On the VM it runs on a virtual clock (time advances to the
+next sleeper when nothing is ready, so ordering is exact and instant);
+natively it sleeps in real time.
+
+Channels are the synchronization primitive:
+
+```nexa
+let ch: Channel<i64> = channel();            // unbounded
+let bounded: Channel<i64> = channel_bounded(4); // sender blocks when full
+ch.send(1);        // -> bool, false when closed
+let value = ch.recv();
+ch.close();
+let shared = ch.clone(); // same queue, explicitly shared
+```
+
+`channel()`/`channel_bounded(n)` need a `Channel<T>` annotation — the
+element type is not inferred from nothing. Methods borrow the channel;
+the channel itself is a move type. After `close()`, queued values still
+drain; `recv` on a closed, empty channel is `NX0705`. If every remaining
+task is blocked and none is sleeping, the VM reports deadlock as
+`NX0704` instead of hanging; native threads block (a `timeout` contract
+bounds them).
 
 ## 11. Execution targets
 
