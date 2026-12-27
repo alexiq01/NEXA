@@ -1,0 +1,78 @@
+module main;
+
+// A website + JSON API + WebSocket echo server in NEXA (std::web).
+//
+// Run it either way, from the repository root:
+//   nexac run examples/web_app/main.nx -- 8080
+//   nexac build --target native -o web_app examples/web_app/main.nx
+//   ./web_app 8080
+// Then open http://127.0.0.1:8080/ or:
+//   curl http://127.0.0.1:8080/api/time
+//   curl -X POST -d '{"message":"hello"}' http://127.0.0.1:8080/api/echo
+//   curl http://127.0.0.1:8080/users/42
+//   curl http://127.0.0.1:8080/static/hello.txt
+//
+// Arguments: [port] [static-dir]. The static directory defaults to
+// examples/web_app/static (relative to the working directory).
+// The server is sequential (one connection at a time); see the
+// std::web module header for the honest limits.
+
+use std::datetime;
+use std::io;
+use std::json;
+use std::strings;
+use std::time;
+use std::web;
+
+fn home(request: &web::Request) -> web::Response {
+    let page = "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>NEXA web_app</title></head>\n<body>\n<h1>Hello from NEXA</h1>\n<p>This page, the JSON API and the WebSocket echo are served by <code>std::web</code>.</p>\n<ul>\n<li><a href=\"/api/time\">/api/time</a></li>\n<li><a href=\"/users/42\">/users/42</a></li>\n<li><a href=\"/static/hello.txt\">/static/hello.txt</a></li>\n</ul>\n</body>\n</html>\n";
+    return web::html(&page);
+}
+
+fn main() -> i32 {
+    var port: i64 = 8080;
+    match strings::parse_int(&io::arg(0)) {
+        Some(value) => {
+            port = value;
+        }
+        None => {}
+    }
+    var static_dir: String = io::arg(1);
+    if static_dir == "" {
+        static_dir = "examples/web_app/static";
+    }
+
+    var router = web::router();
+    web::get(&mut router, &"/", home);
+    web::get(&mut router, &"/api/time", |request| {
+        let now = datetime::now_utc();
+        let body = f"{{\"now_ms\":{time::now_ms()},\"iso8601\":{json::quote(&datetime::format_iso8601(&now))}}}";
+        return web::json(&body);
+    });
+    web::post(&mut router, &"/api/echo", |request| {
+        let message = web::json_string(request, &"message");
+        if message == "" && !json::is_valid(&request.body) {
+            return web::error_json(400, &"expected a JSON body like {\"message\":\"hello\"}");
+        }
+        var keys: Vector<String> = ["echo"];
+        var values: Vector<String> = [message];
+        return web::json_object(&keys, &values);
+    });
+    web::get(&mut router, &"/users/:id", |request| {
+        let id = web::param(request, &"id");
+        let name = f"user-{id}";
+        let body = f"{{\"id\":{json::quote(&id)},\"name\":{json::quote(&name)}}}";
+        return web::json(&body);
+    });
+    web::static_files(&mut router, &"/static", &static_dir);
+    web::websocket(&mut router, &"/ws", |message| f"echo: {message}");
+
+    io::println(&f"web_app listening on http://127.0.0.1:{port}/ (Ctrl-C to stop)");
+    match web::serve(port, router) {
+        Ok(_) => 0,
+        Err(message) => {
+            io::eprintln(&message);
+            1
+        }
+    }
+}

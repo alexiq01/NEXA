@@ -47,6 +47,8 @@ pub enum IntrinsicTy {
     ResultStrStr,
     ResultUnitStr,
     ResultI64Str,
+    ResultVecI64Str,
+    ResultVecStrStr,
 }
 
 impl IntrinsicTy {
@@ -83,6 +85,8 @@ impl IntrinsicTy {
             Self::ResultStrStr => named("Result", vec![Ty::Str, Ty::Str]),
             Self::ResultUnitStr => named("Result", vec![Ty::Unit, Ty::Str]),
             Self::ResultI64Str => named("Result", vec![Ty::Int(IntTy::I64), Ty::Str]),
+            Self::ResultVecI64Str => named("Result", vec![Self::VecI64.to_ty(), Ty::Str]),
+            Self::ResultVecStrStr => named("Result", vec![Self::VecStr.to_ty(), Ty::Str]),
         }
     }
 }
@@ -97,7 +101,8 @@ pub struct Intrinsic {
 
 use IntrinsicTy::{
     Bool, Char, OptionF64, OptionI64, RefMutVecI64, RefMutVecStr, RefStr, RefVecI64, RefVecStr,
-    ResultI64Str, ResultStrStr, ResultUnitStr, Str, Unit, VecI64, VecStr, F64, I64,
+    ResultI64Str, ResultStrStr, ResultUnitStr, ResultVecI64Str, ResultVecStrStr, Str, Unit, VecI64,
+    VecStr, F64, I64,
 };
 
 const fn intrinsic(
@@ -187,6 +192,32 @@ pub static INTRINSICS: &[Intrinsic] = &[
     intrinsic("__nexa_char_to_string", &[Char], Str),
     intrinsic("__nexa_uint_to_string", &[I64], Str),
     intrinsic("__nexa_str_parse_float", &[RefStr], OptionF64),
+    // Appended in v0.7.0: socket timeouts, binary-safe TCP byte IO
+    // (WebSocket frames cannot travel through lossy/NUL-truncated
+    // strings), UDP datagrams, and DNS lookup. Byte vectors hold one
+    // byte (0..255) per element; an out-of-range byte on send is an
+    // `Err`, not a panic. `udp_recv_from` replaces the contents of
+    // its `&mut Vector<i64>` with the datagram bytes and returns the
+    // peer as `ip:port`. A timeout of 0 clears the timeout (block
+    // forever); negative timeouts are an `Err`.
+    intrinsic("__nexa_tcp_set_timeout", &[I64, I64], ResultUnitStr),
+    intrinsic("__nexa_tcp_send_bytes", &[I64, RefVecI64], ResultUnitStr),
+    intrinsic("__nexa_tcp_recv_bytes", &[I64, I64], ResultVecI64Str),
+    intrinsic("__nexa_udp_bind", &[I64], ResultI64Str),
+    intrinsic(
+        "__nexa_udp_send_to",
+        &[I64, RefStr, I64, RefVecI64],
+        ResultUnitStr,
+    ),
+    intrinsic(
+        "__nexa_udp_recv_from",
+        &[I64, I64, RefMutVecI64],
+        ResultStrStr,
+    ),
+    intrinsic("__nexa_udp_close", &[I64], Bool),
+    intrinsic("__nexa_udp_local_port", &[I64], I64),
+    intrinsic("__nexa_udp_set_timeout", &[I64, I64], ResultUnitStr),
+    intrinsic("__nexa_dns_lookup", &[RefStr], ResultVecStrStr),
 ];
 
 /// Look an intrinsic up by its reserved name.

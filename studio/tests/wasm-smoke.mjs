@@ -366,8 +366,20 @@ expect(
   JSON.stringify(runtimeHelper),
 );
 
-// 13. Every Studio example actually runs on this engine.
+// 13. Every Studio example actually runs on this engine, except
+// codeOnly server examples (web/GUI): a browser page cannot listen
+// on a socket, so those are read-and-run-locally code. They must
+// still exist with real code; executing them here would only test
+// the honest TCP stub error, not the server.
 for (const example of EXAMPLES) {
+  if (example.codeOnly) {
+    expect(
+      `example ${example.id} is code-only with code present`,
+      typeof example.code === "string" && example.code.includes("module main;"),
+      JSON.stringify(example.id),
+    );
+    continue;
+  }
   const result = Array.isArray(example.files)
     ? await nexa.runProject(example.files, example.file)
     : await nexa.run(example.code);

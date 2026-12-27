@@ -10,7 +10,7 @@
 // attributed to the file they came from.
 import { EXAMPLES } from "./examples.js";
 
-const STUDIO_VERSION = "0.5.0";
+const STUDIO_VERSION = "0.6.0";
 const MONACO_VERSION = "0.52.2"; // bundled locally, see scripts/sync-studio.mjs
 const MONACO_ROOT = new URL("monaco/", document.baseURI).href;
 const MONACO_BASE = MONACO_ROOT + "vs";

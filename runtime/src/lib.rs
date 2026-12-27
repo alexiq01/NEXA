@@ -9,13 +9,17 @@
 //! - **VM** (`nexa-vm`): cooperative scheduler on one thread. Timeout
 //!   is enforced against a virtual clock (advanced by `sleep_ms`) and
 //!   the wall clock; memory is enforced by cumulative heap-allocation
-//!   accounting; `cpu` cores are validated and reported but cannot be
-//!   enforced by a single-threaded interpreter.
+//!   accounting; a `cpu: N instructions` budget is enforced per task
+//!   (each task, main included, may execute at most N bytecode
+//!   instructions, `NX0701` past that); `cpu` cores are validated and
+//!   reported but cannot be enforced by a single-threaded interpreter.
 //! - **Native** (`backend/llvm` + `runtime/native/nexa_runtime.c`):
 //!   tasks are OS threads. Timeout is enforced by a watchdog thread,
 //!   memory by `setrlimit(RLIMIT_AS)` on Linux (reported as
-//!   unenforced elsewhere), and `cpu` cores are reported but not
-//!   pinned to specific cores.
+//!   unenforced elsewhere), `cpu` cores are reported but not pinned
+//!   to specific cores, and a `cpu` instruction budget is reported
+//!   but not enforced (native code has no instruction counter; a
+//!   `timeout` contract is the native CPU bound).
 //!
 //! Runtime diagnostics use the `NX07xx` range:
 //! `NX0701` resource limit exceeded, `NX0702` task panicked (observed
@@ -35,6 +39,9 @@ pub struct ResourceContract {
     pub memory_bytes: Option<u64>,
     /// Declared CPU cores (parallelism the program wants).
     pub cpu_cores: Option<u64>,
+    /// Per-task VM instruction budget (`cpu: N instructions`).
+    /// Enforced by the VM (`NX0701`); declared-only natively.
+    pub cpu_instructions: Option<u64>,
     /// Maximum execution time in milliseconds.
     pub timeout_ms: Option<u64>,
 }
@@ -42,7 +49,10 @@ pub struct ResourceContract {
 impl ResourceContract {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.memory_bytes.is_none() && self.cpu_cores.is_none() && self.timeout_ms.is_none()
+        self.memory_bytes.is_none()
+            && self.cpu_cores.is_none()
+            && self.cpu_instructions.is_none()
+            && self.timeout_ms.is_none()
     }
 
     /// Extract the contract from validated `resource` declarations.
@@ -55,9 +65,9 @@ impl ResourceContract {
         for resource in resources {
             for entry in &resource.entries {
                 let value = match (entry.key.as_str(), entry.unit.as_str()) {
-                    ("memory", "B") | ("cpu", "cores") | ("timeout", "milliseconds") => {
-                        Some(entry.amount)
-                    }
+                    ("memory", "B")
+                    | ("cpu", "cores" | "instructions")
+                    | ("timeout", "milliseconds") => Some(entry.amount),
                     ("memory", "KiB") => entry.amount.checked_mul(1024),
                     ("memory", "MiB") => entry.amount.checked_mul(1024 * 1024),
                     ("memory", "GiB") => entry.amount.checked_mul(1024 * 1024 * 1024),
@@ -67,10 +77,11 @@ impl ResourceContract {
                 };
                 let Some(value) = value else { continue };
                 let value = u64::try_from(value).unwrap_or(u64::MAX);
-                let slot = match entry.key.as_str() {
-                    "memory" => &mut contract.memory_bytes,
-                    "cpu" => &mut contract.cpu_cores,
-                    "timeout" => &mut contract.timeout_ms,
+                let slot = match (entry.key.as_str(), entry.unit.as_str()) {
+                    ("memory", _) => &mut contract.memory_bytes,
+                    ("cpu", "instructions") => &mut contract.cpu_instructions,
+                    ("cpu", _) => &mut contract.cpu_cores,
+                    ("timeout", _) => &mut contract.timeout_ms,
                     _ => continue,
                 };
                 *slot = Some(slot.map_or(value, |existing| existing.min(value)));
@@ -111,6 +122,11 @@ impl ResourceReport {
                 "cpu: declared {cores} core(s), not enforced (VM scheduler is single-threaded)"
             ));
         }
+        if let Some(budget) = declared.cpu_instructions {
+            enforcement.push(format!(
+                "cpu: enforced (per-task instruction budget, limit {budget} instructions per task)"
+            ));
+        }
         Self {
             declared,
             enforcement,
@@ -140,6 +156,11 @@ impl ResourceReport {
         if let Some(cores) = declared.cpu_cores {
             enforcement.push(format!(
                 "cpu: declared {cores} core(s), not pinned (tasks are OS threads scheduled by the OS)"
+            ));
+        }
+        if let Some(budget) = declared.cpu_instructions {
+            enforcement.push(format!(
+                "cpu: declared {budget} instructions per task, not enforced natively (no instruction counter; use a timeout contract as the native CPU bound)"
             ));
         }
         Self {
@@ -200,11 +221,13 @@ mod tests {
         let declared = ResourceContract {
             memory_bytes: Some(1024),
             cpu_cores: Some(4),
+            cpu_instructions: Some(1_000_000),
             timeout_ms: Some(1000),
         };
         let report = ResourceReport::vm(declared);
         assert!(report.enforcement[0].contains("enforced"));
         assert!(report.enforcement[1].contains("enforced"));
         assert!(report.enforcement[2].contains("not enforced"));
+        assert!(report.enforcement[3].contains("per-task instruction budget"));
     }
 }

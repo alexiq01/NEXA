@@ -2120,7 +2120,11 @@ impl Analyzer {
             let key = entry.key.name.as_str();
             let valid_units: &[&str] = match key {
                 "memory" => &["B", "KiB", "MiB", "GiB"],
-                "cpu" => &["cores"],
+                // `cpu: N cores` declares wanted parallelism;
+                // `cpu: N instructions` is a per-task VM
+                // instruction budget (enforced, NX0701). The two
+                // forms may coexist in one block.
+                "cpu" => &["cores", "instructions"],
                 "timeout" => &["milliseconds", "seconds", "minutes"],
                 _ => {
                     self.error_help(
@@ -2132,14 +2136,21 @@ impl Analyzer {
                     continue;
                 }
             };
-            if seen.contains(&entry.key.name) {
+            // `cpu` has two independent slots (cores vs the
+            // instruction budget); every other key is one slot.
+            let slot = if key == "cpu" && entry.unit.name == "instructions" {
+                "cpu instructions".to_owned()
+            } else {
+                entry.key.name.clone()
+            };
+            if seen.contains(&slot) {
                 self.error(
                     "NX0218",
                     format!("duplicate resource key `{key}`"),
                     entry.key.span,
                 );
             }
-            seen.push(entry.key.name.clone());
+            seen.push(slot);
             if !valid_units.contains(&entry.unit.name.as_str()) {
                 self.error_help(
                     "NX0218",

@@ -1,0 +1,685 @@
+module gui;
+
+// Immediate-mode-ish GUI served over HTTP from NEXA itself.
+//
+// The program declares widgets on an `App` (label, button, text
+// input, counter, list), then `serve` listens on a TCP port and
+// answers browsers itself: `GET /` returns a self-contained
+// HTML/JS page, `GET /state` returns the widget tree as JSON, and
+// the page posts user actions to `POST /event` as
+// `{"id": "...", "value": "...", "inputs": {"name": "..."}}`.
+// NEXA syncs text-input values (and counter +/- clicks) into the
+// App, calls the program's handler closure with the `Event`, and
+// replies with the new state JSON, which the page re-renders.
+// This module has its own minimal HTTP handling over the TCP
+// intrinsics, like `std::http`; it does not depend on any web
+// framework module.
+//
+// Example: examples/gui_counter.nx.
+//
+// Honest limits: this is a localhost development UI, not native
+// widgets — there is no window, no OS controls, no layout engine
+// beyond a vertical stack, and no styling API. It binds all
+// interfaces (the TCP intrinsic has no bind-address parameter),
+// has no TLS and no authentication, so do not expose it to a
+// network you do not trust. One connection is handled at a time
+// (blocking accept loop; on the VM host IO blocks the whole VM,
+// like `std::networking`), there is no server push or polling, so
+// state changed outside an event only appears after the next
+// event, and requests are capped at 64 KiB. Widget ids must be
+// non-empty and use only letters, digits, `_` and `-`; declaring
+// an id again replaces that widget in place. List items are stored
+// newline-joined, so newlines inside an item become spaces.
+
+pub struct Widget {
+    pub kind: String,
+    pub id: String,
+    pub text: String,
+    pub value: String,
+    pub number: i64,
+}
+
+pub struct App {
+    pub title: String,
+    pub widgets: Vector<Widget>,
+}
+
+pub struct Event {
+    pub id: String,
+    pub value: String,
+}
+
+pub fn new(title: &String) -> App {
+    var widgets: Vector<Widget> = [];
+    return App { title: __nexa_str_concat(title, &""), widgets: widgets };
+}
+
+fn find(app: &App, id: &String) -> i64 {
+    var i: i64 = 0;
+    while i < __nexa_vec_len(&app.widgets) {
+        if app.widgets[i].id == *id {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn declare(app: &mut App, kind: &String, id: &String, text: &String, value: &String, number: i64) {
+    let widget = Widget { kind: __nexa_str_concat(kind, &""), id: __nexa_str_concat(id, &""), text: __nexa_str_concat(text, &""), value: __nexa_str_concat(value, &""), number: number };
+    let existing = find(app, id);
+    if existing >= 0 {
+        __nexa_vec_set(&mut app.widgets, existing, widget);
+    } else {
+        __nexa_vec_push(&mut app.widgets, widget);
+    }
+}
+
+pub fn label(app: &mut App, id: &String, text: &String) {
+    declare(app, &"label", id, text, &"", 0);
+}
+
+pub fn button(app: &mut App, id: &String, text: &String) {
+    declare(app, &"button", id, text, &"", 0);
+}
+
+// A text input. The page posts an event with this id when the user
+// presses Enter or leaves the field, and every event carries all
+// current input values, which are synced into the App before the
+// handler runs — so a button handler can read `value(app, &"name")`.
+pub fn text_input(app: &mut App, id: &String, text: &String, initial: &String) {
+    declare(app, &"text_input", id, text, initial, 0);
+}
+
+// A counter with -/+ buttons in the page. Clicks post value "dec"
+// or "inc" and the number is updated before the handler runs; read
+// it with `number(app, id)`.
+pub fn counter(app: &mut App, id: &String, text: &String, initial: i64) {
+    declare(app, &"counter", id, text, &"", initial);
+}
+
+pub fn list(app: &mut App, id: &String, text: &String) {
+    declare(app, &"list", id, text, &"", 0);
+}
+
+pub fn set_text(app: &mut App, id: &String, text: &String) -> bool {
+    let index = find(app, id);
+    if index < 0 {
+        return false;
+    }
+    app.widgets[index].text = __nexa_str_concat(text, &"");
+    return true;
+}
+
+pub fn set_value(app: &mut App, id: &String, value: &String) -> bool {
+    let index = find(app, id);
+    if index < 0 {
+        return false;
+    }
+    app.widgets[index].value = __nexa_str_concat(value, &"");
+    return true;
+}
+
+// Current value of a text input (or list), "" when unknown.
+pub fn value(app: &App, id: &String) -> String {
+    let index = find(app, id);
+    if index < 0 {
+        return "";
+    }
+    return __nexa_str_concat(&app.widgets[index].value, &"");
+}
+
+pub fn set_number(app: &mut App, id: &String, number: i64) -> bool {
+    let index = find(app, id);
+    if index < 0 {
+        return false;
+    }
+    app.widgets[index].number = number;
+    return true;
+}
+
+// Current number of a counter, 0 when unknown.
+pub fn number(app: &App, id: &String) -> i64 {
+    let index = find(app, id);
+    if index < 0 {
+        return 0;
+    }
+    return app.widgets[index].number;
+}
+
+fn one_line(item: &String) -> String {
+    var out: String = "";
+    var i: i64 = 0;
+    while i < __nexa_str_len(item) {
+        let code = __nexa_str_char_at(item, i);
+        if code == 10 || code == 13 {
+            out = __nexa_str_concat(&out, &" ");
+        } else {
+            out = __nexa_str_concat(&out, &__nexa_str_substr(item, i, 1));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn set_list(app: &mut App, id: &String, items: &Vector<String>) -> bool {
+    var joined: String = "";
+    var i: i64 = 0;
+    while i < __nexa_vec_len_str(items) {
+        if i > 0 {
+            joined = __nexa_str_concat(&joined, &"\n");
+        }
+        joined = __nexa_str_concat(&joined, &one_line(&items[i]));
+        i += 1;
+    }
+    return set_value(app, id, &joined);
+}
+
+pub fn add_item(app: &mut App, id: &String, item: &String) -> bool {
+    let index = find(app, id);
+    if index < 0 {
+        return false;
+    }
+    var joined = __nexa_str_concat(&app.widgets[index].value, &"");
+    if __nexa_str_len(&joined) > 0 {
+        joined = __nexa_str_concat(&joined, &"\n");
+    }
+    joined = __nexa_str_concat(&joined, &one_line(item));
+    app.widgets[index].value = joined;
+    return true;
+}
+
+pub fn clear_list(app: &mut App, id: &String) -> bool {
+    return set_value(app, id, &"");
+}
+
+// --- JSON encoding ---------------------------------------------------
+
+fn hex_digit(value: i64) -> String {
+    if value < 10 {
+        return __nexa_char_to_string((48 + value) as char);
+    }
+    return __nexa_char_to_string((87 + value) as char);
+}
+
+fn json_quote(text: &String) -> String {
+    var out: String = "\"";
+    var i: i64 = 0;
+    while i < __nexa_str_len(text) {
+        let code = __nexa_str_char_at(text, i);
+        if code == 34 {
+            out = __nexa_str_concat(&out, &"\\\"");
+        } else if code == 92 {
+            out = __nexa_str_concat(&out, &"\\\\");
+        } else if code == 10 {
+            out = __nexa_str_concat(&out, &"\\n");
+        } else if code == 13 {
+            out = __nexa_str_concat(&out, &"\\r");
+        } else if code == 9 {
+            out = __nexa_str_concat(&out, &"\\t");
+        } else if code < 32 {
+            var escaped = __nexa_str_concat(&"\\u00", &hex_digit(code / 16));
+            escaped = __nexa_str_concat(&escaped, &hex_digit(code % 16));
+            out = __nexa_str_concat(&out, &escaped);
+        } else {
+            out = __nexa_str_concat(&out, &__nexa_str_substr(text, i, 1));
+        }
+        i += 1;
+    }
+    return __nexa_str_concat(&out, &"\"");
+}
+
+// The widget tree as JSON: {"title": ..., "widgets": [{kind, id,
+// text, value, number}, ...]}. This is what GET /state and every
+// POST /event reply carry.
+pub fn state_json(app: &App) -> String {
+    var out = __nexa_str_concat(&"{\"title\":", &json_quote(&app.title));
+    out = __nexa_str_concat(&out, &",\"widgets\":[");
+    var i: i64 = 0;
+    while i < __nexa_vec_len(&app.widgets) {
+        if i > 0 {
+            out = __nexa_str_concat(&out, &",");
+        }
+        var widget = __nexa_str_concat(&"{\"kind\":", &json_quote(&app.widgets[i].kind));
+        widget = __nexa_str_concat(&widget, &",\"id\":");
+        widget = __nexa_str_concat(&widget, &json_quote(&app.widgets[i].id));
+        widget = __nexa_str_concat(&widget, &",\"text\":");
+        widget = __nexa_str_concat(&widget, &json_quote(&app.widgets[i].text));
+        widget = __nexa_str_concat(&widget, &",\"value\":");
+        widget = __nexa_str_concat(&widget, &json_quote(&app.widgets[i].value));
+        widget = __nexa_str_concat(&widget, &",\"number\":");
+        widget = __nexa_str_concat(&widget, &__nexa_int_to_string(app.widgets[i].number));
+        widget = __nexa_str_concat(&widget, &"}");
+        out = __nexa_str_concat(&out, &widget);
+        i += 1;
+    }
+    return __nexa_str_concat(&out, &"]}");
+}
+
+fn html_escape(text: &String) -> String {
+    var out: String = "";
+    var i: i64 = 0;
+    while i < __nexa_str_len(text) {
+        let code = __nexa_str_char_at(text, i);
+        if code == 38 {
+            out = __nexa_str_concat(&out, &"&amp;");
+        } else if code == 60 {
+            out = __nexa_str_concat(&out, &"&lt;");
+        } else if code == 62 {
+            out = __nexa_str_concat(&out, &"&gt;");
+        } else if code == 34 {
+            out = __nexa_str_concat(&out, &"&quot;");
+        } else {
+            out = __nexa_str_concat(&out, &__nexa_str_substr(text, i, 1));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// The self-contained page served at GET /. Widget text is inserted
+// with textContent (never innerHTML), so app text cannot inject
+// markup into the page.
+pub fn page_html(app: &App) -> String {
+    var page = __nexa_str_concat(&"<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">", &"<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
+    page = __nexa_str_concat(&page, &"<title>");
+    page = __nexa_str_concat(&page, &html_escape(&app.title));
+    page = __nexa_str_concat(&page, &"</title><style>");
+    page = __nexa_str_concat(&page, &"body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:34rem;padding:0 1rem}");
+    page = __nexa_str_concat(&page, &".w{margin:.6rem 0}button{padding:.4rem 1rem;cursor:pointer}");
+    page = __nexa_str_concat(&page, &"input{padding:.4rem;width:100%;box-sizing:border-box}");
+    page = __nexa_str_concat(&page, &".counter span{display:inline-block;min-width:3rem;text-align:center;font-weight:600}");
+    page = __nexa_str_concat(&page, &"</style></head><body><h1 id=\"title\"></h1><div id=\"app\"></div><script>");
+    page = __nexa_str_concat(&page, &"function collect(){var inputs={};document.querySelectorAll('input[data-id]').forEach(function(el){inputs[el.dataset.id]=el.value;});return inputs;}");
+    page = __nexa_str_concat(&page, &"function post(id,value){fetch('/event',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id,value:value,inputs:collect()})}).then(function(r){return r.json();}).then(render);}");
+    page = __nexa_str_concat(&page, &"function el(tag,text){var node=document.createElement(tag);node.textContent=text;return node;}");
+    page = __nexa_str_concat(&page, &"function render(state){document.getElementById('title').textContent=state.title;var active=document.activeElement;var focusId=active&&active.dataset?active.dataset.id:null;var focusValue=focusId?active.value:null;var root=document.getElementById('app');root.innerHTML='';state.widgets.forEach(function(w){var box=document.createElement('div');box.className='w';if(w.kind==='label'){box.appendChild(el('p',w.text));}else if(w.kind==='button'){var b=el('button',w.text);b.onclick=function(){post(w.id,'');};box.appendChild(b);}else if(w.kind==='text_input'){box.appendChild(el('label',w.text));var input=document.createElement('input');input.dataset.id=w.id;input.value=(w.id===focusId)?focusValue:w.value;input.onchange=function(){post(w.id,input.value);};input.onkeydown=function(e){if(e.key==='Enter'){post(w.id,input.value);}};box.appendChild(input);}else if(w.kind==='counter'){box.className='w counter';box.appendChild(el('span',w.text));var dec=el('button','-');dec.onclick=function(){post(w.id,'dec');};var num=el('span',String(w.number));var inc=el('button','+');inc.onclick=function(){post(w.id,'inc');};box.appendChild(dec);box.appendChild(num);box.appendChild(inc);}else if(w.kind==='list'){box.appendChild(el('p',w.text));var ul=document.createElement('ul');if(w.value){w.value.split('\\n').forEach(function(item){ul.appendChild(el('li',item));});}box.appendChild(ul);}root.appendChild(box);});if(focusId){var again=document.querySelector('input[data-id=\"'+focusId+'\"]');if(again){again.focus();}}}");
+    page = __nexa_str_concat(&page, &"fetch('/state').then(function(r){return r.json();}).then(render);");
+    page = __nexa_str_concat(&page, &"</script></body></html>\n");
+    return page;
+}
+
+// --- minimal HTTP over the TCP intrinsics ----------------------------
+
+fn index_of(text: &String, needle: &String) -> i64 {
+    let text_len = __nexa_str_len(text);
+    let needle_len = __nexa_str_len(needle);
+    var i: i64 = 0;
+    while i + needle_len <= text_len {
+        if __nexa_str_substr(text, i, needle_len) == *needle {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// UTF-8 byte length (Content-Length counts bytes, NEXA strings
+// count chars).
+fn byte_len(text: &String) -> i64 {
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while i < __nexa_str_len(text) {
+        let code = __nexa_str_char_at(text, i);
+        if code < 0x80 {
+            total += 1;
+        } else if code < 0x800 {
+            total += 2;
+        } else if code < 0x10000 {
+            total += 3;
+        } else {
+            total += 4;
+        }
+        i += 1;
+    }
+    return total;
+}
+
+fn respond(handle: i64, status: &String, content_type: &String, body: &String) {
+    var head = __nexa_str_concat(&"HTTP/1.1 ", status);
+    head = __nexa_str_concat(&head, &"\r\nContent-Type: ");
+    head = __nexa_str_concat(&head, content_type);
+    head = __nexa_str_concat(&head, &"\r\nContent-Length: ");
+    head = __nexa_str_concat(&head, &__nexa_int_to_string(byte_len(body)));
+    head = __nexa_str_concat(&head, &"\r\nConnection: close\r\n\r\n");
+    // A failed send means the browser went away; nothing to report
+    // to, the accept loop just moves on.
+    match __nexa_tcp_send(handle, &head) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+    match __nexa_tcp_send(handle, body) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+}
+
+fn content_length(headers: &String) -> i64 {
+    var at = index_of(headers, &"Content-Length:");
+    if at < 0 {
+        at = index_of(headers, &"content-length:");
+    }
+    if at < 0 {
+        return 0;
+    }
+    var pos = at + 15;
+    while pos < __nexa_str_len(headers) && __nexa_str_char_at(headers, pos) == 32 {
+        pos += 1;
+    }
+    var digits: String = "";
+    while pos < __nexa_str_len(headers) {
+        let code = __nexa_str_char_at(headers, pos);
+        if code < 48 || code > 57 {
+            break;
+        }
+        digits = __nexa_str_concat(&digits, &__nexa_str_substr(headers, pos, 1));
+        pos += 1;
+    }
+    match __nexa_str_parse_int(&digits) {
+        Some(value) => {
+            return value;
+        }
+        None => {
+            return 0;
+        }
+    }
+}
+
+// Read one request: headers up to the blank line plus exactly
+// Content-Length bytes of body (compared in UTF-8 bytes). Returns
+// "" when the peer sent nothing usable.
+fn read_request(handle: i64) -> String {
+    var raw: String = "";
+    while true {
+        let header_end = index_of(&raw, &"\r\n\r\n");
+        if header_end >= 0 {
+            let headers = __nexa_str_substr(&raw, 0, header_end);
+            let body = __nexa_str_substr(&raw, header_end + 4, __nexa_str_len(&raw) - header_end - 4);
+            if byte_len(&body) >= content_length(&headers) {
+                return raw;
+            }
+        }
+        if __nexa_str_len(&raw) > 65536 {
+            return raw;
+        }
+        match __nexa_tcp_recv(handle, 8192) {
+            Ok(chunk) => {
+                if __nexa_str_len(&chunk) == 0 {
+                    return raw;
+                }
+                raw = __nexa_str_concat(&raw, &chunk);
+            }
+            Err(_) => {
+                return raw;
+            }
+        }
+    }
+    return raw;
+}
+
+// --- event JSON parsing ----------------------------------------------
+
+fn hex_value(code: i64) -> i64 {
+    if code >= 48 && code <= 57 {
+        return code - 48;
+    }
+    if code >= 97 && code <= 102 {
+        return code - 87;
+    }
+    if code >= 65 && code <= 70 {
+        return code - 55;
+    }
+    return -1;
+}
+
+// Parse a JSON string starting at `pos` (the opening quote).
+// Returns the decoded text; malformed input yields what was read.
+fn parse_json_string(text: &String, pos: i64) -> String {
+    var out: String = "";
+    var i = pos + 1;
+    while i < __nexa_str_len(text) {
+        let code = __nexa_str_char_at(text, i);
+        if code == 34 {
+            return out;
+        }
+        if code == 92 && i + 1 < __nexa_str_len(text) {
+            let esc = __nexa_str_char_at(text, i + 1);
+            if esc == 110 {
+                out = __nexa_str_concat(&out, &"\n");
+                i += 2;
+            } else if esc == 114 {
+                out = __nexa_str_concat(&out, &"\r");
+                i += 2;
+            } else if esc == 116 {
+                out = __nexa_str_concat(&out, &"\t");
+                i += 2;
+            } else if esc == 117 && i + 5 < __nexa_str_len(text) {
+                var point: i64 = 0;
+                var valid = true;
+                var j: i64 = 0;
+                while j < 4 {
+                    let digit = hex_value(__nexa_str_char_at(text, i + 2 + j));
+                    if digit < 0 {
+                        valid = false;
+                    } else {
+                        point = point * 16 + digit;
+                    }
+                    j += 1;
+                }
+                i += 6;
+                // Combine a surrogate pair when one follows.
+                if valid && point >= 0xD800 && point <= 0xDBFF && i + 5 < __nexa_str_len(text) && __nexa_str_char_at(text, i) == 92 && __nexa_str_char_at(text, i + 1) == 117 {
+                    var low: i64 = 0;
+                    var low_valid = true;
+                    var k: i64 = 0;
+                    while k < 4 {
+                        let digit = hex_value(__nexa_str_char_at(text, i + 2 + k));
+                        if digit < 0 {
+                            low_valid = false;
+                        } else {
+                            low = low * 16 + digit;
+                        }
+                        k += 1;
+                    }
+                    if low_valid && low >= 0xDC00 && low <= 0xDFFF {
+                        point = 0x10000 + (point - 0xD800) * 0x400 + (low - 0xDC00);
+                        i += 6;
+                    }
+                }
+                if valid && point > 0 && !(point >= 0xD800 && point <= 0xDFFF) {
+                    out = __nexa_str_concat(&out, &__nexa_char_to_string(point as char));
+                }
+            } else {
+                out = __nexa_str_concat(&out, &__nexa_str_substr(text, i + 1, 1));
+                i += 2;
+            }
+        } else {
+            out = __nexa_str_concat(&out, &__nexa_str_substr(text, i, 1));
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// String member `key` of a flat JSON object text, or None. The
+// first `"key"` occurrence wins, matching std::json's get_string.
+fn json_member(text: &String, key: &String) -> Option<String> {
+    var needle = __nexa_str_concat(&"\"", key);
+    needle = __nexa_str_concat(&needle, &"\"");
+    let at = index_of(text, &needle);
+    if at < 0 {
+        return None;
+    }
+    var pos = at + __nexa_str_len(&needle);
+    while pos < __nexa_str_len(text) {
+        let code = __nexa_str_char_at(text, pos);
+        if code == 58 {
+            pos += 1;
+            break;
+        }
+        if code != 32 && code != 9 {
+            return None;
+        }
+        pos += 1;
+    }
+    while pos < __nexa_str_len(text) && __nexa_str_char_at(text, pos) == 32 {
+        pos += 1;
+    }
+    if pos >= __nexa_str_len(text) || __nexa_str_char_at(text, pos) != 34 {
+        return None;
+    }
+    return Some(parse_json_string(text, pos));
+}
+
+// Sync every text input from the event's "inputs" object, and apply
+// counter +/- clicks, before the handler sees the event.
+fn apply_event(app: &mut App, body: &String, event: &Event) {
+    let inputs_at = index_of(body, &"\"inputs\"");
+    if inputs_at >= 0 {
+        let inputs = __nexa_str_substr(body, inputs_at, __nexa_str_len(body) - inputs_at);
+        // Collect first, apply after: assigning a move-type field
+        // from a match binding inside the scan loop trips the
+        // ownership checker (NX0301 on the loop back-edge).
+        var ids: Vector<String> = [];
+        var texts: Vector<String> = [];
+        var i: i64 = 0;
+        while i < __nexa_vec_len(&app.widgets) {
+            if app.widgets[i].kind == "text_input" {
+                let widget_id = __nexa_str_concat(&app.widgets[i].id, &"");
+                match json_member(&inputs, &widget_id) {
+                    Some(text) => {
+                        __nexa_vec_push_str(&mut ids, widget_id);
+                        __nexa_vec_push_str(&mut texts, text);
+                    }
+                    None => {}
+                }
+            }
+            i += 1;
+        }
+        var j: i64 = 0;
+        while j < __nexa_vec_len_str(&ids) {
+            set_value(app, &ids[j], &texts[j]);
+            j += 1;
+        }
+    }
+    let index = find(app, &event.id);
+    if index >= 0 {
+        let kind = __nexa_str_concat(&app.widgets[index].kind, &"");
+        if kind == "text_input" {
+            set_value(app, &event.id, &event.value);
+        }
+        if kind == "counter" {
+            if event.value == "inc" {
+                set_number(app, &event.id, number(app, &event.id) + 1);
+            }
+            if event.value == "dec" {
+                set_number(app, &event.id, number(app, &event.id) - 1);
+            }
+        }
+    }
+}
+
+fn valid_id(id: &String) -> bool {
+    if __nexa_str_len(id) == 0 {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < __nexa_str_len(id) {
+        let code = __nexa_str_char_at(id, i);
+        let ok = code >= 97 && code <= 122 || code >= 65 && code <= 90 || code >= 48 && code <= 57 || code == 95 || code == 45;
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Serve until `max_events` POST /event actions have been handled,
+// then close the listener and return. Page/state GETs do not count.
+// `max_events <= 0` serves forever. Returns Err only when listening
+// or accepting fails (including the browser/WASM target, where TCP
+// is an honest stub error). Prints the local URL once listening;
+// port 0 picks an ephemeral port and the printed URL shows it.
+pub fn serve_n(app: &mut App, port: i64, max_events: i64, handler: fn(&mut App, &Event)) -> Result<Unit, String> {
+    var i: i64 = 0;
+    while i < __nexa_vec_len(&app.widgets) {
+        if !valid_id(&app.widgets[i].id) {
+            return Err(__nexa_str_concat(&"gui: invalid widget id: ", &app.widgets[i].id));
+        }
+        i += 1;
+    }
+    let listener = __nexa_tcp_listen(port)?;
+    let actual = __nexa_tcp_local_port(listener);
+    __nexa_print_str(&f"gui: open http://127.0.0.1:{actual}/ in your browser\n");
+    var handled: i64 = 0;
+    while max_events <= 0 || handled < max_events {
+        let stream = match __nexa_tcp_accept(listener) {
+            Ok(handle) => handle,
+            Err(message) => {
+                __nexa_tcp_close(listener);
+                return Err(message);
+            }
+        };
+        let raw = read_request(stream);
+        let header_end = index_of(&raw, &"\r\n\r\n");
+        if header_end < 0 {
+            respond(stream, &"400 Bad Request", &"application/json", &"{\"error\":\"malformed request\"}");
+            __nexa_tcp_close(stream);
+        } else {
+            let head = __nexa_str_substr(&raw, 0, header_end);
+            let body = __nexa_str_substr(&raw, header_end + 4, __nexa_str_len(&raw) - header_end - 4);
+            // Request line: METHOD SP PATH SP VERSION.
+            let first_space = index_of(&head, &" ");
+            var method: String = "";
+            var path: String = "";
+            if first_space > 0 {
+                method = __nexa_str_substr(&head, 0, first_space);
+                let rest = __nexa_str_substr(&head, first_space + 1, __nexa_str_len(&head) - first_space - 1);
+                let second_space = index_of(&rest, &" ");
+                if second_space > 0 {
+                    path = __nexa_str_substr(&rest, 0, second_space);
+                }
+            }
+            let query = index_of(&path, &"?");
+            if query >= 0 {
+                path = __nexa_str_substr(&path, 0, query);
+            }
+            if method == "GET" && path == "/" {
+                respond(stream, &"200 OK", &"text/html; charset=utf-8", &page_html(app));
+            } else if method == "GET" && path == "/state" {
+                respond(stream, &"200 OK", &"application/json", &state_json(app));
+            } else if method == "POST" && path == "/event" {
+                match json_member(&body, &"id") {
+                    Some(id) => {
+                        var event_value: String = "";
+                        match json_member(&body, &"value") {
+                            Some(text) => {
+                                event_value = text;
+                            }
+                            None => {}
+                        }
+                        let event = Event { id: id, value: event_value };
+                        apply_event(app, &body, &event);
+                        handler(app, &event);
+                        handled += 1;
+                        respond(stream, &"200 OK", &"application/json", &state_json(app));
+                    }
+                    None => {
+                        respond(stream, &"400 Bad Request", &"application/json", &"{\"error\":\"event needs a string id\"}");
+                    }
+                }
+            } else {
+                respond(stream, &"404 Not Found", &"application/json", &"{\"error\":\"not found\"}");
+            }
+            __nexa_tcp_close(stream);
+        }
+    }
+    __nexa_tcp_close(listener);
+    return Ok(());
+}
+
+// Serve forever (until the process is stopped or accept fails).
+pub fn serve(app: &mut App, port: i64, handler: fn(&mut App, &Event)) -> Result<Unit, String> {
+    return serve_n(app, port, 0, handler);
+}

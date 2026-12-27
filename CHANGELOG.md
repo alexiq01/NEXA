@@ -6,6 +6,35 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
+### Added
+
+- `std::web` framework: HTTP server with routing (`:param`, `*`
+  capture), query/header accessors, JSON responses, static files
+  (path-traversal guarded), request logging, CORS preflight, and
+  WebSocket server (RFC 6455 handshake/frames; SHA-1 in
+  `std::crypto`). Sequential server, documented honestly.
+  Example: `examples/web_app/` (website + API + WS echo),
+  curl-verified on VM and native.
+- Networking: UDP sockets, DNS lookup, TCP timeouts and
+  binary-safe `send_bytes`/`recv_bytes` intrinsics across VM,
+  native and WASM (browser stubs). UDP exchange could not run in
+  the dev sandbox (blocked); loopback test exercises it in CI.
+- `std::gui`: immediate-mode-ish localhost web UI (label, button,
+  text input, counter, list) served by NEXA itself;
+  `examples/gui_counter.nx`, curl-verified VM + native.
+- `nexac new <name> --template cli|web|android|desktop|apple`
+  app templates (embedded); all generated NEXA cores compile.
+  Android/desktop/apple shells need platform toolchains to
+  build/sign — see docs/targets.md (Apple unverified, needs macOS).
+- Resource contracts: `cpu: N instructions` per-task VM
+  instruction budget enforced (NX0701/NX0702); native declared.
+  Bytecode format v6. `dyn Trait`/`async fn` design documented in
+  docs/design-dyn-async.md, not faked.
+- Studio: web-app and gui-counter examples (code-only in browser,
+  run locally with nexac), templates note.
+
 ## [0.6.0] - 2026-12-27
 
 ### Fixed

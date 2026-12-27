@@ -164,6 +164,22 @@ int nexa_tcp_close(int64_t handle);
 int64_t nexa_tcp_listen(int64_t port, char **error_out);
 int64_t nexa_tcp_accept(int64_t handle, char **error_out);
 int64_t nexa_tcp_local_port(int64_t handle);
+/* Socket timeouts (0 clears), binary TCP byte IO, UDP datagrams and
+ * DNS lookup (v0.7.0). Byte vectors hold one byte (0..255) per i64
+ * element. `nexa_udp_recv_from` replaces `out` with the datagram
+ * bytes and returns the peer as an owned "ip:port" string. */
+int nexa_tcp_set_timeout(int64_t handle, int64_t millis, char **error_out);
+int nexa_tcp_send_bytes(int64_t handle, void *bytes, char **error_out);
+void *nexa_tcp_recv_bytes(int64_t handle, int64_t max, char **error_out);
+int64_t nexa_udp_bind(int64_t port, char **error_out);
+int nexa_udp_send_to(int64_t handle, const char *host, int64_t port,
+                     void *bytes, char **error_out);
+char *nexa_udp_recv_from(int64_t handle, int64_t max, void *out,
+                         char **error_out);
+int nexa_udp_close(int64_t handle);
+int64_t nexa_udp_local_port(int64_t handle);
+int nexa_udp_set_timeout(int64_t handle, int64_t millis, char **error_out);
+void *nexa_dns_lookup(const char *host, char **error_out);
 
 #ifdef __cplusplus
 }

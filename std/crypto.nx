@@ -344,3 +344,124 @@ pub fn secure_equals(left: &String, right: &String) -> bool {
     }
     return diff == 0;
 }
+
+// ------------------------------------------------------------------
+// SHA-1 (FIPS 180-4), added in v0.7.0 ONLY because the WebSocket
+// handshake (RFC 6455) mandates it. SHA-1 collision resistance is
+// broken: never use it for signatures, integrity, or passwords --
+// use SHA-256 above. Same i64-masked-to-32-bits word discipline.
+
+fn rotl(value: i64, bits: i64) -> i64 {
+    return value << bits | value >> 32 - bits & MASK;
+}
+
+// SHA-1 digest of `message` as 20 bytes.
+pub fn sha1_bytes(message: &Vector<i64>) -> Vector<i64> {
+    var data: Vector<i64> = __nexa_vec_new_i64();
+    let count = __nexa_vec_len_i64(message);
+    var i: i64 = 0;
+    while i < count {
+        let byte = __nexa_vec_get_i64(message, i);
+        check_byte(byte);
+        __nexa_vec_push_i64(&mut data, byte);
+        i += 1;
+    }
+    let bit_length = count * 8;
+    __nexa_vec_push_i64(&mut data, 0x80);
+    while __nexa_vec_len_i64(&data) % 64 != 56 {
+        __nexa_vec_push_i64(&mut data, 0);
+    }
+    var shift: i64 = 56;
+    while shift >= 0 {
+        __nexa_vec_push_i64(&mut data, bit_length >> shift & 0xFF);
+        shift -= 8;
+    }
+
+    var state: Vector<i64> = __nexa_vec_new_i64();
+    __nexa_vec_push_i64(&mut state, 0x67452301);
+    __nexa_vec_push_i64(&mut state, 0xEFCDAB89);
+    __nexa_vec_push_i64(&mut state, 0x98BADCFE);
+    __nexa_vec_push_i64(&mut state, 0x10325476);
+    __nexa_vec_push_i64(&mut state, 0xC3D2E1F0);
+
+    let total = __nexa_vec_len_i64(&data);
+    var block: i64 = 0;
+    while block < total {
+        var w: Vector<i64> = __nexa_vec_new_i64();
+        var t: i64 = 0;
+        while t < 16 {
+            let at = block + t * 4;
+            let word = __nexa_vec_get_i64(&data, at) << 24 | __nexa_vec_get_i64(&data, at + 1) << 16 | __nexa_vec_get_i64(&data, at + 2) << 8 | __nexa_vec_get_i64(&data, at + 3);
+            __nexa_vec_push_i64(&mut w, word);
+            t += 1;
+        }
+        while t < 80 {
+            let mixed = __nexa_vec_get_i64(&w, t - 3) ^ __nexa_vec_get_i64(&w, t - 8) ^ __nexa_vec_get_i64(&w, t - 14) ^ __nexa_vec_get_i64(&w, t - 16);
+            __nexa_vec_push_i64(&mut w, rotl(mixed, 1));
+            t += 1;
+        }
+        var a = __nexa_vec_get_i64(&state, 0);
+        var b = __nexa_vec_get_i64(&state, 1);
+        var c = __nexa_vec_get_i64(&state, 2);
+        var d = __nexa_vec_get_i64(&state, 3);
+        var e = __nexa_vec_get_i64(&state, 4);
+        t = 0;
+        while t < 80 {
+            var f: i64 = 0;
+            var k: i64 = 0;
+            if t < 20 {
+                f = b & c | (b ^ MASK & d);
+                k = 0x5A827999;
+            } else if t < 40 {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1;
+            } else if t < 60 {
+                f = b & c | (b & d) | (c & d);
+                k = 0x8F1BBCDC;
+            } else {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6;
+            }
+            let temp = rotl(a, 5) + f + e + k + __nexa_vec_get_i64(&w, t) & MASK;
+            e = d;
+            d = c;
+            c = rotl(b, 30);
+            b = a;
+            a = temp;
+            t += 1;
+        }
+        var j: i64 = 0;
+        var words: Vector<i64> = __nexa_vec_new_i64();
+        __nexa_vec_push_i64(&mut words, a);
+        __nexa_vec_push_i64(&mut words, b);
+        __nexa_vec_push_i64(&mut words, c);
+        __nexa_vec_push_i64(&mut words, d);
+        __nexa_vec_push_i64(&mut words, e);
+        while j < 5 {
+            let updated = __nexa_vec_get_i64(&state, j) + __nexa_vec_get_i64(&words, j) & MASK;
+            __nexa_vec_set_i64(&mut state, j, updated);
+            j += 1;
+        }
+        block += 64;
+    }
+
+    var digest: Vector<i64> = __nexa_vec_new_i64();
+    i = 0;
+    while i < 5 {
+        let word = __nexa_vec_get_i64(&state, i);
+        __nexa_vec_push_i64(&mut digest, word >> 24 & 0xFF);
+        __nexa_vec_push_i64(&mut digest, word >> 16 & 0xFF);
+        __nexa_vec_push_i64(&mut digest, word >> 8 & 0xFF);
+        __nexa_vec_push_i64(&mut digest, word & 0xFF);
+        i += 1;
+    }
+    return digest;
+}
+
+// SHA-1 of the UTF-8 bytes of `text`, as 40 lower-case hex digits.
+// See the warning above: handshake use only, not security.
+pub fn sha1(text: &String) -> String {
+    let bytes = bytes_of(text);
+    let digest = sha1_bytes(&bytes);
+    return hex_of_bytes(&digest);
+}

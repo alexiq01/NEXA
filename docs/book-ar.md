@@ -1215,6 +1215,67 @@ and sometimes a hint:
 
 ---
 
+## الفصل 18: الويب والتطبيقات والشبكات (0.7.0)
+
+هسه NEXA تبني مواقع وسيرفرات وتطبيقات. أنشئ مشروع ويب جاهز:
+
+```sh
+nexac new myapp --template web
+cd myapp && nexac run
+# افتح http://127.0.0.1:8080
+```
+
+والسيرفر نفسه كود NEXA بسيط — هذا المقتطف متحقق من ترجمته
+(`nexac check`) وهو قلب قالب الويب:
+
+```nexa
+module main;
+
+use std::io;
+use std::web;
+
+fn main() -> i32 {
+    var router = web::router();
+    web::get(&mut router, &"/", |req| web::html(&"<h1>myapp</h1>"));
+    web::get(&mut router, &"/users/:id", |req| {
+        let id = web::param(req, &"id");
+        return web::json(&f"{{\"id\":\"{id}\"}}");
+    });
+    io::println(&"listening on http://127.0.0.1:8080");
+    var code: i32 = 0;
+    match web::serve(8080, router) {
+        Ok(_) => {}
+        Err(message) => {
+            io::println(&f"server error: {message}");
+            code = 1;
+        }
+    }
+    return code;
+}
+```
+
+قوالب التطبيقات: `--template cli|web|android|desktop|apple`.
+الأندرويد هيكل Kotlin/WebView، سطح المكتب Electron ويا
+`std::gui`، وApple هيكل SwiftUI يحتاج Mac وXcode للبناء
+والتوقيع (غير متحقق هنا). الشبكات: TCP وUDP وDNS وWebSocket
+بـ`std::networking` و`std::web`. التفاصيل والحدود الصريحة:
+[targets.md](targets.md).
+
+## Chapter 18: Web, apps and networking (0.7.0)
+
+NEXA now builds websites, servers and apps. Scaffold one with
+`nexac new myapp --template web`, then `nexac run` and open
+http://127.0.0.1:8080. The server is plain NEXA code (snippet
+above, verified with `nexac check`). App templates:
+`cli|web|android|desktop|apple` — Android is a Kotlin/WebView
+shell, desktop is Electron + `std::gui`, Apple is a SwiftUI shell
+that needs a Mac with Xcode to build/sign (unverified here).
+Networking covers TCP, UDP, DNS and WebSocket. See
+[targets.md](targets.md) for the honest platform matrix.
+
+
+---
+
 **وين تكمل؟ / Where next?**
 
 - الدليل السريع بالعربي: [guide-ar.md](guide-ar.md)

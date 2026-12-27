@@ -6,8 +6,10 @@
 //! operations, and a fixed instruction quantum so compute-bound
 //! tasks cannot starve others), channels, cancellation, and
 //! resource-contract enforcement (timeout via virtual + wall clock,
-//! memory via cumulative heap-allocation accounting; `cpu` cores are
-//! reported as declared-not-enforced — see `nexa-runtime`).
+//! memory via cumulative heap-allocation accounting; a
+//! `cpu: N instructions` contract is enforced as a per-task
+//! instruction budget (`NX0701`), while `cpu` cores are reported as
+//! declared-not-enforced — see `nexa-runtime`).
 //! `sleep_ms` advances a virtual clock instead of sleeping in real
 //! time, which keeps scheduling deterministic and tests fast; the
 //! native target sleeps in real time.
@@ -58,7 +60,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 // provides unsupported stubs); execute_intrinsic intercepts them
 // with clear browser errors before they can run.
 use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs as _};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
@@ -321,6 +323,7 @@ fn run_module_inner<'a>(
         args,
         tcp_streams: HashMap::new(),
         tcp_listeners: HashMap::new(),
+        udp_sockets: HashMap::new(),
         next_tcp_handle: 1,
         tasks: Vec::new(),
         ready: VecDeque::new(),
@@ -343,6 +346,7 @@ fn run_module_inner<'a>(
         resume_push: None,
         pending_deadline: None,
         name: module.functions[entry as usize].name.clone(),
+        instructions: 0,
     });
     vm.ready.push_back(0);
     let exit_code = vm.run().map_err(VmError::Runtime)?;
@@ -664,6 +668,9 @@ struct Task {
     /// so re-executing the instruction does not restart the clock.
     pending_deadline: Option<u64>,
     name: String,
+    /// Bytecode instructions this task has executed, for the
+    /// `cpu: N instructions` per-task budget.
+    instructions: u64,
 }
 
 enum SliceOutcome {
@@ -682,6 +689,7 @@ struct Vm<'a, 'h> {
     args: Vec<String>,
     tcp_streams: HashMap<i64, TcpStream>,
     tcp_listeners: HashMap<i64, TcpListener>,
+    udp_sockets: HashMap<i64, UdpSocket>,
     next_tcp_handle: i64,
     tasks: Vec<Task>,
     ready: VecDeque<usize>,
@@ -1022,6 +1030,19 @@ impl Vm<'_, '_> {
         loop {
             self.executed += 1;
             slice_instructions += 1;
+            self.tasks[self.current].instructions += 1;
+            if let Some(budget) = self.module.resources.cpu_instructions {
+                let used = self.tasks[self.current].instructions;
+                if used > budget {
+                    return Err(self.error_code(
+                        "NX0701",
+                        format!(
+                            "resource limit exceeded: cpu instruction budget {budget} per task (task {} (`{}`) executed {used} instructions; declared in `resource` contract, enforced by the VM)",
+                            self.current, self.tasks[self.current].name
+                        ),
+                    ));
+                }
+            }
             if self.executed > self.config.max_instructions {
                 return Err(self.error(format!(
                     "instruction limit {} exceeded (possible infinite loop)",
@@ -1325,6 +1346,7 @@ impl Vm<'_, '_> {
                         resume_push: None,
                         pending_deadline: None,
                         name,
+                        instructions: 0,
                     });
                     self.ready.push_back(id);
                     self.push(Value::Task(u32::try_from(id).unwrap_or(u32::MAX)));
@@ -2272,15 +2294,26 @@ impl Vm<'_, '_> {
                         "filesystem is not available in the browser (std::filesystem::exists)",
                     ));
                 }
-                "__nexa_tcp_connect" | "__nexa_tcp_send" | "__nexa_tcp_recv"
-                | "__nexa_tcp_listen" | "__nexa_tcp_accept" => {
+                "__nexa_tcp_connect"
+                | "__nexa_tcp_send"
+                | "__nexa_tcp_recv"
+                | "__nexa_tcp_listen"
+                | "__nexa_tcp_accept"
+                | "__nexa_tcp_set_timeout"
+                | "__nexa_tcp_send_bytes"
+                | "__nexa_tcp_recv_bytes"
+                | "__nexa_udp_bind"
+                | "__nexa_udp_send_to"
+                | "__nexa_udp_recv_from"
+                | "__nexa_udp_set_timeout"
+                | "__nexa_dns_lookup" => {
                     Some(make_err("networking is not available in the browser"))
                 }
                 // Handles can never exist in the browser (connect and
                 // listen always fail above), so these keep their
                 // invalid-handle answers.
-                "__nexa_tcp_close" => Some(Value::Bool(false)),
-                "__nexa_tcp_local_port" => Some(Value::Int(-1)),
+                "__nexa_tcp_close" | "__nexa_udp_close" => Some(Value::Bool(false)),
+                "__nexa_tcp_local_port" | "__nexa_udp_local_port" => Some(Value::Int(-1)),
                 "__nexa_now_ms" => Some(Value::Int(i128::from(self.virtual_now_ms))),
                 _ => None,
             };
@@ -2623,6 +2656,177 @@ impl Vm<'_, '_> {
                     .map_or(-1, |addr| i128::from(addr.port()));
                 Value::Int(port)
             }
+            "__nexa_tcp_set_timeout" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let millis = self.intrinsic_i64(arg(1)?)?;
+                match socket_timeout(millis) {
+                    Err(message) => make_err(&message),
+                    Ok(timeout) => match self.tcp_stream_clone(handle) {
+                        Ok(stream) => match stream
+                            .set_read_timeout(timeout)
+                            .and_then(|()| stream.set_write_timeout(timeout))
+                        {
+                            Ok(()) => make_ok(Value::Unit),
+                            Err(error) => make_err(&error.to_string()),
+                        },
+                        Err(message) => make_err(&message),
+                    },
+                }
+            }
+            "__nexa_tcp_send_bytes" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let bytes = match self.intrinsic_bytes(arg(1)?) {
+                    Ok(bytes) => bytes,
+                    Err(message) => return Ok(make_err(&message)),
+                };
+                match self.tcp_stream_clone(handle) {
+                    Ok(mut stream) => {
+                        match stream.write_all(&bytes).and_then(|()| stream.flush()) {
+                            Ok(()) => make_ok(Value::Unit),
+                            Err(error) => make_err(&error.to_string()),
+                        }
+                    }
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_tcp_recv_bytes" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let max = self.intrinsic_i64(arg(1)?)?;
+                match self.tcp_stream_clone(handle) {
+                    Ok(mut stream) => {
+                        let capacity = usize::try_from(max.clamp(0, 16 * 1024 * 1024)).unwrap_or(0);
+                        let mut buffer = vec![0u8; capacity];
+                        match stream.read(&mut buffer) {
+                            Ok(read) => {
+                                buffer.truncate(read);
+                                make_ok(make_byte_vector(&buffer))
+                            }
+                            Err(error) => make_err(&error.to_string()),
+                        }
+                    }
+                    Err(message) => make_err(&message),
+                }
+            }
+            // -- UDP / DNS (blocking) ------------------------------------
+            "__nexa_udp_bind" => {
+                let port = self.intrinsic_i64(arg(0)?)?;
+                match u16::try_from(port)
+                    .map_err(|_| format!("invalid port {port}"))
+                    .and_then(|port| UdpSocket::bind(("0.0.0.0", port)).map_err(|e| e.to_string()))
+                {
+                    Ok(socket) => {
+                        let handle = self.tcp_handle();
+                        self.udp_sockets.insert(handle, socket);
+                        make_ok(Value::Int(i128::from(handle)))
+                    }
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_udp_send_to" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let host = self.intrinsic_str(arg(1)?)?;
+                let port = self.intrinsic_i64(arg(2)?)?;
+                let bytes = match self.intrinsic_bytes(arg(3)?) {
+                    Ok(bytes) => bytes,
+                    Err(message) => return Ok(make_err(&message)),
+                };
+                match self.udp_socket_clone(handle) {
+                    Ok(socket) => match resolve_peers(&host, port).and_then(|peers| {
+                        let mut last_error = "send failed".to_owned();
+                        for peer in peers {
+                            match socket.send_to(&bytes, peer) {
+                                Ok(sent) => return Ok(sent),
+                                Err(error) => last_error = error.to_string(),
+                            }
+                        }
+                        Err(last_error)
+                    }) {
+                        Ok(_) => make_ok(Value::Unit),
+                        Err(message) => make_err(&message),
+                    },
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_udp_recv_from" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let max = self.intrinsic_i64(arg(1)?)?;
+                let out = self.intrinsic_vector(arg(2)?)?;
+                match self.udp_socket_clone(handle) {
+                    Ok(socket) => {
+                        let capacity = usize::try_from(max.clamp(0, 16 * 1024 * 1024)).unwrap_or(0);
+                        let mut buffer = vec![0u8; capacity];
+                        match socket.recv_from(&mut buffer) {
+                            Ok((read, peer)) => {
+                                buffer.truncate(read);
+                                let mut items = out.borrow_mut();
+                                items.clear();
+                                items.extend(
+                                    buffer
+                                        .iter()
+                                        .map(|byte| cell(Value::Int(i128::from(*byte)))),
+                                );
+                                make_ok(make_string(&peer.to_string()))
+                            }
+                            Err(error) => make_err(&error.to_string()),
+                        }
+                    }
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_udp_close" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                Value::Bool(self.udp_sockets.remove(&handle).is_some())
+            }
+            "__nexa_udp_local_port" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let port = self
+                    .udp_sockets
+                    .get(&handle)
+                    .and_then(|socket| socket.local_addr().ok())
+                    .map_or(-1, |addr| i128::from(addr.port()));
+                Value::Int(port)
+            }
+            "__nexa_udp_set_timeout" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let millis = self.intrinsic_i64(arg(1)?)?;
+                match socket_timeout(millis) {
+                    Err(message) => make_err(&message),
+                    Ok(timeout) => match self.udp_socket_clone(handle) {
+                        Ok(socket) => match socket
+                            .set_read_timeout(timeout)
+                            .and_then(|()| socket.set_write_timeout(timeout))
+                        {
+                            Ok(()) => make_ok(Value::Unit),
+                            Err(error) => make_err(&error.to_string()),
+                        },
+                        Err(message) => make_err(&message),
+                    },
+                }
+            }
+            "__nexa_dns_lookup" => {
+                let host = self.intrinsic_str(arg(0)?)?;
+                match (host.as_str(), 0).to_socket_addrs() {
+                    Ok(addresses) => {
+                        let mut seen: Vec<String> = Vec::new();
+                        for address in addresses {
+                            let ip = address.ip().to_string();
+                            if !seen.contains(&ip) {
+                                seen.push(ip);
+                            }
+                        }
+                        if seen.is_empty() {
+                            make_err(&format!("could not resolve {host}"))
+                        } else {
+                            let items = seen
+                                .iter()
+                                .map(|ip| cell(make_string(ip)))
+                                .collect::<Vec<_>>();
+                            make_ok(Value::Vector(Rc::new(RefCell::new(items))))
+                        }
+                    }
+                    Err(error) => make_err(&error.to_string()),
+                }
+            }
             // Compiled to SleepMs/YieldNow instructions, never here.
             "__nexa_sleep_ms" | "__nexa_yield_now" => {
                 return Err(self.error("internal: sleep/yield intrinsic reached the VM"));
@@ -2660,6 +2864,65 @@ impl Vm<'_, '_> {
             None => Err(format!("invalid stream handle {handle}")),
         }
     }
+
+    fn udp_socket_clone(&self, handle: i64) -> Result<UdpSocket, String> {
+        match self.udp_sockets.get(&handle) {
+            Some(socket) => socket.try_clone().map_err(|e| e.to_string()),
+            None => Err(format!("invalid UDP socket handle {handle}")),
+        }
+    }
+
+    /// A `&Vector<i64>` byte vector as raw bytes; an element outside
+    /// 0..255 is an error message for the intrinsic's `Err` channel.
+    fn intrinsic_bytes(&self, value: &Value) -> Result<Vec<u8>, String> {
+        let items = self
+            .intrinsic_vector(value)
+            .map_err(|error| error.message.clone())?;
+        let mut bytes = Vec::new();
+        for item in items.borrow().iter() {
+            let byte = self
+                .intrinsic_i64(&item.borrow())
+                .map_err(|error| error.message.clone())?;
+            bytes.push(
+                u8::try_from(byte).map_err(|_| format!("byte value {byte} out of range 0..255"))?,
+            );
+        }
+        Ok(bytes)
+    }
+}
+
+fn make_byte_vector(bytes: &[u8]) -> Value {
+    let items = bytes
+        .iter()
+        .map(|byte| cell(Value::Int(i128::from(*byte))))
+        .collect::<Vec<_>>();
+    Value::Vector(Rc::new(RefCell::new(items)))
+}
+
+/// Timeout argument shared by the TCP/UDP set-timeout intrinsics:
+/// 0 clears the timeout, negative is an error.
+fn socket_timeout(millis: i64) -> Result<Option<std::time::Duration>, String> {
+    if millis < 0 {
+        return Err(format!("invalid timeout {millis}"));
+    }
+    if millis == 0 {
+        return Ok(None);
+    }
+    Ok(Some(std::time::Duration::from_millis(
+        u64::try_from(millis).unwrap_or(u64::MAX),
+    )))
+}
+
+fn resolve_peers(host: &str, port: i64) -> Result<Vec<std::net::SocketAddr>, String> {
+    let port = u16::try_from(port).map_err(|_| format!("invalid port {port}"))?;
+    let peers: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|error| error.to_string())?
+        .collect();
+    if peers.is_empty() {
+        return Err(format!("could not resolve {host}:{port}"));
+    }
+    Ok(peers)
 }
 
 /// Strict integer parse for `std::strings::parse_int`: optional sign,

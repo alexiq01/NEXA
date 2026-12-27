@@ -282,11 +282,12 @@ fn spawn_and_await_compile_to_scheduler_instructions() {
 #[test]
 fn resource_contract_is_stored_in_module() {
     let module = compile(
-        "module main;\nresource system { memory: 256 MiB; cpu: 2 cores; timeout: 10 seconds; }\nfn main() -> i32 { return 0; }",
+        "module main;\nresource system { memory: 256 MiB; cpu: 2 cores; cpu: 1000000 instructions; timeout: 10 seconds; }\nfn main() -> i32 { return 0; }",
     );
     assert_eq!(module.resources.memory_bytes, Some(256 * 1024 * 1024));
     assert_eq!(module.resources.cpu_cores, Some(2));
     assert_eq!(module.resources.timeout_ms, Some(10_000));
+    assert_eq!(module.resources.cpu_instructions, Some(1_000_000));
     let decoded = Module::decode(&module.encode()).expect("decode");
     assert_eq!(decoded.resources, module.resources);
 }
@@ -320,7 +321,7 @@ fn closure_and_vector_instructions_verify() {
     verify(&module).expect("verify closure module");
     let text = module.disassemble();
     assert!(text.contains("MakeClosure"), "{text}");
-    assert!(text.contains("bytecode v5"), "{text}");
+    assert!(text.contains("bytecode v6"), "{text}");
 
     // Verifier rejects a closure naming a missing function and a
     // vector operation with the wrong argument count.

@@ -10,7 +10,7 @@
 // attributed to the file they came from.
 import { EXAMPLES } from "./examples.js";
 
-const STUDIO_VERSION = "0.6.0";
+const STUDIO_VERSION = "0.7.0";
 const MONACO_VERSION = "0.52.2";
 const MONACO_BASE = `https://cdn.jsdelivr.net/npm/monaco-editor@${MONACO_VERSION}/min/vs`;
 const LS_PROJECT = "nexa-studio:project:v1";
@@ -52,6 +52,8 @@ const I18N = {
     notFound: "Not found:", replacedCount: "occurrence(s) replaced",
     langNote: "You can change this anytime from the top bar or Settings. The code editor always stays left-to-right.",
     previewBadge: "v0.4 preview — needs the updated engine",
+    codeOnlyBadge: "code only — run locally with nexac",
+    templatesNote: "Looking for a whole project? Project templates (web, GUI, CLI and more) are scaffolded locally with the nexac CLI — see the CLI docs in the repository. Server examples above are code-only here because a browser page cannot listen on a socket.",
     terminalPlaceholder: "type a command — try: help",
     termUnknown: "unknown command — type `help`",
     termNoFile: "no such file:",
@@ -96,6 +98,8 @@ const I18N = {
     notFound: "ما لكيناه:", replacedCount: "موضع تم استبداله",
     langNote: "تكدر تغيّرها بأي وقت من الشريط الفوك أو الإعدادات. محرر الكود يبقى دائماً من اليسار لليمين.",
     previewBadge: "معاينة v0.4 — يحتاج المحرك المحدّث",
+    codeOnlyBadge: "كود فقط — شغّله محلياً بـ nexac",
+    templatesNote: "تدور على مشروع كامل؟ قوالب المشاريع (ويب، GUI، CLI وغيرها) تنبني محلياً بأداة nexac — شوف وثائق CLI بالمستودع. أمثلة الخوادم فوك كود فقط هنا لأن صفحة المتصفح ما تكدر تستمع على socket.",
     terminalPlaceholder: "اكتب أمر — جرّب: help",
     termUnknown: "أمر غير معروف — اكتب `help`",
     termNoFile: "ماكو هيج ملف:",
@@ -432,7 +436,7 @@ function exampleCardHTML(ex) {
       <span class="ex-ico">nx</span>
       <h3>${esc(ex.title[lang] || ex.title.en)}</h3>
       <p>${esc(ex.desc[lang] || ex.desc.en)}</p>
-      ${ex.preview ? `<span class="ex-badge">${esc(t("previewBadge"))}</span>` : ""}
+      ${ex.codeOnly ? `<span class="ex-badge">${esc(t("codeOnlyBadge"))}</span>` : ex.preview ? `<span class="ex-badge">${esc(t("previewBadge"))}</span>` : ""}
       <span class="ex-file">${esc(ex.file)}${Array.isArray(ex.files) && ex.files.length > 1 ? ` +${ex.files.length - 1}` : ""}</span>
     </button>`;
 }

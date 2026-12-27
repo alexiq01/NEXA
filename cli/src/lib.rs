@@ -21,6 +21,7 @@ pub mod format;
 pub mod lsp;
 pub mod project;
 pub mod repl;
+pub mod templates;
 
 pub use commands::{run as run_nexac, VERSION};
 pub use repl::run_repl;

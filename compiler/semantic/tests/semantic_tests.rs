@@ -240,6 +240,19 @@ fn resource_blocks() {
         "NX0218",
     );
     has("module m; resource r { timeout: 0 seconds; }", "NX0218");
+    // `cpu` cores (parallelism) and instructions (per-task budget)
+    // are independent slots and may coexist; duplicates of either
+    // slot, and unknown cpu units, are still NX0218.
+    clean(
+        "module m;
+         resource system { cpu: 2 cores; cpu: 1000000 instructions; }
+         fn main() -> i32 { return 0; }",
+    );
+    has(
+        "module m; resource r { cpu: 10 instructions; cpu: 20 instructions; }",
+        "NX0218",
+    );
+    has("module m; resource r { cpu: 5 widgets; }", "NX0218");
 }
 
 #[test]

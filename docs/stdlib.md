@@ -203,11 +203,21 @@ Blocking TCP. Types `TcpStream` and `TcpListener` (each wraps a
 | `accept(&TcpListener) -> Result<TcpStream, String>` | blocks |
 | `local_port(&TcpListener) -> i64` | bound port (for ephemeral listeners) |
 | `close_listener(&TcpListener) -> bool` | |
+| `set_timeout(&TcpStream, milliseconds) -> Result<Unit, String>` | bounds blocking reads/writes; 0 clears |
+| `send_bytes(&TcpStream, &Vector<i64>) -> Result<Unit, String>` | binary-safe; element outside 0..255 is `Err` |
+| `recv_bytes(&TcpStream, max_bytes) -> Result<Vector<i64>, String>` | empty vector when the peer closes |
+| `udp_bind(port) -> Result<UdpSocket, String>` | IPv4, all interfaces; port 0 is ephemeral |
+| `udp_send_to(&UdpSocket, host, port, &Vector<i64>)` / `udp_send_text(.., &String)` | one datagram; hostnames resolved, each address tried |
+| `udp_recv_from(&UdpSocket, max_bytes) -> Result<Datagram, String>` | `Datagram { peer: String, bytes: Vector<i64> }`, peer is `ip:port` |
+| `udp_local_port(&UdpSocket) -> i64`, `udp_set_timeout(..)`, `udp_close(..) -> bool` | |
+| `dns_lookup(host: &String) -> Result<Vector<String>, String>` | IP addresses, deduplicated in resolver order |
 
 Blocking semantics: natively the calling OS thread blocks; on the
 VM the whole VM blocks during host IO and the cooperative scheduler
 cannot preempt it. Received bytes are decoded as UTF-8 lossily (VM)
-and truncated at an embedded NUL (native).
+and truncated at an embedded NUL (native); the `*_bytes` forms are
+binary-safe on both targets. In the browser every networking
+operation fails with "networking is not available in the browser".
 
 ## std::json
 
@@ -259,6 +269,96 @@ semantics match `std::networking` (on the VM, host IO blocks the
 whole VM). Request bodies are measured in chars, so send ASCII
 bodies (JSON text is fine).
 
+## std::gui
+
+Immediate-mode-ish GUI served over HTTP from NEXA itself, with its
+own minimal HTTP handling over the TCP intrinsics (no dependency on
+any web framework module). Declare widgets on an `App`, then serve:
+`GET /` returns a self-contained HTML/JS page, `GET /state` the
+widget tree as JSON, and the page posts actions to `POST /event`
+(`{"id", "value", "inputs"}`); text-input values and counter +/-
+clicks are synced into the App before the handler closure runs, and
+the reply is the new state JSON, which the page re-renders. See
+`examples/gui_counter.nx` (counter + name input + list).
+
+| Function | Meaning |
+|---|---|
+| `new(title: &String) -> App` | |
+| `label(app, id, text)`, `button(app, id, text)` | declare (re-declaring an id replaces it) |
+| `text_input(app, id, text, initial)` | posts on Enter/blur; every event syncs all inputs |
+| `counter(app, id, text, initial: i64)` | -/+ buttons post `"dec"`/`"inc"`, applied before the handler |
+| `list(app, id, text)` | items via `set_list`/`add_item`/`clear_list` |
+| `set_text`/`set_value`/`set_number(app, id, ...)` -> bool | false for an unknown id |
+| `value(app, id) -> String`, `number(app, id) -> i64` | `""`/`0` for an unknown id |
+| `state_json(app) -> String`, `page_html(app) -> String` | the exact `/state` and `/` bodies |
+| `serve(app, port, handler: fn(&mut App, &Event)) -> Result<Unit, String>` | blocks forever; prints the local URL |
+| `serve_n(app, port, max_events, handler)` | returns after that many events (page/state GETs do not count) |
+
+Honest limits: a localhost development UI, not native widgets — no
+window, OS controls, layout beyond a vertical stack, or styling API.
+Binds all interfaces (the TCP intrinsic has no bind address), no TLS
+or authentication, one connection at a time (blocking accept loop;
+on the VM host IO blocks the whole VM), no server push or polling,
+requests capped at 64 KiB, widget ids are `[A-Za-z0-9_-]+`, and list
+items are newline-joined (newlines in an item become spaces). In the
+browser/WASM target TCP is a stub error, so `serve` returns `Err`
+there instead of pretending.
+
+## std::web
+
+An HTTP/1.1 web framework over the TCP byte intrinsics: routing
+with `:param` segments and a trailing `*`, query parsing, JSON
+responses (via `std::json`), static text files (via
+`std::filesystem`), request logging with a replaceable sink, and
+WebSocket text echo (RFC 6455; SHA-1 from `std::crypto`, which
+exists only because the handshake mandates it — never use SHA-1
+for security). Full example: `examples/web_app/`.
+
+```nexa
+use std::web;
+
+var router = web::router();
+web::get(&mut router, &"/", |req| web::html(&"<h1>hi</h1>"));
+web::get(&mut router, &"/users/:id", |req| {
+    let id = web::param(req, &"id");
+    return web::text(&f"user {id}");
+});
+web::post(&mut router, &"/api/echo", |req| web::json(&req.body));
+web::static_files(&mut router, &"/static", &"static");
+web::websocket(&mut router, &"/ws", |message| f"echo: {message}");
+web::serve(8080, router); // Result<Unit, String>
+```
+
+| Function | Meaning |
+|---|---|
+| `router() -> Router` | `router.log: bool` toggles request logging |
+| `get/post/put(&mut Router, pattern, fn(&Request) -> Response)`, `route(router, method, pattern, handler)` | first matching route wins; path match with wrong method is 405, no match is 404 JSON |
+| `websocket(&mut Router, pattern, fn(&String) -> String)` | text message in, reply text out |
+| `static_files(&mut Router, prefix, dir)` | GET text files under a prefix; `..` rejected (403) |
+| `param(&Request, name)`, `query_param(&Request, name)`, `header(&Request, name)` | `""` when absent; query values percent/`+` decoded |
+| `json_string(&Request, key)`, `json_int(&Request, key)` | fields of a JSON body |
+| `text/html/json(&String) -> Response`, `json_object(keys, values)`, `error_json(status, message)`, `not_found()`, `redirect(location)`, `response(status, content_type, body)` | `json` validates and 500s on invalid JSON |
+| `with_header(Response, name, value)`, `cors(Response)` | extra headers |
+| `serve(port, Router)`, `serve_n(port, Router, n)` | serve forever / exactly n connections |
+| `listen(port, Router) -> Result<Server, String>`, `server_port(&Server)`, `serve_server(Server)`, `serve_server_n(Server, n)` | bind first (port 0 = ephemeral), read the port, then serve |
+| `set_logger(&mut Router, fn(&String))` | replace the `[web] METHOD path status Nms` log sink |
+| `url_decode(text, plus_as_space)`, `websocket_accept_key(key)` | helpers, exposed for tests |
+
+Honest limits: the server is **sequential** — one connection at a
+time. Handler closures are move-only and cannot be cloned or
+shared between tasks, so the router cannot honestly be handed to
+per-connection tasks (socket handles alone could cross tasks);
+on the VM a blocking recv blocks the whole VM anyway. Accepted
+sockets time out after 10 s, except upgraded WebSocket
+connections, which own the server until they close. Responses
+carry `Connection: close` (no keep-alive/pipelining; HEAD is
+answered from the GET route with the body suppressed). No TLS,
+no chunked request bodies (501), no compression, no WebSocket
+subprotocols, binary messages (close 1003) or broadcast. Headers
+are capped at 64 KiB, bodies/messages at 1 MiB. Static files are
+UTF-8 text only, and symlinks inside the served directory are
+followed. In the browser `serve` returns the networking error.
+
 ## Known limitations (closures, bounds, generic vectors)
 
 - Closure parameter types must be annotated or inferable from the
@@ -285,7 +385,7 @@ bodies (JSON text is fine).
 
 ## crypto / base64 / datetime (v0.4.0)
 
-`std::crypto`: pure-NEXA SHA-256 (`sha256`, `sha256_bytes`) and HMAC-SHA-256 (`hmac_sha256`, `hmac_sha256_bytes`), `secure_equals`; FIPS 180-4 / RFC 4231 vectors in `examples/stdlib/crypto.nx`.
+`std::crypto`: pure-NEXA SHA-256 (`sha256`, `sha256_bytes`) and HMAC-SHA-256 (`hmac_sha256`, `hmac_sha256_bytes`), `secure_equals`; FIPS 180-4 / RFC 4231 vectors in `examples/stdlib/crypto.nx`. Also SHA-1 (`sha1`, `sha1_bytes`) solely for the WebSocket handshake — collision-broken, never for security.
 
 `std::base64`: RFC 4648 encode/decode (strict padding), hex encode/decode, UTF-8 byte helpers; `examples/stdlib/base64.nx`.
 

@@ -1,6 +1,10 @@
 // NEXA Studio example gallery.
 // Every program here runs on the current WASM engine (the Node smoke
-// test, studio/tests/wasm-smoke.mjs, executes all of them).
+// test, studio/tests/wasm-smoke.mjs, executes all of them), except
+// the `codeOnly: true` server examples at the end: a browser page
+// cannot listen on a socket, so those are read-and-run-locally code
+// (the smoke test checks they exist and skips executing them, and
+// the gallery badges them honestly).
 // Browser-friendly: none of them read stdin or command-line
 // arguments, so they run as-is in the WASM playground. The repo's
 // interactive originals live in examples/ (calculator.nx and
@@ -580,5 +584,138 @@ pub fn describe(r: &Rect) -> String {
 `,
       },
     ],
+  },
+  {
+    id: "web-app",
+    file: "web_app.nx",
+    codeOnly: true,
+    title: { en: "Web app server (local)", ar: "خادم ويب (محلي)" },
+    desc: {
+      en: "Code only in the browser: a server cannot listen here. Run locally with nexac, then open 127.0.0.1:8080.",
+      ar: "كود فقط بالمتصفح: الخادم ما يكدر يستمع هنا. شغّله محلياً بـ nexac وافتح 127.0.0.1:8080.",
+    },
+    code: `module main;
+
+// A web app with std::web: HTML page, JSON API, path parameter.
+//
+// This is a server program: it cannot run in the browser engine
+// (a web page cannot listen on a socket). Run it locally instead:
+//   nexac run web_app.nx
+// then open http://127.0.0.1:8080/ or curl the API:
+//   curl http://127.0.0.1:8080/api/hello
+//   curl http://127.0.0.1:8080/users/42
+// The full version (static files, WebSocket echo) is in
+// examples/web_app/ in the repository.
+
+use std::json;
+use std::web;
+
+fn main() -> i32 {
+    var router = web::router();
+    web::get(&mut router, &"/", |request| {
+        return web::html(&"<!DOCTYPE html><title>NEXA web app</title><h1>Hello from NEXA</h1><p>Try <a href=\"/api/hello\">/api/hello</a> or <a href=\"/users/42\">/users/42</a>.</p>");
+    });
+    web::get(&mut router, &"/api/hello", |request| {
+        return web::json(&"{\"message\":\"hello from NEXA\"}");
+    });
+    web::get(&mut router, &"/users/:id", |request| {
+        let id = web::param(request, &"id");
+        let body = f"{{\"id\":{json::quote(&id)}}}";
+        return web::json(&body);
+    });
+
+    print("web app: open http://127.0.0.1:8080/ in your browser");
+    var code: i32 = 0;
+    match web::serve(8080, router) {
+        Ok(_) => {}
+        Err(message) => {
+            // In the browser engine this is the honest stub error:
+            // TCP listening is not available there.
+            print(message);
+            code = 1;
+        }
+    }
+    return code;
+}
+`,
+  },
+  {
+    id: "gui-counter",
+    file: "gui_counter.nx",
+    codeOnly: true,
+    title: { en: "GUI counter (local)", ar: "عداد GUI (محلي)" },
+    desc: {
+      en: "Code only in the browser: std::gui serves its UI over HTTP from NEXA itself. Run locally with nexac run.",
+      ar: "كود فقط بالمتصفح: std::gui تقدّم واجهتها عبر HTTP من NEXA نفسها. شغّلها محلياً بـ nexac run.",
+    },
+    code: `module main;
+
+// std::gui counter: a localhost web UI served by NEXA itself.
+//
+// Run it, then open the printed URL in a browser:
+//   nexac run examples/gui_counter.nx
+//   nexac run examples/gui_counter.nx -- 9090   (choose the port)
+//   nexac build examples/gui_counter.nx && ./gui_counter
+//
+// The counter +/- buttons and the name input are synced into the
+// App before the handler runs; the handler only reacts to the
+// "add" and "clear" buttons and refreshes the status label. This
+// is a development UI in your browser, not native widgets — see
+// the honest limits at the top of std/gui.nx.
+
+use std::gui;
+use std::io;
+use std::strings;
+
+fn refresh(app: &mut gui::App) {
+    let count = gui::number(app, &"count");
+    gui::set_text(app, &"status", &f"Counter is {count}. Type a name and press Add.");
+}
+
+fn main() -> i32 {
+    var port: i64 = 8080;
+    if io::arg_count() > 0 {
+        match strings::parse_int(&io::arg(0)) {
+            Some(value) => {
+                port = value;
+            }
+            None => {
+                print("usage: gui_counter [port]");
+                return 2;
+            }
+        }
+    }
+
+    var app = gui::new(&"NEXA GUI counter");
+    gui::label(&mut app, &"status", &"Counter is 0. Type a name and press Add.");
+    gui::counter(&mut app, &"count", &"Count", 0);
+    gui::text_input(&mut app, &"name", &"Name", &"");
+    gui::button(&mut app, &"add", &"Add name to list");
+    gui::button(&mut app, &"clear", &"Clear list");
+    gui::list(&mut app, &"names", &"Names");
+
+    var code: i32 = 0;
+    match gui::serve(&mut app, port, |app, event| {
+        if event.id == "add" {
+            let name = strings::trim(&gui::value(app, &"name"));
+            if strings::len(&name) > 0 {
+                gui::add_item(app, &"names", &name);
+                gui::set_value(app, &"name", &"");
+            }
+        }
+        if event.id == "clear" {
+            gui::clear_list(app, &"names");
+        }
+        refresh(app);
+    }) {
+        Ok(_) => {}
+        Err(message) => {
+            print(message);
+            code = 1;
+        }
+    }
+    return code;
+}
+`,
   },
 ];

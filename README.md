@@ -80,7 +80,7 @@ ABI classification lands.
 
 ## Status
 
-NEXA **v0.6.0** (2026-12-27) is the current release; v0.1.0
+NEXA **v0.7.0** (2026-12-27) is the current release; v0.1.0
 (2026-12-26) was the first, with all ten milestones below
 implemented and tested, and v0.2.0 (2026-12-27) added native
 memory freeing, generics monomorphization and the Windows runtime
@@ -93,11 +93,11 @@ same error type), stored inclusive ranges that iterate correctly
 `std::http` client (HTTP/1.0, no TLS), and
 `strings::parse_float`/`bool_to_string`/`char_to_string`/
 `uint_to_string`. See `CHANGELOG.md` and
-[docs/release-notes-v0.3.0.md](docs/release-notes-v0.3.0.md). v0.4.0 adds closures with captures (`|x| x + 1`), generic `Vector<T>` with `T: Ord`/`T: Eq` bounds, `nexac lsp` + a VS Code extension (`editors/vscode/`), `std::crypto`/`std::base64`/`std::datetime`, and Studio 0.4.0 (terminal, find/replace, Arabic UI choice). See [docs/release-notes-v0.4.0.md](docs/release-notes-v0.4.0.md). v0.5.0 adds traits with static dispatch (`trait`/`impl Trait for Type`/`T: Area` bounds, no `dyn`), structured concurrency (`try_recv`/`recv_timeout`/`await_timeout`, task groups, `select2`), NPMX git/registry dependencies with `nexac add`, a VM debugger (`nexac debug`), native aggregate equality and `const String` fixes, and multi-file Studio projects in the browser. See [docs/release-notes-v0.5.0.md](docs/release-notes-v0.5.0.md).
+[docs/release-notes-v0.3.0.md](docs/release-notes-v0.3.0.md). v0.4.0 adds closures with captures (`|x| x + 1`), generic `Vector<T>` with `T: Ord`/`T: Eq` bounds, `nexac lsp` + a VS Code extension (`editors/vscode/`), `std::crypto`/`std::base64`/`std::datetime`, and Studio 0.4.0 (terminal, find/replace, Arabic UI choice). See [docs/release-notes-v0.4.0.md](docs/release-notes-v0.4.0.md). v0.5.0 adds traits with static dispatch (`trait`/`impl Trait for Type`/`T: Area` bounds, no `dyn`), structured concurrency (`try_recv`/`recv_timeout`/`await_timeout`, task groups, `select2`), NPMX git/registry dependencies with `nexac add`, a VM debugger (`nexac debug`), native aggregate equality and `const String` fixes, and multi-file Studio projects in the browser. See [docs/release-notes-v0.5.0.md](docs/release-notes-v0.5.0.md). v0.6.0 is an audit/fix release (LSP/NPMX/debugger hardening) with `std::regex`/`csv`/`xml`. v0.7.0 adds the `std::web` server framework (routing, JSON, static files, WebSocket), UDP/DNS networking, `std::gui` localhost UI, `nexac new --template cli|web|android|desktop|apple` app templates (docs/targets.md), and enforced `cpu: N instructions` VM budgets. See [docs/release-notes-v0.7.0.md](docs/release-notes-v0.7.0.md).
 It is still a young language, and nothing is advertised before it
 works and is tested.
 
-### Known limitations (v0.6.0)
+### Known limitations (v0.7.0)
 
 - Native memory is freed at scope exit/drop (strings, vectors,
   nested aggregates, queued channel elements, un-awaited task
@@ -125,8 +125,11 @@ works and is tested.
   exact).
 - Aggregate equality is structural on both targets; aggregates
   containing closures or opaque types are still `NX0501` natively.
-- `cpu` resource contracts are declared-only (validated, not
-  pinned/enforced); `timeout` and `memory` are enforced.
+- `cpu: N instructions` budgets are enforced per task on the VM;
+  `cpu: N cores` and native cpu are declared-only. `timeout` and
+  `memory` are enforced. The web/gui servers are sequential
+  (one connection at a time) with no TLS; Apple app templates are
+  unverified (need macOS/Xcode).
 - NPMX resolves path, git, and local-index registry dependencies
   (`nexac add`); there is no hosted public registry, the index is a
   local TOML file, and one version per package name is resolved

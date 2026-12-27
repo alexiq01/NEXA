@@ -2053,6 +2053,159 @@ fn http_get_loopback_vm_and_native() {
     }
 }
 
+// ---------------------------------------------------------------------
+// std::gui (localhost web UI served by NEXA itself)
+// ---------------------------------------------------------------------
+
+fn gui_source(port: u16) -> String {
+    format!(
+        r#"
+module main;
+use std::gui;
+use std::strings;
+
+fn main() -> i32 {{
+    var app = gui::new(&"Counter");
+    gui::label(&mut app, &"status", &"ready");
+    gui::counter(&mut app, &"count", &"Count", 0);
+    gui::text_input(&mut app, &"name", &"Name", &"");
+    gui::button(&mut app, &"add", &"Add");
+    gui::list(&mut app, &"names", &"Names");
+    match gui::serve_n(&mut app, {port}, 2, |app, event| {{
+        if event.id == "add" {{
+            let name = strings::trim(&gui::value(app, &"name"));
+            if strings::len(&name) > 0 {{
+                gui::add_item(app, &"names", &name);
+                gui::set_value(app, &"name", &"");
+            }}
+        }}
+        let n = gui::number(app, &"count");
+        gui::set_text(app, &"status", &f"count={{n}}");
+    }}) {{
+        Ok(_) => print("served"),
+        Err(message) => print(message),
+    }}
+    print(gui::number(&app, &"count"));
+    print(gui::value(&app, &"names"));
+    return 0;
+}}
+"#
+    )
+}
+
+/// One raw HTTP request to the gui server, retrying the connect
+/// until the NEXA program is listening. Returns the whole response.
+fn gui_request(port: u16, request: &str) -> String {
+    let mut client = None;
+    for _ in 0..1200 {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => {
+                client = Some(stream);
+                break;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let mut client = client.expect("connect to gui server");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("read timeout");
+    client.write_all(request.as_bytes()).expect("send request");
+    let mut response = String::new();
+    client
+        .read_to_string(&mut response)
+        .expect("read gui response");
+    response
+}
+
+fn gui_post_event(port: u16, body: &str) -> String {
+    gui_request(
+        port,
+        &format!(
+            "POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ),
+    )
+}
+
+/// Drive one gui server through page, state and two events; the
+/// second event ends `serve_n`, so the program then prints and
+/// exits. Returns the responses for assertion by the caller.
+fn gui_drive(port: u16) -> (String, String, String, String) {
+    let page = gui_request(
+        port,
+        "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    let state = gui_request(
+        port,
+        "GET /state HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    let inc = gui_post_event(port, r#"{"id":"count","value":"inc","inputs":{}}"#);
+    let add = gui_post_event(
+        port,
+        r#"{"id":"add","value":"","inputs":{"name":"Yassin"}}"#,
+    );
+    (page, state, inc, add)
+}
+
+fn gui_assert_responses(page: &str, state: &str, inc: &str, add: &str) {
+    assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
+    assert!(page.contains("text/html"), "{page}");
+    assert!(page.contains("fetch('/event'"), "{page}");
+    assert!(
+        state.contains(r#""kind":"counter","id":"count""#),
+        "{state}"
+    );
+    assert!(state.contains(r#""number":0"#), "{state}");
+    assert!(inc.contains(r#""number":1"#), "{inc}");
+    assert!(inc.contains(r#""text":"count=1""#), "{inc}");
+    assert!(add.contains(r#""kind":"list","id":"names""#), "{add}");
+    assert!(add.contains(r#""value":"Yassin""#), "{add}");
+}
+
+#[test]
+fn gui_counter_loopback_vm() {
+    let probe = TcpListener::bind("127.0.0.1:0").expect("probe bind");
+    let port = probe.local_addr().expect("probe addr").port();
+    drop(probe);
+    let source = gui_source(port);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(run_vm(&source));
+    });
+    let (page, state, inc, add) = gui_drive(port);
+    gui_assert_responses(&page, &state, &inc, &add);
+    let stdout = receiver
+        .recv_timeout(Duration::from_secs(20))
+        .expect("VM gui timed out");
+    assert!(stdout.contains("served\n1\nYassin\n"), "{stdout}");
+}
+
+#[test]
+fn gui_counter_loopback_native() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        eprintln!("skipping native gui: clang unavailable");
+        return;
+    }
+    let probe = TcpListener::bind("127.0.0.1:0").expect("probe bind");
+    let port = probe.local_addr().expect("probe addr").port();
+    drop(probe);
+    let source = gui_source(port);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(run_native(&source, &[], ""));
+    });
+    let (page, state, inc, add) = gui_drive(port);
+    gui_assert_responses(&page, &state, &inc, &add);
+    let (stdout, stderr, code) = receiver
+        .recv_timeout(Duration::from_secs(30))
+        .expect("native gui timed out")
+        .expect("clang checked above");
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("served\n1\nYassin\n"), "{stdout}");
+}
+
 #[test]
 fn differential_closures_basic() {
     let source = r#"
@@ -2725,4 +2878,493 @@ fn main() -> i32 {
         let run = Command::new(&exe).output().expect("run native program");
         assert_eq!(String::from_utf8_lossy(&run.stdout), "4\n9\n");
     }
+}
+
+// ---------------------------------------------------------------------
+// v0.7.0 workstream A: socket timeouts, binary TCP, UDP, DNS,
+// std::web (HTTP routing/static/JSON) and WebSocket echo, SHA-1.
+// ---------------------------------------------------------------------
+
+#[test]
+fn differential_sha1_vectors_and_websocket_accept_key() {
+    // FIPS 180-4 examples plus the RFC 6455 handshake example.
+    let source = r#"
+module main;
+use std::crypto;
+use std::web;
+
+fn main() -> i32 {
+    print(crypto::sha1(&"abc"));
+    print(crypto::sha1(&""));
+    print(crypto::sha1(&"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"));
+    print(web::websocket_accept_key(&"dGhlIHNhbXBsZSBub25jZQ=="));
+    return 0;
+}
+"#;
+    assert_differential(
+        source,
+        "a9993e364706816aba3e25717850c26c9cd0d89d\n\
+         da39a3ee5e6b4b0d3255bfef95601890afd80709\n\
+         84983e441c3bd26ebaae4aa1f95129e5e54670f1\n\
+         s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\n",
+    );
+}
+
+#[test]
+fn dns_lookup_loopback_vm_and_native() {
+    let source = r#"
+module main;
+use std::collections;
+use std::networking;
+
+fn main() -> i32 {
+    match networking::dns_lookup(&"127.0.0.1") {
+        Ok(addresses) => {
+            print(collections::len_str(&addresses));
+            print(&addresses[0]);
+        }
+        Err(_) => print("err"),
+    }
+    match networking::dns_lookup(&"localhost") {
+        Ok(addresses) => print(collections::len_str(&addresses) > 0),
+        Err(_) => print("err"),
+    }
+    return 0;
+}
+"#;
+    assert_differential(source, "1\n127.0.0.1\ntrue\n");
+}
+
+/// True when this host allows UDP loopback datagrams. Some
+/// sandboxes block UDP outright (EPERM on sendto, reproduced with
+/// Python); the UDP test skips there instead of failing, the same
+/// way native tests skip without clang.
+fn udp_loopback_works() -> bool {
+    let Ok(socket) = std::net::UdpSocket::bind("127.0.0.1:0") else {
+        return false;
+    };
+    let Ok(addr) = socket.local_addr() else {
+        return false;
+    };
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .is_ok()
+        && socket.send_to(b"probe", addr).is_ok()
+        && socket.recv_from(&mut [0_u8; 8]).is_ok()
+}
+
+#[test]
+fn udp_loopback_vm_and_native() {
+    if !udp_loopback_works() {
+        eprintln!("skipping UDP loopback: host blocks UDP datagrams");
+        return;
+    }
+    // One NEXA program binds an ephemeral UDP socket and exchanges
+    // a binary datagram with itself.
+    let source = r#"
+module main;
+use std::collections;
+use std::networking;
+
+fn main() -> i32 {
+    let socket = match networking::udp_bind(0) {
+        Ok(socket) => socket,
+        Err(message) => { print(message); return 1; }
+    };
+    let port = networking::udp_local_port(&socket);
+    print(port > 0);
+    match networking::udp_set_timeout(&socket, 5000) {
+        Ok(_) => print("timeout-set"),
+        Err(_) => print("timeout-err"),
+    }
+    var payload: Vector<i64> = [0, 1, 255, 104, 105];
+    match networking::udp_send_to(&socket, &"127.0.0.1", port, &payload) {
+        Ok(_) => print("sent"),
+        Err(_) => print("send-err"),
+    }
+    match networking::udp_recv_from(&socket, 64) {
+        Ok(datagram) => {
+            print(datagram.peer == f"127.0.0.1:{port}");
+            print(collections::len_i64(&datagram.bytes));
+            print(datagram.bytes[0]);
+            print(datagram.bytes[2]);
+            print(datagram.bytes[4]);
+        }
+        Err(_) => print("recv-err"),
+    }
+    print(networking::udp_close(&socket));
+    print(networking::udp_close(&socket));
+    return 0;
+}
+"#;
+    assert_differential(
+        source,
+        "true\ntimeout-set\nsent\ntrue\n5\n0\n255\n105\ntrue\nfalse\n",
+    );
+}
+
+#[test]
+fn tcp_bytes_and_timeout_vm_and_native() {
+    // Rust peer: read 3 binary bytes, reply 3 binary bytes, then
+    // hold the connection open so the client's second recv must
+    // hit its 300 ms timeout instead of blocking forever.
+    fn peer() -> (u16, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind peer");
+        let port = listener.local_addr().expect("peer addr").port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept peer");
+            let mut received = [0_u8; 3];
+            stream.read_exact(&mut received).expect("read bytes");
+            stream.write_all(&[0, 1, 2]).expect("write bytes");
+            std::thread::sleep(Duration::from_millis(1500));
+            received.to_vec()
+        });
+        (port, handle)
+    }
+    fn client_source(port: u16) -> String {
+        format!(
+            r#"
+module main;
+use std::collections;
+use std::networking;
+
+fn main() -> i32 {{
+    let stream = match networking::connect(&"127.0.0.1", {port}) {{
+        Ok(stream) => stream,
+        Err(message) => {{ print(message); return 1; }}
+    }};
+    match networking::set_timeout(&stream, 300) {{
+        Ok(_) => print("timeout-set"),
+        Err(_) => print("timeout-err"),
+    }}
+    var payload: Vector<i64> = [0, 255, 65];
+    match networking::send_bytes(&stream, &payload) {{
+        Ok(_) => print("sent"),
+        Err(_) => print("send-err"),
+    }}
+    match networking::recv_bytes(&stream, 64) {{
+        Ok(bytes) => {{
+            print(collections::len_i64(&bytes));
+            print(bytes[0]);
+            print(bytes[2]);
+        }}
+        Err(_) => print("recv-err"),
+    }}
+    match networking::recv_bytes(&stream, 64) {{
+        Ok(_) => print("no-timeout"),
+        Err(_) => print("timed-out"),
+    }}
+    var bad: Vector<i64> = [256];
+    match networking::send_bytes(&stream, &bad) {{
+        Ok(_) => print("bad-sent"),
+        Err(_) => print("bad-rejected"),
+    }}
+    networking::close(&stream);
+    return 0;
+}}
+"#
+        )
+    }
+    let expected = "timeout-set\nsent\n3\n0\n2\ntimed-out\nbad-rejected\n";
+    let (port, server) = peer();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let source = client_source(port);
+    std::thread::spawn(move || {
+        let _ = sender.send(run_vm(&source));
+    });
+    let stdout = receiver
+        .recv_timeout(Duration::from_secs(15))
+        .expect("VM tcp bytes timed out");
+    assert_eq!(server.join().expect("peer"), vec![0, 255, 65]);
+    assert_eq!(stdout, expected);
+
+    let (port, server) = peer();
+    if let Some((stdout, stderr, code)) = run_native(&client_source(port), &[], "") {
+        assert_eq!(server.join().expect("peer"), vec![0, 255, 65]);
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stdout, expected);
+    } else {
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        let _ = server.join();
+    }
+}
+
+/// Pick a currently-free TCP port (released before the server binds;
+/// the same approach as `networking_listen_accept_vm`).
+fn free_port() -> u16 {
+    let probe = TcpListener::bind("127.0.0.1:0").expect("probe bind");
+    let port = probe.local_addr().expect("probe addr").port();
+    drop(probe);
+    port
+}
+
+/// Send one raw HTTP request, retrying while the server is still
+/// starting (connection refused). Returns the whole response.
+fn http_request(port: u16, request: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(mut stream) => {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .expect("read timeout");
+                stream.write_all(request.as_bytes()).expect("send request");
+                let mut response = String::new();
+                stream.read_to_string(&mut response).expect("read response");
+                return response;
+            }
+            Err(error) => {
+                assert!(Instant::now() < deadline, "server never listened: {error}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn web_server_source(port: u16, static_dir: &str, requests: i64) -> String {
+    format!(
+        r#"
+module main;
+use std::web;
+
+fn main() -> i32 {{
+    var router = web::router();
+    router.log = false;
+    web::get(&mut router, &"/users/:id", |req| {{
+        let id = web::param(req, &"id");
+        let q = web::query_param(req, &"q");
+        return web::text(&f"user {{id}} q={{q}}");
+    }});
+    web::post(&mut router, &"/echo", |req| web::json(&req.body));
+    web::static_files(&mut router, &"/static", &"{static_dir}");
+    web::websocket(&mut router, &"/ws", |message| f"echo: {{message}}");
+    match web::serve_n({port}, router, {requests}) {{
+        Ok(_) => {{ print("served"); 0 }}
+        Err(message) => {{ print(message); 1 }}
+    }}
+}}
+"#
+    )
+}
+
+fn exercise_web_server(port: u16) {
+    let response = http_request(
+        port,
+        "GET /users/7?q=hi+there HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.ends_with("user 7 q=hi there"), "{response}");
+
+    let response = http_request(
+        port,
+        "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"a\":1}",
+    );
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(
+        response.contains("Content-Type: application/json\r\n"),
+        "{response}"
+    );
+    assert!(response.ends_with("{\"a\":1}"), "{response}");
+
+    let response = http_request(port, "GET /static/hello.txt HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.ends_with("static-hello\n"), "{response}");
+
+    let response = http_request(
+        port,
+        "GET /static/%2e%2e/secret.txt HTTP/1.1\r\nHost: x\r\n\r\n",
+    );
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+    let response = http_request(port, "DELETE /echo HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(response.starts_with("HTTP/1.1 405"), "{response}");
+
+    let response = http_request(port, "GET /nope HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    assert!(
+        response.ends_with("{\"error\":\"not found\"}"),
+        "{response}"
+    );
+}
+
+#[test]
+fn web_server_routing_static_json_vm_and_native() {
+    let dir = temp_dir("web-static");
+    std::fs::write(dir.join("hello.txt"), "static-hello\n").expect("write static file");
+    let static_dir = escape_path_for_nexa_string(&dir);
+
+    // VM: serve exactly the six requests exercise_web_server makes.
+    let port = free_port();
+    let source = web_server_source(port, &static_dir, 6);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(run_vm(&source));
+    });
+    exercise_web_server(port);
+    let stdout = receiver
+        .recv_timeout(Duration::from_secs(90))
+        .expect("VM web server timed out");
+    assert_eq!(stdout, "served\n");
+
+    // Native: compile, spawn, exercise, wait for clean exit.
+    if Command::new("clang").arg("--version").output().is_err() {
+        eprintln!("skipping native web server: clang unavailable");
+        return;
+    }
+    let port = free_port();
+    let source = web_server_source(port, &static_dir, 6);
+    let loaded = load(&source);
+    let exe = dir.join(if cfg!(windows) { "web.exe" } else { "web" });
+    let options = CompileOptions {
+        output: exe.clone(),
+        ..CompileOptions::default()
+    };
+    nexa_driver::compile_native(&loaded, &options)
+        .unwrap_or_else(|error| panic!("{error:?}\n{}", diagnostics_text(&loaded)));
+    let mut child = Command::new(&exe)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn native web server");
+    exercise_web_server(port);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait native web server") {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "native web server timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "native web server exit: {status}");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn websocket_echo_vm_and_native() {
+    // Raw RFC 6455 client: handshake with the RFC example key,
+    // one masked text frame, expect the echo frame, then close.
+    fn exercise(port: u16) {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut stream = loop {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(stream) => break stream,
+                Err(error) => {
+                    assert!(Instant::now() < deadline, "server never listened: {error}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        stream
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+                  Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .expect("send handshake");
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).expect("read handshake");
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        assert!(
+            head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+            "{head}"
+        );
+        // Masked text frame "hello" with mask 01 02 03 04.
+        let payload = b"hello";
+        let mask = [1_u8, 2, 3, 4];
+        let mut frame = vec![
+            0x81,
+            0x80 | u8::try_from(payload.len()).expect("short payload"),
+        ];
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        stream.write_all(&frame).expect("send frame");
+        let mut reply_head = [0_u8; 2];
+        stream.read_exact(&mut reply_head).expect("read reply head");
+        assert_eq!(reply_head[0], 0x81, "text frame, FIN set");
+        let length = usize::from(reply_head[1] & 0x7f);
+        let mut reply = vec![0_u8; length];
+        stream.read_exact(&mut reply).expect("read reply");
+        assert_eq!(reply, b"echo: hello");
+        // Masked close frame (code 1000); expect a close echo.
+        let close_payload = [0x03_u8, 0xe8];
+        let mut frame = vec![0x88, 0x82];
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            close_payload
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ mask[i % 4]),
+        );
+        stream.write_all(&frame).expect("send close");
+        let mut close_head = [0_u8; 2];
+        stream.read_exact(&mut close_head).expect("read close");
+        assert_eq!(close_head[0], 0x88, "close frame echo");
+        let mut close_body = vec![0_u8; usize::from(close_head[1] & 0x7f)];
+        stream.read_exact(&mut close_body).expect("read close body");
+        assert_eq!(close_body, close_payload);
+    }
+
+    let dir = temp_dir("ws-static");
+    let static_dir = escape_path_for_nexa_string(&dir);
+    let port = free_port();
+    let source = web_server_source(port, &static_dir, 1);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(run_vm(&source));
+    });
+    exercise(port);
+    let stdout = receiver
+        .recv_timeout(Duration::from_secs(90))
+        .expect("VM websocket timed out");
+    assert_eq!(stdout, "served\n");
+
+    if Command::new("clang").arg("--version").output().is_err() {
+        eprintln!("skipping native websocket: clang unavailable");
+        return;
+    }
+    let port = free_port();
+    let source = web_server_source(port, &static_dir, 1);
+    let loaded = load(&source);
+    let exe = dir.join(if cfg!(windows) { "ws.exe" } else { "ws" });
+    let options = CompileOptions {
+        output: exe.clone(),
+        ..CompileOptions::default()
+    };
+    nexa_driver::compile_native(&loaded, &options)
+        .unwrap_or_else(|error| panic!("{error:?}\n{}", diagnostics_text(&loaded)));
+    let mut child = Command::new(&exe)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn native websocket server");
+    exercise(port);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait native websocket") {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "native websocket timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "native websocket exit: {status}");
+}
+
+#[test]
+fn web_app_example_typechecks() {
+    let source = include_str!("../../../examples/web_app/main.nx");
+    let loaded = load(source);
+    let result = nexa_driver::check(&loaded);
+    assert!(
+        !result.has_errors(),
+        "web_app example diagnostics:\n{}",
+        diagnostics_text(&loaded)
+    );
 }

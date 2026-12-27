@@ -223,6 +223,53 @@ fn resource_contract_within_limits_runs_and_reports() {
 }
 
 #[test]
+fn resource_cpu_instruction_budget_nx0701() {
+    // Main alone burns through a tiny per-task budget.
+    let err = run_err(
+        "module main;\n\
+         resource system { cpu: 1000 instructions; }\n\
+         fn main() -> i32 { var i: i64 = 0; while true { i += 1; } return 0; }",
+    );
+    assert!(err.contains("NX0701"), "{err}");
+    assert!(err.contains("cpu instruction budget 1000"), "{err}");
+}
+
+#[test]
+fn resource_cpu_instruction_budget_is_per_task() {
+    // The budget is per task, not global: main stays far under it,
+    // the spawned task exceeds it, and the failure surfaces at the
+    // await point as NX0702 carrying the NX0701 budget message.
+    let err = run_err(
+        "module main;\n\
+         resource system { cpu: 2 cores; cpu: 5000 instructions; }\n\
+         task fn spin() -> i64 { var i: i64 = 0; while true { i += 1; } return i; }\n\
+         fn main() -> i32 { let h = spawn spin(); print(await h); return 0; }",
+    );
+    assert!(err.contains("NX0702"), "{err}");
+    assert!(err.contains("cpu instruction budget 5000"), "{err}");
+}
+
+#[test]
+fn resource_cpu_instruction_budget_within_limit_reports_enforced() {
+    let file = SourceFile::new(
+        "test.nx",
+        "module main;\n\
+         resource system { cpu: 2 cores; cpu: 1000000 instructions; }\n\
+         fn main() -> i32 { print(300); return 0; }",
+    );
+    let output = run_source(&file, VmConfig::default()).expect("run");
+    assert_eq!(output.stdout, "300\n");
+    assert_eq!(output.resources.declared.cpu_cores, Some(2));
+    assert_eq!(output.resources.declared.cpu_instructions, Some(1_000_000));
+    let report = output.resources.enforcement.join("\n");
+    assert!(report.contains("cpu: declared 2"), "{report}");
+    assert!(
+        report.contains("cpu: enforced (per-task instruction budget"),
+        "{report}"
+    );
+}
+
+#[test]
 fn channel_type_errors_are_semantic() {
     let err = run_err(
         "module main;\n\
