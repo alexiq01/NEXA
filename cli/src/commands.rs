@@ -197,7 +197,7 @@ Run the program on the VM under the debugger. Pauses before the
 first instruction; commands on stdin: break <line> (or
 break <file>:<line>), run/continue, step (into calls), next (over
 calls), locals/inspect, print <var>, list, where, breakpoints,
-delete <line>, help, quit. Program output appears as it is
+delete <line> (or <file>:<line>), help, quit. Program output appears as it is
 produced, at pauses and at exit. Stdin belongs to the debugger,
 so the program's read_line sees EOF; arguments after -- go to the
 program. See docs/debugger.md for the protocol and limits.
@@ -229,6 +229,42 @@ Print the nexac version (also --version / -V).
         }
         _ => return None,
     })
+}
+
+const COMMANDS: &[&str] = &[
+    "init", "check", "build", "run", "compile", "test", "fmt", "bench", "doc", "add", "update",
+    "tree", "target", "lsp", "debug", "version", "help",
+];
+
+/// Closest candidate within edit distance 2 (or a prefix of one),
+/// for "did you mean" hints on mistyped commands/options.
+fn did_you_mean<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    let mut best: Option<(&str, usize)> = None;
+    for candidate in candidates {
+        let distance = edit_distance(input, candidate);
+        let close = distance <= 2
+            || (input.len() >= 2 && (candidate.starts_with(input) || input.starts_with(candidate)));
+        if close && best.map_or(true, |(_, best_distance)| distance < best_distance) {
+            best = Some((candidate, distance));
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0; b.len() + 1];
+    for i in 1..=a.len() {
+        current[0] = i;
+        for j in 1..=b.len() {
+            let substitution = previous[j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            current[j] = substitution.min(previous[j] + 1).min(current[j - 1] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()]
 }
 
 /// Run `nexac` with arguments excluding the program name.
@@ -282,7 +318,11 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         other => {
-            eprintln!("error: unknown command `{other}`\n");
+            eprintln!("error: unknown command `{other}`");
+            if let Some(suggestion) = did_you_mean(other, COMMANDS) {
+                eprintln!("help: did you mean `nexac {suggestion}`?");
+            }
+            eprintln!();
             eprint!("{TOP_HELP}");
             2
         }
@@ -332,7 +372,9 @@ fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             break;
         }
         let (flag, inline_value) = match arg.split_once('=') {
-            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
+            Some((flag, value)) if flag.starts_with('-') && flag.len() > 1 => {
+                (flag, Some(value.to_owned()))
+            }
             _ => (arg.as_str(), None),
         };
         let mut take_value = |opts_name: &str| -> Result<String, String> {
@@ -377,7 +419,12 @@ fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
                 }
                 opts.runs = Some(runs);
             }
-            "--check" if allowed.contains(&"check") => opts.check = true,
+            "--check" if allowed.contains(&"check") => {
+                if inline_value.is_some() {
+                    return Err("--check takes no value (write `nexac fmt --check`)".to_owned());
+                }
+                opts.check = true;
+            }
             "--path" if allowed.contains(&"path") => {
                 opts.path = Some(PathBuf::from(take_value("--path")?));
             }
@@ -385,7 +432,30 @@ fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
                 opts.index = Some(take_value("--index")?);
             }
             _ if flag.starts_with('-') && flag != "-" => {
-                return Err(format!("unknown option `{flag}`"));
+                let spellings: Vec<&str> = allowed
+                    .iter()
+                    .map(|name| match *name {
+                        "target" => "--target",
+                        "output" => "--output",
+                        "emit" => "--emit",
+                        "runs" => "--runs",
+                        "check" => "--check",
+                        "path" => "--path",
+                        "index" => "--index",
+                        _ => "--help",
+                    })
+                    .chain(["--help"])
+                    .collect();
+                return Err(match did_you_mean(flag, &spellings) {
+                    Some(suggestion) => {
+                        format!("unknown option `{flag}` (did you mean `{suggestion}`?)")
+                    }
+                    None if spellings.len() > 1 => format!(
+                        "unknown option `{flag}` (supported: {})",
+                        spellings.join(", ")
+                    ),
+                    None => format!("unknown option `{flag}`"),
+                });
             }
             _ => opts.positional.push(arg.clone()),
         }
@@ -2004,7 +2074,8 @@ native
 both
     Enums, Option/Result and `?`, the full stdlib (std::core,
     strings, collections, io, filesystem, math, time, concurrency,
-    networking, json, http), multi-module programs, ownership
+    networking, json, http, crypto, datetime, base64, regex, csv,
+    xml), multi-module programs, ownership
     checking. f-string interpolation and match guards run on both.
     Generics are monomorphized per concrete instantiation on both
     targets; stdlib comparisons/Vector helpers use concrete types
@@ -2019,7 +2090,13 @@ both
 fn cmd_lsp(args: &[String]) -> i32 {
     for arg in args {
         if arg != "--stdio" {
-            return usage_error("lsp", &format!("unknown option `{arg}`"));
+            let message = match did_you_mean(arg, &["--stdio", "--help"]) {
+                Some(suggestion) => {
+                    format!("unknown option `{arg}` (did you mean `{suggestion}`?)")
+                }
+                None => format!("unknown option `{arg}` (supported: --stdio)"),
+            };
+            return usage_error("lsp", &message);
         }
     }
     crate::lsp::run_stdio()

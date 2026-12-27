@@ -1,0 +1,26 @@
+module main;
+
+use std::xml;
+
+fn main() -> i32 {
+    let doc = "<note lang=\"en\"><to>Ada &amp; Bob</to><body>5 &lt; 6</body></note>";
+    print(xml::is_valid(&doc));
+    match xml::attr_of(&doc, &"note", &"lang") {
+        Some(value) => print(value),
+        None => print("no lang"),
+    }
+    match xml::text_of(&doc, &"to") {
+        Some(value) => print(value),
+        None => print("no to"),
+    }
+    match xml::text_of(&doc, &"body") {
+        Some(value) => print(value),
+        None => print("no body"),
+    }
+    print(xml::escape_text(&"a < b & c > d"));
+    match xml::unescape(&"&#65;&#x42; &quot;q&quot;") {
+        Ok(value) => print(value),
+        Err(message) => print(message),
+    }
+    return 0;
+}

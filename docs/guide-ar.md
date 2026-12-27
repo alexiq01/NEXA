@@ -463,3 +463,8 @@ fn main() -> i32 {
 - التنصيب بالتفصيل: [install.md](install.md)
 - مواصفة اللغة: [../specs/language-spec-v1.md](../specs/language-spec-v1.md)
 - أمثلة: `examples/` (stdlib، runtime، ffi، وحاسبة/لعبة/عدّاد كلمات)
+
+## جديد بـ0.6.0: مكتبات وإصلاحات
+
+- `std::regex` تعبيرات نمطية، `std::csv`، `std::xml` — أمثلة بـ`examples/stdlib/`.
+- إصلاحات أمان LSP/NPMX/debugger وتشخيص variant غامض بالـStudio.

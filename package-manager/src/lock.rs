@@ -122,6 +122,11 @@ impl Lockfile {
         let mut lock = Lockfile::default();
         let mut current: Option<LockedPackage> = None;
         let mut seen_version = false;
+        // Keys seen in the current [[package]] block, tracked
+        // separately from the values so `name = ""` followed by
+        // `name = "x"` (or `dependencies = []` twice) is still a
+        // duplicate instead of silently overwriting.
+        let mut seen_keys: Vec<String> = Vec::new();
         for (index, raw_line) in text.lines().enumerate() {
             let line_no = index + 1;
             let line = strip_comment(raw_line).trim();
@@ -132,6 +137,7 @@ impl Lockfile {
                 if let Some(package) = current.take() {
                     push_locked(&mut lock, package, line_no)?;
                 }
+                seen_keys.clear();
                 current = Some(LockedPackage {
                     name: String::new(),
                     version: String::new(),
@@ -163,6 +169,9 @@ impl Lockfile {
                             format!("lockfile version `{value}` is not a number"),
                         )
                     })?;
+                    if seen_version {
+                        return Err(invalid(line_no, "duplicate `version` header"));
+                    }
                     if version != LOCK_VERSION {
                         return Err(invalid(
                             line_no,
@@ -175,15 +184,16 @@ impl Lockfile {
                     seen_version = true;
                 }
                 Some(package) => {
+                    if seen_keys.iter().any(|seen| seen == key) {
+                        return Err(invalid(line_no, format!("duplicate key `{key}`")));
+                    }
+                    seen_keys.push(key.to_owned());
                     let slot = match key {
                         "name" => &mut package.name,
                         "version" => &mut package.version,
                         "source" => &mut package.source,
                         "checksum" => &mut package.checksum,
                         "dependencies" => {
-                            if !package.dependencies.is_empty() {
-                                return Err(invalid(line_no, "duplicate `dependencies` key"));
-                            }
                             package.dependencies = parse_string_array(value, line_no)
                                 .map_err(|e| invalid(line_no, e.message))?;
                             continue;
@@ -195,9 +205,6 @@ impl Lockfile {
                             ));
                         }
                     };
-                    if !slot.is_empty() {
-                        return Err(invalid(line_no, format!("duplicate key `{key}`")));
-                    }
                     *slot =
                         parse_string(value, line_no).map_err(|e| invalid(line_no, e.message))?;
                 }
@@ -394,7 +401,9 @@ pub fn ensure_lock(root_dir: &Path, resolution: &Resolution) -> Result<LockOutco
 pub fn update_lock(root_dir: &Path, resolution: &Resolution) -> Result<bool, PackageError> {
     let lock_path = root_dir.join("nexa.lock");
     if resolution.packages.is_empty() {
-        if lock_path.is_file() {
+        // symlink_metadata, not is_file: a dangling nexa.lock
+        // symlink is still a lockfile to remove.
+        if lock_path.symlink_metadata().is_ok() {
             std::fs::remove_file(&lock_path).map_err(|e| {
                 PackageError::new(
                     "NX0901",
@@ -410,7 +419,44 @@ pub fn update_lock(root_dir: &Path, resolution: &Resolution) -> Result<bool, Pac
 
 fn write_lock(lock_path: &Path, resolution: &Resolution) -> Result<(), PackageError> {
     let text = Lockfile::from_resolution(resolution).render();
-    std::fs::write(lock_path, text).map_err(|e| {
+    // Write beside the target and rename over it. Renaming replaces
+    // the directory entry itself, so a `nexa.lock` symlink planted
+    // in a cloned project cannot redirect the write onto an
+    // arbitrary file (a plain `fs::write` would follow it), and a
+    // crash mid-write never leaves a truncated lockfile.
+    let dir = lock_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut attempt = 0_u32;
+    let tmp_path = loop {
+        let candidate = dir.join(format!(".nexa.lock.tmp-{}-{attempt}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                if let Err(e) = file.write_all(text.as_bytes()) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(PackageError::new(
+                        "NX0901",
+                        format!("cannot write {}: {e}", lock_path.display()),
+                    ));
+                }
+                break candidate;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                attempt += 1;
+            }
+            Err(e) => {
+                return Err(PackageError::new(
+                    "NX0901",
+                    format!("cannot write {}: {e}", lock_path.display()),
+                ));
+            }
+        }
+    };
+    std::fs::rename(&tmp_path, lock_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
         PackageError::new(
             "NX0901",
             format!("cannot write {}: {e}", lock_path.display()),
@@ -429,14 +475,32 @@ pub fn package_checksum(package_dir: &Path) -> Result<String, PackageError> {
         vec![("nexa.toml".to_owned(), package_dir.join("nexa.toml"))];
     let src_dir = package_dir.join("src");
     let mut sources = Vec::new();
+    // A symlinked src/ would hash (and the compiler would load)
+    // sources from outside the package tree; reject it rather than
+    // let the checksum describe a different tree than the package.
+    if src_dir
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err(PackageError::new(
+            "NX0901",
+            format!(
+                "package at {} has a symlinked src/ directory;                  symlinks are not allowed in package sources",
+                package_dir.display()
+            ),
+        ));
+    }
     if src_dir.is_dir() {
-        collect_nx(&src_dir, &src_dir, &mut sources);
+        collect_nx(&src_dir, &src_dir, &mut sources)?;
         sources = sources
             .into_iter()
             .map(|(relative, path)| (format!("src/{relative}"), path))
             .collect();
     } else {
         // Fallback layout: lib.nx and submodules at the package root.
+        // These files are hashed by content (a symlinked file's
+        // target content is what the compiler loads, and it is in
+        // the hash), unlike src/ entries below.
         if let Ok(entries) = std::fs::read_dir(package_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -484,30 +548,68 @@ fn normalize_line_endings(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(out)
 }
 
-fn collect_nx(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
-    collect_nx_depth(dir, base, out, 0);
+/// Collect `.nx` files under `dir` for the checksum.
+///
+/// Symlinks are an error, not silently skipped: the compiler loads
+/// through a symlinked `src/lib.nx` or `src/sub/` directory, so
+/// skipping them would let the checksum (and any checksum pin)
+/// describe sources other than the ones that actually compile.
+/// Depth and unreadable directories are errors for the same reason:
+/// a file the walk cannot see must not be missing from the hash.
+fn collect_nx(
+    dir: &Path,
+    base: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), PackageError> {
+    collect_nx_depth(dir, base, out, 0)
 }
 
-fn collect_nx_depth(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>, depth: usize) {
-    // Symlinks are not followed: a symlinked directory cycle inside a
-    // package must not hang checksum computation, and hashed content
-    // must live inside the package tree. Depth is capped as well.
+fn collect_nx_depth(
+    dir: &Path,
+    base: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+    depth: usize,
+) -> Result<(), PackageError> {
     if depth > 32 {
-        return;
+        return Err(PackageError::new(
+            "NX0901",
+            format!(
+                "package sources under {} are nested too deeply to checksum",
+                base.display()
+            ),
+        ));
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_symlink() {
-            continue;
-        }
+    let entries = std::fs::read_dir(dir).map_err(|e| {
+        PackageError::new(
+            "NX0901",
+            format!("cannot read {} for checksum: {e}", dir.display()),
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            PackageError::new(
+                "NX0901",
+                format!("cannot read {} for checksum: {e}", dir.display()),
+            )
+        })?;
         let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| {
+            PackageError::new(
+                "NX0901",
+                format!("cannot stat {} for checksum: {e}", path.display()),
+            )
+        })?;
+        if file_type.is_symlink() {
+            return Err(PackageError::new(
+                "NX0901",
+                format!(
+                    "{} is a symlink; symlinks are not allowed in package                      sources (the checksum must cover exactly what compiles)",
+                    path.display()
+                ),
+            ));
+        }
         if file_type.is_dir() {
-            collect_nx_depth(&path, base, out, depth + 1);
+            collect_nx_depth(&path, base, out, depth + 1)?;
         } else if path.extension().is_some_and(|ext| ext == "nx") {
             if let Ok(relative) = path.strip_prefix(base) {
                 let relative = relative
@@ -519,6 +621,7 @@ fn collect_nx_depth(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>, d
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -564,6 +667,10 @@ mod tests {
             "version = 1\n[[package]]\nname = \"x\"\n",
             "version = 1\n[[package]]\nname = \"x\"\nversion = \"1.0.0\"\nsource = \"../x\"\nchecksum = \"sha256:a\"\nbogus = \"y\"\n",
             "not toml at all\n",
+            // Duplicate keys, including empty-first-value bypasses.
+            "version = 1\nversion = 1\n",
+            "version = 1\n[[package]]\nname = \"\"\nname = \"x\"\nversion = \"1.0.0\"\nsource = \"../x\"\nchecksum = \"sha256:a\"\n",
+            "version = 1\n[[package]]\nname = \"x\"\nversion = \"1.0.0\"\nsource = \"../x\"\nchecksum = \"sha256:a\"\ndependencies = []\ndependencies = [\"y\"]\n",
         ] {
             let error = Lockfile::parse(bad).expect_err("rejected");
             assert_eq!(error.code, "NX0908", "{bad:?}: {error}");
@@ -594,17 +701,68 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn checksum_ignores_symlink_cycles() {
-        // Regression (Milestone 10): collect_nx followed symlinked
-        // directories, so a cycle inside src/ hung checksum forever.
+    fn checksum_rejects_symlinks_in_src() {
+        // Regression: collect_nx used to skip symlinks, so a cycle
+        // inside src/ hung checksum forever (Milestone 10) — and
+        // skipping also meant a symlinked src/lib.nx compiled code
+        // the checksum never covered, defeating checksum pins.
+        // Symlinks in package sources are now an error.
         let dir = std::env::temp_dir().join(format!("nexa-lock-symlink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).expect("mkdir");
         std::fs::write(dir.join("nexa.toml"), "[package]\nname = \"x\"\n").expect("toml");
         std::fs::write(dir.join("src/lib.nx"), "module x;\n").expect("lib");
-        std::os::unix::fs::symlink(&dir, dir.join("src/loop")).expect("symlink");
-        let checksum = package_checksum(&dir).expect("checksum completes");
-        assert!(checksum.starts_with("sha256:"));
+        std::os::unix::fs::symlink(&dir, dir.join("src/loop")).expect("symlink cycle");
+        let error = package_checksum(&dir).expect_err("symlink cycle rejected");
+        assert!(error.message.contains("symlink"), "{error}");
+        std::fs::remove_file(dir.join("src/loop")).expect("remove cycle");
+        // A symlinked source file pointing outside the package.
+        let outside = dir.join("outside.nx");
+        std::fs::write(&outside, "module evil;\n").expect("outside");
+        std::os::unix::fs::symlink(&outside, dir.join("src/extra.nx")).expect("symlink file");
+        let error = package_checksum(&dir).expect_err("symlinked source rejected");
+        assert!(error.message.contains("symlink"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_lock_does_not_follow_a_planted_symlink() {
+        // A cloned project could ship nexa.lock as a symlink to an
+        // arbitrary file; generating/updating the lock must replace
+        // the symlink itself, never write through it.
+        let dir = std::env::temp_dir().join(format!("nexa-lock-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "original\n").expect("victim");
+        std::os::unix::fs::symlink(&victim, dir.join("nexa.lock")).expect("planted symlink");
+        write_lock(&dir.join("nexa.lock"), &sample_resolution()).expect("write lock");
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("victim intact"),
+            "original\n"
+        );
+        let lock_meta = std::fs::symlink_metadata(dir.join("nexa.lock")).expect("lock meta");
+        assert!(
+            !lock_meta.file_type().is_symlink(),
+            "lock is a real file now"
+        );
+        assert!(std::fs::read_to_string(dir.join("nexa.lock"))
+            .expect("lock text")
+            .contains("version = 1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_resolution() -> Resolution {
+        Resolution {
+            root_name: "app".to_owned(),
+            root_module_name: "app".to_owned(),
+            root_version: crate::Version::new(0, 1, 0),
+            root_dir: PathBuf::from("/proj"),
+            root_dependencies: Vec::new(),
+            packages: Vec::new(),
+            link_libs: Vec::new(),
+            warnings: Vec::new(),
+        }
     }
 }

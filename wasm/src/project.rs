@@ -1004,14 +1004,28 @@ fn rewrite_module(
     // Own-enum variants (bare variant -> mangled enum) and foreign
     // variants (bare use is NX0803, as in the driver).
     let mut own_variant_enum: HashMap<String, String> = HashMap::new();
+    let mut ambiguous_variants: HashSet<String> = HashSet::new();
     for info in module.items.values() {
         if info.kind == ItemKindTag::Enum {
             for variant in &info.variants {
-                own_variant_enum
-                    .entry(variant.clone())
-                    .or_insert_with(|| info.mangled.clone());
+                match own_variant_enum.get(variant) {
+                    Some(existing) if *existing != info.mangled => {
+                        ambiguous_variants.insert(variant.clone());
+                    }
+                    _ => {
+                        own_variant_enum
+                            .entry(variant.clone())
+                            .or_insert_with(|| info.mangled.clone());
+                    }
+                }
             }
         }
+    }
+    // A bare variant name shared by two own enums must not resolve to
+    // an arbitrary (HashMap-order) enum: drop it from the expansion
+    // map and diagnose bare uses below instead.
+    for variant in &ambiguous_variants {
+        own_variant_enum.remove(variant);
     }
     let mut foreign_variants: HashSet<String> = HashSet::new();
     for (key, items) in registry {
@@ -1204,6 +1218,22 @@ fn rewrite_module(
                     replacement: format!("{enum_mangled}::{name}"),
                 });
             }
+        } else if ambiguous_variants.contains(&name)
+            && !local
+            && !matches!(
+                prev,
+                Some(TokenKind::Colon | TokenKind::Arrow | TokenKind::Lt | TokenKind::As)
+            )
+        {
+            diagnostics.push(diag(
+                &module.file_name,
+                &module.source,
+                "NX0803",
+                format!(
+                    "variant `{name}` is ambiguous: more than one enum in this module declares it; qualify it as `Enum::{name}`"
+                ),
+                span,
+            ));
         } else if foreign_variants.contains(&name)
             && !local
             && !matches!(

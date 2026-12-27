@@ -226,3 +226,262 @@ fn main() -> i32 {
          2100-01-01T00:00:00.000Z\n5 %\nfalse\ntrue\n"
     );
 }
+
+#[test]
+fn regex_example_output() {
+    assert_eq!(
+        run_example("regex.nx"),
+        "3 6 123\none\ntwo\nthree\na-b-c\ntrue\ntrue\nfalse\n"
+    );
+}
+
+#[test]
+fn regex_semantics_and_rejections() {
+    let stdout = run_source(
+        r##"
+module main;
+
+use std::regex;
+use std::strings;
+
+fn show(pattern: &String, text: &String) {
+    match regex::find(pattern, text) {
+        Ok(Some(found)) => print(f"{found.start}-{found.end} [{found.text}]"),
+        Ok(None) => print("none"),
+        Err(message) => print(message),
+    }
+}
+
+fn main() -> i32 {
+    show(&"a+?", &"aaa");
+    show(&"a|ab", &"ab");
+    show(&"ab|a", &"ab");
+    show(&"(a|b)*abb", &"ababb");
+    show(&"^a+$", &"aaa\n");
+    show(&"a{2,3}", &"aaaa");
+    show(&"a{,2}", &"aaa");
+    show(&"[^0-9]+", &"123abc456");
+    show(&"[]-]+", &"a]-b");
+    show(&"\\D+", &"123abc");
+    show(&".*b", &"aab");
+    show(&"x*?", &"xyz");
+    // No catastrophic backtracking: this returns promptly.
+    let evil = strings::repeat(&"a", 40) + "b";
+    match regex::is_match(&"(a+)+$", &evil) {
+        Ok(yes) => print(yes),
+        Err(message) => print(message),
+    }
+    match regex::split(&",\\s*", &"a, b,c") {
+        Ok(parts) => print(strings::join(&parts, &"/")),
+        Err(message) => print(message),
+    }
+    match regex::split(&"x*", &"axbxc") {
+        Ok(parts) => print(strings::join(&parts, &"/")),
+        Err(message) => print(message),
+    }
+    match regex::replace_all(&"[0-9]", &"a1b2", &"#") {
+        Ok(text) => print(text),
+        Err(message) => print(message),
+    }
+    // Rejected constructs, with positions.
+    print(regex::is_valid(&"a**"));
+    print(regex::is_valid(&"(?=a)b"));
+    print(regex::is_valid(&"\\bword"));
+    print(regex::is_valid(&"[z-a]"));
+    print(regex::is_valid(&"a{3,2}"));
+    print(regex::is_valid(&"(abc"));
+    print(regex::is_valid(&"abc)"));
+    print(regex::is_valid(&"^*"));
+    print(regex::is_valid(&"[\\D]"));
+    match regex::validate(&"a**") {
+        Ok(_) => print("ok"),
+        Err(message) => print(message),
+    }
+    return 0;
+}
+"##,
+    );
+    assert_eq!(
+        stdout,
+        "0-1 [a]\n0-1 [a]\n0-2 [ab]\n0-5 [ababb]\n0-3 [aaa]\n0-3 [aaa]\n\
+         0-2 [aa]\n3-6 [abc]\n1-3 []-]\n3-6 [abc]\n0-3 [aab]\n0-0 []\n\
+         false\na/b/c\n/a//b//c/\na#b#\n\
+         false\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\n\
+         invalid regex at character 2: quantifier has nothing to repeat\n"
+    );
+}
+
+#[test]
+fn csv_example_output() {
+    assert_eq!(
+        run_example("csv.nx"),
+        "name | note | count\nAda, A. | said \"hi\" | 3\nBob | plain | 4\n\
+         name,note,count\n\"Ada, A.\",\"said \"\"hi\"\"\",3\nBob,plain,4\n\n\
+         a/b,c/\n"
+    );
+}
+
+#[test]
+fn csv_edges_roundtrip_and_rejections() {
+    let stdout = run_source(
+        r#"
+module main;
+
+use std::collections;
+use std::csv;
+use std::strings;
+
+fn show(text: &String) {
+    match csv::parse(text) {
+        Ok(rows) => {
+            print(collections::len(&rows));
+            for row in rows {
+                print(strings::join(&row, &"/"));
+            }
+        }
+        Err(message) => print(message),
+    }
+}
+
+fn main() -> i32 {
+    show(&"");
+    show(&"\n");
+    show(&"a,b\n");
+    show(&"a,b\n\nc,d");
+    show(&"\"x\ny\",z\r\n1,2");
+    show(&"\u{feff}a,b");
+    show(&"a,\"unterminated");
+    show(&"a,b\"c");
+    show(&"\"a\"x,b");
+    match csv::parse_record(&"") {
+        Ok(fields) => print(collections::len_str(&fields)),
+        Err(message) => print(message),
+    }
+    // Round-trip through format.
+    match csv::parse(&"a,\"b,c\",\"d\"\"e\"\n,\"\",x") {
+        Ok(rows) => {
+            let text = csv::format(&rows);
+            print(strings::concat(&text, &""));
+            match csv::parse(&text) {
+                Ok(again) => print(csv::format(&again) == text),
+                Err(message) => print(message),
+            }
+        }
+        Err(message) => print(message),
+    }
+    return 0;
+}
+"#,
+    );
+    assert_eq!(
+        stdout,
+        "0\n1\n\n1\na/b\n3\na/b\n\nc/d\n2\nx\ny/z\n1/2\n1\na/b\n\
+         invalid CSV at character 2: unterminated quoted field\n\
+         invalid CSV at character 3: quote inside an unquoted field\n\
+         invalid CSV at character 3: unexpected character after closing quote\n\
+         1\na,\"b,c\",\"d\"\"e\"\n,,x\n\ntrue\n"
+    );
+}
+
+#[test]
+fn xml_example_output() {
+    assert_eq!(
+        run_example("xml.nx"),
+        "true\nen\nAda & Bob\n5 < 6\na &lt; b &amp; c &gt; d\nAB \"q\"\n"
+    );
+}
+
+#[test]
+fn xml_validation_and_extraction_edges() {
+    let stdout = run_source(
+        r#"
+module main;
+
+use std::xml;
+
+fn main() -> i32 {
+    print(xml::is_valid(&"<?xml version=\"1.0\"?><root a='1'><child/>text</root>"));
+    print(xml::is_valid(&"<root><child></root>"));
+    print(xml::is_valid(&"<root/><root/>"));
+    print(xml::is_valid(&"text<root/>"));
+    print(xml::is_valid(&"<root a=1/>"));
+    print(xml::is_valid(&"<root a=\"1\" a=\"2\"/>"));
+    print(xml::is_valid(&"<root>&unknown;</root>"));
+    print(xml::is_valid(&"<root>a < b</root>"));
+    print(xml::is_valid(&"<root><!-- ok --><![CDATA[<raw>]]></root>"));
+    print(xml::is_valid(&"<root><!-- bad -- comment --></root>"));
+    print(xml::is_valid(&"<!DOCTYPE root><root/>"));
+    print(xml::is_valid(&"<!DOCTYPE root [<!ENTITY x \"y\">]><root/>"));
+    let doc = "<root><item id=\"a&amp;b\">one <b>two</b> <![CDATA[three <x>]]></item><item>second</item></root>";
+    match xml::text_of(&doc, &"item") {
+        Some(text) => print(text),
+        None => print("none"),
+    }
+    match xml::attr_of(&doc, &"item", &"id") {
+        Some(text) => print(text),
+        None => print("none"),
+    }
+    match xml::text_of(&doc, &"missing") {
+        Some(text) => print(text),
+        None => print("none"),
+    }
+    match xml::unescape(&"&lt;&#x1F600;&#65;") {
+        Ok(text) => print(text),
+        Err(message) => print(message),
+    }
+    match xml::unescape(&"a & b") {
+        Ok(text) => print(text),
+        Err(message) => print(message),
+    }
+    match xml::unescape(&"&#xD800;") {
+        Ok(text) => print(text),
+        Err(message) => print(message),
+    }
+    print(xml::escape_attr(&"a\"b\tc"));
+    print(xml::is_valid_name(&"ns:item-1.2"));
+    print(xml::is_valid_name(&"1item"));
+    return 0;
+}
+"#,
+    );
+    assert_eq!(
+        stdout,
+        "true\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\ntrue\nfalse\n\
+         true\nfalse\none two three <x>\na&b\nnone\n<😀A\n\
+         invalid XML at character 2: bare & or malformed entity (use &amp;)\n\
+         invalid XML at character 0: character reference is not a valid XML character\n\
+         a&quot;b&#9;c\ntrue\nfalse\n"
+    );
+}
+
+/// The regex/csv/xml examples also run on the native target with
+/// identical output (skipped when clang is unavailable).
+#[test]
+#[cfg(not(windows))]
+fn regex_csv_xml_examples_native() {
+    let clang = Command::new("clang").arg("--version").output();
+    if !matches!(clang, Ok(output) if output.status.success()) {
+        eprintln!("skipping native stdlib test: clang unavailable");
+        return;
+    }
+    for name in ["regex.nx", "csv.nx", "xml.nx"] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/stdlib")
+            .join(name);
+        let output = Command::new(env!("CARGO_BIN_EXE_nexac"))
+            .args(["run", "--target", "native"])
+            .arg(&path)
+            .output()
+            .expect("run nexac native");
+        assert!(
+            output.status.success(),
+            "native example {name} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).expect("utf8 stdout"),
+            run_example(name),
+            "native and VM output differ for {name}"
+        );
+    }
+}

@@ -6,6 +6,49 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-27
+
+### Fixed
+
+- LSP hardening: deeply nested JSON stack overflow, huge
+  `Content-Length` allocation abort, invalid-JSON `inf` id echo,
+  surrogate/control-char validation, body/header caps, parse-error
+  recovery (`-32700`), lifecycle enforcement, reversed ranged
+  `didChange` document corruption, `file://localhostfoo` misparse,
+  mid-char span panics.
+- NPMX security: symlinked sources under `src/` bypassed checksum
+  pins while the compiler loaded through them (now rejected);
+  planted `nexa.lock` symlink write redirection (temp+rename);
+  cached git checkout config audited before git runs (hooks/
+  fsmonitor/ext-transport disabled); credential-bearing URLs
+  refused; package-name cache-path validation; dependency depth
+  cap; duplicate lockfile keys rejected.
+- Debugger: `delete <file>:<line>`, clear errors for bad `list`
+  arguments and extra arguments, invalid-UTF-8 stdin handling.
+- `nexac fmt/doc/test` no longer hangs on symlinked-directory
+  cycles in file collection.
+- Studio bundler: a bare variant name shared by two enums in one
+  module resolved to an arbitrary (hash-order) enum; now diagnosed
+  as ambiguous (`NX0803`) with a qualify-it hint.
+- CLI: did-you-mean for unknown commands/options, `--check=false`
+  rejected, `-o=value` accepted.
+
+### Added
+
+- `std::regex` (Thompson NFA/Pike VM, no backtracking blowup),
+  `std::csv` (RFC 4180-shaped), `std::xml` (well-formedness subset
+  + escaping/entities), with examples verified on VM and native.
+- VM call-frame allocation optimization (arg locals built directly,
+  pre-sized operand stack).
+
+### Known limitations
+
+- No HTTPS yet (no subprocess intrinsic; documented, no fake TLS),
+  no `dyn Trait`/`async fn`/recursive closures, `cpu` contracts
+  declared not enforced, long-text regex/csv/xml quadratic via the
+  char-at intrinsic, Studio debugger panel not yet (replay design
+  documented).
+
 ## [0.5.0] - 2026-12-27
 
 ### Added

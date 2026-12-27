@@ -1,0 +1,25 @@
+module main;
+
+use std::collections;
+use std::csv;
+use std::strings;
+
+fn main() -> i32 {
+    let text = "name,note,count\r\n\"Ada, A.\",\"said \"\"hi\"\"\",3\nBob,plain,4\n";
+    match csv::parse(&text) {
+        Ok(rows) => {
+            var i: i64 = 0;
+            while i < collections::len(&rows) {
+                print(strings::join(&rows[i], &" | "));
+                i += 1;
+            }
+            print(csv::format(&rows));
+        }
+        Err(message) => print(message),
+    }
+    match csv::parse_record(&"a,\"b,c\",") {
+        Ok(fields) => print(strings::join(&fields, &"/")),
+        Err(message) => print(message),
+    }
+    return 0;
+}

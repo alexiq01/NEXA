@@ -14,23 +14,36 @@ trait Named {
     fn label(self: &Self) -> String;
 }
 
-struct Circle { radius: f64 }
-struct Square { side: f64 }
+struct Circle {
+    radius: f64,
+}
+
+struct Square {
+    side: f64,
+}
 
 impl Area for Circle {
-    fn area(self: &Self) -> f64 { return self.radius * self.radius; }
+    fn area(self: &Self) -> f64 {
+        return self.radius * self.radius;
+    }
 }
 
 impl Area for Square {
-    fn area(self: &Self) -> f64 { return self.side * self.side; }
+    fn area(self: &Self) -> f64 {
+        return self.side * self.side;
+    }
 }
 
 impl Named for Circle {
-    fn label(self: &Self) -> String { return "circle"; }
+    fn label(self: &Self) -> String {
+        return "circle";
+    }
 }
 
 impl Named for Square {
-    fn label(self: &Self) -> String { return "square"; }
+    fn label(self: &Self) -> String {
+        return "square";
+    }
 }
 
 // Bounds combine with `+`, and with the builtin Ord/Eq bounds.

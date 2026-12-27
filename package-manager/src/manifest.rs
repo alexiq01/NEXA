@@ -65,6 +65,9 @@ pub struct Manifest {
     /// building this package (or a package depending on it) for the
     /// native target.
     pub link_libs: Vec<String>,
+    /// Whether `[link] libs` was present (duplicate detection even
+    /// when the first value is an empty array).
+    pub link_libs_present: bool,
     /// `[registry] index`: local index file (path relative to this
     /// package, or a `file://` URL) listing registry packages. Only
     /// the root project's value is used. There is no hosted
@@ -353,9 +356,10 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, ManifestError> {
             }
             "link" => match key {
                 "libs" => {
-                    if !manifest.link_libs.is_empty() {
+                    if manifest.link_libs_present {
                         return Err(err(line_no, "duplicate [link] key `libs`"));
                     }
+                    manifest.link_libs_present = true;
                     manifest.link_libs = parse_string_array(value, line_no)?;
                 }
                 other => {

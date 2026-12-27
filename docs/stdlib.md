@@ -244,7 +244,14 @@ has `pub status: i64`, `pub headers: String`, `pub body: String`.
 | `request(method, host, port, path, body, content_type)` | general form; empty body sends no `Content-Length` |
 
 Honest limits: HTTP/1.0 with `Connection: close`, response read
-until the server closes. No TLS (https does not work), no redirect
+until the server closes. No TLS (https does not work): a real
+implementation needs certificate verification against a trust
+store, and the language has no subprocess intrinsic, so shelling
+out to `curl`/`openssl` is not something a pure-NEXA module can do
+today — that would need a new intrinsic on the VM, native and
+WASM targets (where spawning processes is impossible), and a
+wrapper that silently depended on a system binary being present
+would be dishonest. No redirect
 following, no chunked transfer decoding, no compression
 (`Accept-Encoding: identity`), and no built-in timeout — use a
 `resource` timeout contract if the peer might hang. Blocking
@@ -283,3 +290,70 @@ bodies (JSON text is fine).
 `std::base64`: RFC 4648 encode/decode (strict padding), hex encode/decode, UTF-8 byte helpers; `examples/stdlib/base64.nx`.
 
 `std::datetime`: UTC `DateTime`, unix conversions, ISO-8601 parse/format, `strftime`-style `format`; no timezone database; `examples/stdlib/datetime.nx`.
+
+## std::regex
+
+Pure NEXA, both targets. The pattern compiles to a Thompson NFA
+run with a Pike VM simulation, so matching is proportional to
+(text length x pattern size) with no backtracking blowup
+(`(a+)+$` on a long non-match is fine).
+
+| Function | Meaning |
+|---|---|
+| `validate(&String) -> Result<Unit, String>` | subset check; error names the pattern position |
+| `is_valid(&String) -> bool` | |
+| `find(pattern, text) -> Result<Option<Match>, String>` | leftmost match; `Match` has `start`/`end` (char indices, end exclusive) and `text` |
+| `is_match(pattern, text) -> Result<bool, String>` | |
+| `find_all(pattern, text) -> Result<Vector<Match>, String>` | non-overlapping; an empty match advances one char |
+| `replace_all(pattern, text, replacement) -> Result<String, String>` | replacement is literal (no `$1`) |
+| `split(pattern, text) -> Result<Vector<String>, String>` | empty pieces kept, including at the ends |
+
+Supported: literals, `.` (not newline), `^`/`$` anchors (no
+multiline; `$` also matches before a final newline), greedy and
+lazy `* + ? {n} {n,} {n,m}` (bounds at most 1000), classes
+`[...]`/`[^...]` with ranges, `\d \D \w \W \s \S` (ASCII
+definitions), `\n \r \t \f \v \0`, escaped punctuation, `(...)` /
+`(?:...)` grouping and `|` alternation with the usual preference
+order. Not supported, and rejected by `validate` with a position:
+capture extraction, backreferences, lookaround, flags (`(?i)`),
+`\b`, `\D`/`\W`/`\S` inside `[...]`, quantifiers after anchors.
+Patterns over 10000 NFA instructions or 128 nested groups are
+rejected. See `examples/stdlib/regex.nx`.
+
+## std::csv
+
+Pure NEXA RFC 4180-shaped CSV, both targets.
+
+| Function | Meaning |
+|---|---|
+| `parse(&String) -> Result<Vector<Vector<String>>, String>` | whole document; CRLF/LF/CR separators, quoted fields with `""` escapes and embedded commas/newlines, one leading BOM skipped; errors name the character position |
+| `parse_record(&String) -> Result<Vector<String>, String>` | one record (trailing separator accepted) |
+| `format_field(&String) -> String` | quoted exactly when it contains `,`, `"`, CR or LF |
+| `format_record(&Vector<String>) -> String` | one record, no separator; a single empty field is `""` |
+| `format(&Vector<Vector<String>>) -> String` | LF separators with a trailing LF; no rows is `""` |
+
+Spaces are never trimmed. A quote inside an unquoted field,
+characters after a closing quote, and unterminated quoted fields
+are errors. `parse(format(rows))` returns `rows`. See
+`examples/stdlib/csv.nx`.
+
+## std::xml
+
+Pure NEXA XML basics, both targets — not a full parser (no DOM,
+no namespaces, no DTD/external entities).
+
+| Function | Meaning |
+|---|---|
+| `escape_text(&String) -> String` | `&`/`<`/`>` to entities |
+| `escape_attr(&String) -> String` | plus `"` and tab/LF/CR as character references |
+| `unescape(&String) -> Result<String, String>` | five predefined entities + numeric references; unknown entities, bare `&`, surrogates and forbidden controls are errors |
+| `is_valid_name(&String) -> bool` | element/attribute name check |
+| `validate(&String) -> Result<Unit, String>` | well-formedness subset: one root, matched tags, quoted non-duplicate attributes, comments/CDATA/PIs/DOCTYPE (no internal subset), depth at most 256 |
+| `is_valid(&String) -> bool` | |
+| `text_of(xml, tag) -> Option<String>` | character content of the first `<tag>`: nested tags removed, CDATA literal, entities decoded |
+| `attr_of(xml, tag, attr) -> Option<String>` | decoded attribute value on the first `<tag>` |
+
+Tag names match exactly (colon included). `text_of`/`attr_of`
+return `None` for a missing element/attribute or malformed markup
+around it; run `validate` first when the whole document must be
+checked. See `examples/stdlib/xml.nx`.

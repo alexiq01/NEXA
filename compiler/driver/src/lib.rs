@@ -170,6 +170,9 @@ pub const STDLIB_MODULES: &[(&str, &str)] = &[
     ("crypto", include_str!("../../../std/crypto.nx")),
     ("datetime", include_str!("../../../std/datetime.nx")),
     ("base64", include_str!("../../../std/base64.nx")),
+    ("regex", include_str!("../../../std/regex.nx")),
+    ("csv", include_str!("../../../std/csv.nx")),
+    ("xml", include_str!("../../../std/xml.nx")),
 ];
 
 /// Names of the standard-library modules (`std::<name>`).

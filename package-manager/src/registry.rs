@@ -440,9 +440,21 @@ pub fn validate_git_url(url: &str) -> Result<(), PackageError> {
     if url.contains("::") {
         return reject("git remote helpers (`ext::…`) are not allowed");
     }
-    if let Some((scheme, _)) = url.split_once("://") {
+    if let Some((scheme, rest)) = url.split_once("://") {
         if !matches!(scheme, "https" | "http" | "git" | "ssh" | "file") {
             return reject("supported schemes: https, http, git, ssh, file (or a local path)");
+        }
+        // Embedded credentials would be copied into nexa.lock
+        // (`source = "git+<url>#<commit>"`) and error messages.
+        // SSH user names are fine; http(s) userinfo is not — use a
+        // credential helper or SSH instead.
+        if matches!(scheme, "https" | "http") {
+            let authority = rest.split('/').next().unwrap_or("");
+            if authority.contains('@') {
+                return reject(
+                    "URLs with embedded credentials are not allowed                      (they would leak into nexa.lock); use SSH or a git credential helper",
+                );
+            }
         }
     }
     Ok(())
@@ -510,7 +522,25 @@ fn git_error(context: &str, detail: &str) -> PackageError {
 }
 
 fn run_git(args: &[&str], context: &str) -> Result<String, PackageError> {
+    // `-c` overrides win over repository config, so a tampered
+    // cache checkout cannot turn a later fetch/checkout into
+    // command execution via hooks or fsmonitor, or smuggle in an
+    // `ext::` transport. Config keys that name commands the user
+    // may legitimately set globally (sshCommand, credential
+    // helpers) are handled by auditing the cached checkout's
+    // *local* config instead (see `audit_cached_config`), so the
+    // user's global setup keeps working.
     let output = Command::new("git")
+        .args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+        ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
@@ -547,6 +577,12 @@ pub fn ensure_git_checkout(
     rev: Option<&str>,
     cache: &Path,
 ) -> Result<GitCheckout, PackageError> {
+    if !valid_package_name(name) {
+        return Err(PackageError::new(
+            "NX0910",
+            format!("invalid package name `{name}` for a git dependency"),
+        ));
+    }
     validate_git_url(url)?;
     if let Some(rev) = rev {
         validate_rev(rev)?;
@@ -559,6 +595,7 @@ pub fn ensure_git_checkout(
     let dir = cache.join("git").join(format!("{name}-{key}"));
 
     if dir.join(".git").exists() {
+        audit_cached_config(name, &dir)?;
         // Reuse: it must be a clone of the same repository.
         let origin = git_in(
             &dir,
@@ -608,14 +645,7 @@ pub fn ensure_git_checkout(
     let _ = std::fs::remove_dir_all(&tmp);
     let tmp_text = tmp.display().to_string();
     let cloned = run_git(
-        &[
-            "-c",
-            "protocol.ext.allow=never",
-            "clone",
-            "--quiet",
-            url,
-            &tmp_text,
-        ],
+        &["clone", "--quiet", "--", url, &tmp_text],
         &format!("failed to clone dependency `{name}` from {url}"),
     );
     if let Err(error) = cloned {
@@ -648,6 +678,111 @@ pub fn ensure_git_checkout(
             ))
         }
     }
+}
+
+/// Reject a cached checkout whose local `.git/config` contains
+/// anything beyond what `git clone` writes. Local config can name
+/// commands (`core.sshCommand`, credential helpers, proxies),
+/// redirect the worktree (`core.worktree`), rewrite URLs
+/// (`url.*.insteadOf`) or include other config files; any of those
+/// would make a later fetch/checkout act on a tampered cache.
+/// The user's global config is not audited and keeps working.
+///
+/// The config file is parsed directly, before any `git` command
+/// runs in the checkout, so the audit itself cannot be turned
+/// into command execution by the config it is checking. A `.git`
+/// file (gitdir redirect) or a symlinked config is refused for
+/// the same reason: a clone NPMX made always has a real `.git`
+/// directory with a real config file.
+fn audit_cached_config(name: &str, dir: &Path) -> Result<(), PackageError> {
+    let refuse = |detail: String| {
+        git_error(
+            &format!(
+                "cached checkout of `{name}` at {} {detail};                  refusing to use it (delete that cache directory and retry)",
+                dir.display()
+            ),
+            "",
+        )
+    };
+    let git_dir = dir.join(".git");
+    if !git_dir.is_dir()
+        || git_dir
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err(refuse("does not have a real .git directory".to_owned()));
+    }
+    let config_path = git_dir.join("config");
+    if config_path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err(refuse("has a symlinked .git/config".to_owned()));
+    }
+    let text = std::fs::read_to_string(&config_path).map_err(|e| {
+        git_error(
+            &format!(
+                "cached checkout of `{name}` at {} is not usable",
+                dir.display()
+            ),
+            &e.to_string(),
+        )
+    })?;
+    let mut section = String::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            let Some(header) = header.strip_suffix(']') else {
+                return Err(refuse("has a malformed .git/config".to_owned()));
+            };
+            // `[core]`, `[remote "origin"]`, `[branch "main"]`.
+            section = match header.split_once(char::is_whitespace) {
+                Some((name, rest)) => {
+                    let subsection = rest.trim().trim_matches('"');
+                    format!("{}.{}", name.trim().to_ascii_lowercase(), subsection)
+                }
+                None => header.trim().to_ascii_lowercase(),
+            };
+            continue;
+        }
+        let key_name = line
+            .split(|c: char| c == '=' || c.is_whitespace())
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if section.is_empty()
+            || key_name.is_empty()
+            || !key_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(refuse("has a malformed .git/config".to_owned()));
+        }
+        let key = format!("{section}.{key_name}");
+        let allowed = matches!(
+            key.as_str(),
+            "core.repositoryformatversion"
+                | "core.filemode"
+                | "core.bare"
+                | "core.logallrefupdates"
+                | "core.symlinks"
+                | "core.ignorecase"
+                | "core.precomposeunicode"
+                | "remote.origin.url"
+                | "remote.origin.fetch"
+                | "remote.origin.mirror"
+                | "user.name"
+                | "user.email"
+        ) || (key.starts_with("branch.")
+            && matches!(key.rsplit('.').next(), Some("remote" | "merge" | "rebase")));
+        if !allowed {
+            return Err(refuse(format!("has unexpected git config `{key}`")));
+        }
+    }
+    Ok(())
 }
 
 fn head_commit(name: &str, dir: &Path) -> Result<String, PackageError> {
@@ -840,7 +975,15 @@ mod tests {
 
     #[test]
     fn git_url_validation_blocks_injection() {
-        for bad in ["-oProxyCommand=evil", "ext::sh -c evil", "https://x y", ""] {
+        for bad in [
+            "-oProxyCommand=evil",
+            "ext::sh -c evil",
+            "https://x y",
+            "",
+            // Embedded credentials would leak into nexa.lock.
+            "https://user:secret@example.invalid/x.git",
+            "https://token@example.invalid/x.git",
+        ] {
             assert!(validate_git_url(bad).is_err(), "{bad:?}");
         }
         for good in [
@@ -854,6 +997,17 @@ mod tests {
         }
         assert!(validate_rev("--upload-pack=evil").is_err());
         assert!(validate_rev("v1.2.0").is_ok());
+    }
+
+    #[test]
+    fn git_checkout_rejects_traversal_package_names() {
+        // The name becomes a cache directory component.
+        let cache = Path::new("/nonexistent-nexa-cache");
+        for bad in ["../evil", "a/b", "..", ""] {
+            let error = ensure_git_checkout(bad, "https://example.invalid/x.git", None, cache)
+                .expect_err("rejected before touching the cache");
+            assert_eq!(error.code, "NX0910", "{bad:?}: {error}");
+        }
     }
 
     #[test]

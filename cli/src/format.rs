@@ -1371,6 +1371,39 @@ mod tests {
     }
 
     #[test]
+    fn tricky_constructs_format_idempotently() {
+        // Each of these is a place a precedence or comment-scanning
+        // slip would change the program or lose text on reparse.
+        let cases = [
+            // Closure arguments, including a block-bodied closure.
+            "module main;\nfn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }\nfn main() -> i32 { print(apply(|x| x + 1, 41)); print(apply(|x| { let y = x * 2; return y; }, 21)); return 0; }\n",
+            // Cast/unary/bitwise precedence.
+            "module main;\nfn main() -> i32 { let a = -(1 as i64); print(a); print(!(1 == 2)); print(10 - (3 - 1)); print(2 << 1 + 1); print(1 | 2 & 3 ^ 4); return 0; }\n",
+            // Struct literals in head positions stay parenthesized.
+            "module main;\nstruct P { pub x: i64 }\nfn main() -> i32 { if (P { x: 1 }).x == 1 { print(1); } match (P { x: 3 }).x { 3 => print(3), _ => print(0), } return 0; }\n",
+            // Comment-looking text inside strings and f-strings,
+            // and a nested block comment.
+            "module main;\nfn main() -> i32 { let s = \"// not\"; /* block /* nested */ still */ let x = 1; print(f\"{x} // not comment\"); print(s); return 0; }\n",
+            // A comment alone inside an empty block.
+            "module main;\nfn main() -> i32 { if true { // only\n } print(1); return 0; }\n",
+            // Ranges and char escapes.
+            "module main;\nfn main() -> i32 { for i in 0..3 { print(i); } for j in 1..=2 { print(j); } print('\\u{41}'); return 0; }\n",
+        ];
+        for source in cases {
+            let once = fmt(source);
+            assert_eq!(fmt(&once), once, "not idempotent for {source:?}:\n{once}");
+        }
+        let head = fmt(cases[2]);
+        assert!(head.contains("if (P { x: 1 }.x == 1)"), "{head}");
+        let comments = fmt(cases[3]);
+        assert!(
+            comments.contains("/* block /* nested */ still */"),
+            "{comments}"
+        );
+        assert!(comments.contains("// not comment"), "{comments}");
+    }
+
+    #[test]
     fn refuses_unparseable_source() {
         assert!(format_source("bad.nx", "module main;\nfn main( {\n").is_err());
     }

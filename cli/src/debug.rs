@@ -46,7 +46,7 @@ pub struct FunctionInfo {
 const HELP: &str = "commands:\n  \
     break <line> | break <file>:<line>   set a breakpoint (b)\n  \
     breakpoints                          list breakpoints\n  \
-    delete <line>                        remove breakpoints on a line (d)\n  \
+    delete <line> | delete <file>:<line> remove breakpoints (d)\n  \
     run | continue                       run until a breakpoint or exit (r, c)\n  \
     step                                 step to the next line, into calls (s)\n  \
     next                                 step over calls (n)\n  \
@@ -253,13 +253,24 @@ impl<R: BufRead, W: Write> Debugger<R, W> {
     /// after stdout (the VM captures them separately, so exact
     /// interleaving is not recoverable).
     fn show_new_output(&mut self, snapshot: &DebugSnapshot) {
-        if snapshot.stdout.len() > self.printed_stdout {
-            let _ = write!(self.writer, "{}", &snapshot.stdout[self.printed_stdout..]);
-            self.printed_stdout = snapshot.stdout.len();
-        }
-        if snapshot.stderr.len() > self.printed_stderr {
-            let _ = write!(self.writer, "{}", &snapshot.stderr[self.printed_stderr..]);
-            self.printed_stderr = snapshot.stderr.len();
+        // The VM's captured output only grows, but never slice on
+        // trust: if a snapshot were shorter or the offset landed
+        // mid-char, show the whole buffer instead of panicking.
+        for (text, printed) in [
+            (&snapshot.stdout, &mut self.printed_stdout),
+            (&snapshot.stderr, &mut self.printed_stderr),
+        ] {
+            if text.len() > *printed {
+                let from = if text.is_char_boundary(*printed) {
+                    *printed
+                } else {
+                    0
+                };
+                let _ = write!(self.writer, "{}", &text[from..]);
+                *printed = text.len();
+            } else if text.len() < *printed {
+                *printed = text.len();
+            }
         }
     }
 
@@ -301,8 +312,18 @@ impl<R: BufRead, W: Write> Debugger<R, W> {
             let _ = self.writer.flush();
             let mut input = String::new();
             match self.reader.read_line(&mut input) {
-                Ok(0) | Err(_) => {
+                Ok(0) => {
                     let _ = writeln!(self.writer, "debugger: end of input, quitting");
+                    self.quit = true;
+                    return DebugAction::Abort;
+                }
+                Err(error) => {
+                    // Includes invalid UTF-8 on stdin, which
+                    // `read_line` reports as an I/O error.
+                    let _ = writeln!(
+                        self.writer,
+                        "debugger: cannot read input ({error}), quitting"
+                    );
                     self.quit = true;
                     return DebugAction::Abort;
                 }
@@ -314,12 +335,66 @@ impl<R: BufRead, W: Write> Debugger<R, W> {
         }
     }
 
+    /// Commands take at most one argument. Silently ignoring a
+    /// second word would let `run junk` or `break 5 junk` do
+    /// something the user did not quite ask for. Returns false
+    /// (after printing the error) when the count is wrong.
+    fn check_argument_count(
+        &mut self,
+        command: &str,
+        argument: Option<&str>,
+        extra: Option<&str>,
+    ) -> bool {
+        let takes_argument = matches!(
+            command,
+            "break" | "b" | "delete" | "d" | "print" | "p" | "list" | "l"
+        );
+        let known_no_argument = matches!(
+            command,
+            "help"
+                | "h"
+                | "breakpoints"
+                | "run"
+                | "r"
+                | "continue"
+                | "c"
+                | "step"
+                | "s"
+                | "next"
+                | "n"
+                | "locals"
+                | "inspect"
+                | "where"
+                | "bt"
+                | "backtrace"
+                | "quit"
+                | "q"
+        );
+        if (takes_argument && extra.is_some()) || (known_no_argument && argument.is_some()) {
+            let _ = writeln!(
+                self.writer,
+                "error: '{command}' takes {} (type 'help')",
+                if takes_argument {
+                    "one argument"
+                } else {
+                    "no arguments"
+                }
+            );
+            return false;
+        }
+        true
+    }
+
     /// Run one REPL command; `Some(action)` resumes or aborts
     /// execution, `None` stays paused.
     fn command(&mut self, input: &str, snapshot: &DebugSnapshot) -> Option<DebugAction> {
         let mut parts = input.split_whitespace();
         let command = parts.next().unwrap_or("");
         let argument = parts.next();
+        let extra = parts.next();
+        if !self.check_argument_count(command, argument, extra) {
+            return None;
+        }
         match command {
             "" => None,
             "help" | "h" => {
@@ -335,21 +410,7 @@ impl<R: BufRead, W: Write> Debugger<R, W> {
                 None
             }
             "delete" | "d" => {
-                match argument.and_then(|text| text.parse::<u32>().ok()) {
-                    Some(line) => {
-                        let before = self.breakpoints.len();
-                        self.breakpoints
-                            .retain(|(_, break_line)| *break_line != line);
-                        if self.breakpoints.len() < before {
-                            let _ = writeln!(self.writer, "deleted breakpoint at line {line}");
-                        } else {
-                            let _ = writeln!(self.writer, "no breakpoint at line {line}");
-                        }
-                    }
-                    None => {
-                        let _ = writeln!(self.writer, "usage: delete <line>");
-                    }
-                }
+                self.cmd_delete(argument);
                 None
             }
             "run" | "r" | "continue" | "c" => {
@@ -412,6 +473,64 @@ impl<R: BufRead, W: Write> Debugger<R, W> {
         }
     }
 
+    /// Parse `<line>` or `<file>:<line>` (the `break`/`delete`
+    /// argument). `Err` carries the message to show.
+    fn parse_location(argument: &str) -> Result<(Option<String>, u32), String> {
+        let (file, line_text) = match argument.rsplit_once(':') {
+            Some((file, line)) if !file.is_empty() => (Some(file.to_owned()), line),
+            _ => (None, argument),
+        };
+        let line = line_text.parse::<u32>().map_err(|_| {
+            format!("error: '{argument}' is not a line number (usage: break <line> | break <file>:<line>)")
+        })?;
+        if line == 0 {
+            return Err("error: line numbers start at 1".to_owned());
+        }
+        Ok((file, line))
+    }
+
+    fn cmd_delete(&mut self, argument: Option<&str>) {
+        let Some(argument) = argument else {
+            let _ = writeln!(self.writer, "usage: delete <line> | delete <file>:<line>");
+            return;
+        };
+        let (file, line) = match Self::parse_location(argument) {
+            Ok(location) => location,
+            Err(message) => {
+                let _ = writeln!(self.writer, "{message}");
+                return;
+            }
+        };
+        let before = self.breakpoints.len();
+        // `delete <line>` removes every breakpoint on that line;
+        // `delete <file>:<line>` only that file's.
+        self.breakpoints.retain(|(break_file, break_line)| {
+            !(*break_line == line
+                && file
+                    .as_ref()
+                    .map_or(true, |wanted| break_file.as_ref() == Some(wanted)))
+        });
+        if self.breakpoints.len() < before {
+            match &file {
+                Some(file) => {
+                    let _ = writeln!(self.writer, "deleted breakpoint at {file}:{line}");
+                }
+                None => {
+                    let _ = writeln!(self.writer, "deleted breakpoint at line {line}");
+                }
+            }
+        } else {
+            match &file {
+                Some(file) => {
+                    let _ = writeln!(self.writer, "no breakpoint at {file}:{line}");
+                }
+                None => {
+                    let _ = writeln!(self.writer, "no breakpoint at line {line}");
+                }
+            }
+        }
+    }
+
     fn cmd_breakpoints(&mut self) {
         if self.breakpoints.is_empty() {
             let _ = writeln!(self.writer, "no breakpoints");
@@ -434,21 +553,13 @@ impl<R: BufRead, W: Write> Debugger<R, W> {
             let _ = writeln!(self.writer, "usage: break <line> | break <file>:<line>");
             return;
         };
-        let (file, line_text) = match argument.rsplit_once(':') {
-            Some((file, line)) if !file.is_empty() => (Some(file.to_owned()), line),
-            _ => (None, argument),
+        let (file, line) = match Self::parse_location(argument) {
+            Ok(location) => location,
+            Err(message) => {
+                let _ = writeln!(self.writer, "{message}");
+                return;
+            }
         };
-        let Ok(line) = line_text.parse::<u32>() else {
-            let _ = writeln!(
-                self.writer,
-                "error: '{argument}' is not a line number (usage: break <line>)"
-            );
-            return;
-        };
-        if line == 0 {
-            let _ = writeln!(self.writer, "error: line numbers start at 1");
-            return;
-        }
         if !self.breakpoints.contains(&(file.clone(), line)) {
             self.breakpoints.push((file.clone(), line));
         }
@@ -528,11 +639,28 @@ impl<R: BufRead, W: Write> Debugger<R, W> {
             let _ = writeln!(self.writer, "(no source available)");
             return;
         };
-        let center = argument
-            .and_then(|text| text.parse::<u32>().ok())
-            .or(frame.line)
-            .unwrap_or(1);
+        let center = match argument {
+            Some(text) => match text.parse::<u32>() {
+                Ok(line) if line >= 1 => line,
+                _ => {
+                    let _ = writeln!(
+                        self.writer,
+                        "error: '{text}' is not a line number (usage: list [line])"
+                    );
+                    return;
+                }
+            },
+            None => frame.line.unwrap_or(1),
+        };
         let total = u32::try_from(info.source.lines().count()).unwrap_or(u32::MAX);
+        if center > total {
+            let _ = writeln!(
+                self.writer,
+                "error: line {center} is past the end of {} ({total} lines)",
+                info.file
+            );
+            return;
+        }
         let start = center.saturating_sub(5).max(1);
         let end = center.saturating_add(5).min(total.max(1));
         for line in start..=end {

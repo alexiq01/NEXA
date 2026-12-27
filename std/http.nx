@@ -4,7 +4,11 @@ module http;
 //
 // Honest limits: this speaks HTTP/1.0 with `Connection: close` and
 // reads the response until the server closes. There is no TLS
-// (https URLs do not work), no redirect following, no chunked
+// (https URLs do not work): real TLS needs certificate
+// verification against a trust store, and NEXA has no subprocess
+// intrinsic, so a pure-NEXA module cannot shell out to
+// curl/openssl either — that would take a new intrinsic across
+// the VM, native and WASM targets. No redirect following, no chunked
 // transfer decoding (HTTP/1.0 servers do not chunk), no compression,
 // and no timeout of its own — wrap the call in a `resource` timeout
 // contract if the peer might hang. Every operation blocks the

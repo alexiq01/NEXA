@@ -1,0 +1,676 @@
+module xml;
+
+// XML basics, in pure NEXA: escaping, entity decoding, a
+// well-formedness check, and pulling text or an attribute out of
+// the first element with a given tag name.
+//
+// This is deliberately not a full XML parser. There is no DOM, no
+// namespace processing (a tag name is matched exactly, colon and
+// all), no DTD or external entities (a `<!DOCTYPE ...>` declaration
+// is skipped, an internal subset `[...]` is an error), and no
+// schema validation. `validate` checks the well-formedness rules
+// that matter for hand-written and generated documents: one root
+// element, matched tags, quoted attributes without duplicates,
+// known entities only, comments/CDATA/processing instructions
+// terminated, and no raw `<` or `&` in text. Nesting deeper than
+// 256 elements is rejected.
+//
+// `text_of` returns the character content of the first `<tag>`
+// element: nested tags are removed, CDATA is taken literally,
+// comments are dropped and entities are decoded. `attr_of` returns
+// the decoded value of an attribute on the first `<tag>` element.
+// Both return None when there is no such element/attribute or the
+// markup around it is malformed; run `validate` first when the
+// whole document must be checked.
+//
+// Positions in errors count Unicode scalar values (chars).
+
+fn peek(text: &String, pos: i64) -> i64 {
+    return __nexa_str_char_at(text, pos);
+}
+
+fn error_at(pos: i64, what: &String) -> String {
+    return f"invalid XML at character {pos}: {what}";
+}
+
+fn is_space(code: i64) -> bool {
+    return code == 32 || code == 9 || code == 10 || code == 13;
+}
+
+fn is_name_start(code: i64) -> bool {
+    return code >= 65 && code <= 90 || code >= 97 && code <= 122 || code == 95 || code == 58 || code >= 128;
+}
+
+fn is_name_char(code: i64) -> bool {
+    return is_name_start(code) || code >= 48 && code <= 57 || code == 45 || code == 46;
+}
+
+// Whether `name` is a usable element/attribute name in this subset:
+// a letter, `_` or `:` (or any non-ASCII char), then letters,
+// digits, `-`, `.`, `_`, `:`.
+pub fn is_valid_name(name: &String) -> bool {
+    let len = __nexa_str_len(name);
+    if len == 0 || !is_name_start(peek(name, 0)) {
+        return false;
+    }
+    var i: i64 = 1;
+    while i < len {
+        if !is_name_char(peek(name, i)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Escape text content: `&`, `<` and `>` become entities.
+pub fn escape_text(text: &String) -> String {
+    var out: String = "";
+    var i: i64 = 0;
+    let len = __nexa_str_len(text);
+    while i < len {
+        let code = peek(text, i);
+        if code == 38 {
+            out = __nexa_str_concat(&out, &"&amp;");
+        } else if code == 60 {
+            out = __nexa_str_concat(&out, &"&lt;");
+        } else if code == 62 {
+            out = __nexa_str_concat(&out, &"&gt;");
+        } else {
+            out = __nexa_str_concat(&out, &__nexa_str_substr(text, i, 1));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Escape an attribute value delimited by double quotes: like
+// `escape_text`, plus `"` and the whitespace characters that XML
+// attribute normalization would otherwise fold to spaces.
+pub fn escape_attr(text: &String) -> String {
+    var out: String = "";
+    var i: i64 = 0;
+    let len = __nexa_str_len(text);
+    while i < len {
+        let code = peek(text, i);
+        if code == 38 {
+            out = __nexa_str_concat(&out, &"&amp;");
+        } else if code == 60 {
+            out = __nexa_str_concat(&out, &"&lt;");
+        } else if code == 62 {
+            out = __nexa_str_concat(&out, &"&gt;");
+        } else if code == 34 {
+            out = __nexa_str_concat(&out, &"&quot;");
+        } else if code == 9 {
+            out = __nexa_str_concat(&out, &"&#9;");
+        } else if code == 10 {
+            out = __nexa_str_concat(&out, &"&#10;");
+        } else if code == 13 {
+            out = __nexa_str_concat(&out, &"&#13;");
+        } else {
+            out = __nexa_str_concat(&out, &__nexa_str_substr(text, i, 1));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn hex_value(code: i64) -> i64 {
+    if code >= 48 && code <= 57 {
+        return code - 48;
+    }
+    if code >= 97 && code <= 102 {
+        return code - 87;
+    }
+    if code >= 65 && code <= 70 {
+        return code - 55;
+    }
+    return -1;
+}
+
+struct ParsedEntity {
+    value: String,
+    pos: i64,
+}
+
+// Decode one entity at `start` (which points at `&`): the five
+// predefined entities and numeric character references. Unknown
+// entities, bare `&`, surrogates, NUL and other forbidden control
+// characters are errors.
+fn parse_entity(text: &String, start: i64) -> Result<ParsedEntity, String> {
+    var pos = start + 1;
+    if peek(text, pos) == 35 {
+        pos += 1;
+        var value: i64 = 0;
+        var digits: i64 = 0;
+        if peek(text, pos) == 120 {
+            pos += 1;
+            while hex_value(peek(text, pos)) >= 0 {
+                value = value * 16 + hex_value(peek(text, pos));
+                if value > 1114111 {
+                    return Err(error_at(start, &"character reference out of range"));
+                }
+                digits += 1;
+                pos += 1;
+            }
+        } else {
+            while peek(text, pos) >= 48 && peek(text, pos) <= 57 {
+                value = value * 10 + (peek(text, pos) - 48);
+                if value > 1114111 {
+                    return Err(error_at(start, &"character reference out of range"));
+                }
+                digits += 1;
+                pos += 1;
+            }
+        }
+        if digits == 0 || peek(text, pos) != 59 {
+            return Err(error_at(start, &"malformed character reference"));
+        }
+        if value == 0 || value >= 55296 && value <= 57343 || value < 32 && value != 9 && value != 10 && value != 13 {
+            return Err(error_at(start, &"character reference is not a valid XML character"));
+        }
+        return Ok(ParsedEntity { value: __nexa_char_to_string(value as char), pos: pos + 1 });
+    }
+    let name_start = pos;
+    while is_name_char(peek(text, pos)) && peek(text, pos) != 58 {
+        pos += 1;
+    }
+    if pos == name_start || peek(text, pos) != 59 {
+        return Err(error_at(start, &"bare & or malformed entity (use &amp;)"));
+    }
+    let name = __nexa_str_substr(text, name_start, pos - name_start);
+    var value: String = "";
+    if name == "amp" {
+        value = "&";
+    } else if name == "lt" {
+        value = "<";
+    } else if name == "gt" {
+        value = ">";
+    } else if name == "quot" {
+        value = "\"";
+    } else if name == "apos" {
+        value = "'";
+    } else {
+        return Err(error_at(start, &f"unknown entity &{name};"));
+    }
+    return Ok(ParsedEntity { value: value, pos: pos + 1 });
+}
+
+// Decode entities in `text`. Raw `<` is left as-is here (this is a
+// string operation, not a document check; `validate` rejects it in
+// document text).
+pub fn unescape(text: &String) -> Result<String, String> {
+    var out: String = "";
+    var pos: i64 = 0;
+    let len = __nexa_str_len(text);
+    while pos < len {
+        if peek(text, pos) == 38 {
+            let entity = parse_entity(text, pos)?;
+            out = __nexa_str_concat(&out, &entity.value);
+            pos = entity.pos;
+        } else {
+            out = __nexa_str_concat(&out, &__nexa_str_substr(text, pos, 1));
+            pos += 1;
+        }
+    }
+    return Ok(out);
+}
+
+fn starts_with_at(text: &String, pos: i64, prefix: &String) -> bool {
+    let count = __nexa_str_len(prefix);
+    if pos + count > __nexa_str_len(text) {
+        return false;
+    }
+    return __nexa_str_substr(text, pos, count) == *prefix;
+}
+
+// Index of `needle` in `text` at or after `from`, or -1.
+fn index_of(text: &String, needle: &String, from: i64) -> i64 {
+    let len = __nexa_str_len(text);
+    let count = __nexa_str_len(needle);
+    var pos = from;
+    while pos + count <= len {
+        if __nexa_str_substr(text, pos, count) == *needle {
+            return pos;
+        }
+        pos += 1;
+    }
+    return -1;
+}
+
+fn skip_space(text: &String, start: i64) -> i64 {
+    var pos = start;
+    while is_space(peek(text, pos)) {
+        pos += 1;
+    }
+    return pos;
+}
+
+struct Tag {
+    name: String,
+    // Position just past `>`.
+    pos: i64,
+    self_closing: bool,
+    // Attribute names/values (decoded), in source order.
+    attr_names: Vector<String>,
+    attr_values: Vector<String>,
+}
+
+// Parse an opening or self-closing tag; `start` points at `<` and
+// the next char is a name start. Attribute values must be quoted
+// and may not contain a raw `<`; entities are decoded.
+fn parse_open_tag(text: &String, start: i64) -> Result<Tag, String> {
+    var pos = start + 1;
+    let name_start = pos;
+    while is_name_char(peek(text, pos)) {
+        pos += 1;
+    }
+    let name = __nexa_str_substr(text, name_start, pos - name_start);
+    var attr_names: Vector<String> = [];
+    var attr_values: Vector<String> = [];
+    while true {
+        let before_space = pos;
+        pos = skip_space(text, pos);
+        let code = peek(text, pos);
+        if code == 62 {
+            return Ok(Tag { name: name, pos: pos + 1, self_closing: false, attr_names: attr_names, attr_values: attr_values });
+        }
+        if code == 47 && peek(text, pos + 1) == 62 {
+            return Ok(Tag { name: name, pos: pos + 2, self_closing: true, attr_names: attr_names, attr_values: attr_values });
+        }
+        if code < 0 {
+            return Err(error_at(start, &"unterminated tag"));
+        }
+        if pos == before_space {
+            return Err(error_at(pos, &"expected whitespace before an attribute"));
+        }
+        if !is_name_start(code) {
+            return Err(error_at(pos, &"expected an attribute name"));
+        }
+        let attr_start = pos;
+        while is_name_char(peek(text, pos)) {
+            pos += 1;
+        }
+        let attr_name = __nexa_str_substr(text, attr_start, pos - attr_start);
+        var existing: i64 = 0;
+        while existing < __nexa_vec_len_str(&attr_names) {
+            if __nexa_vec_get_str(&attr_names, existing) == attr_name {
+                return Err(error_at(attr_start, &f"duplicate attribute `{attr_name}`"));
+            }
+            existing += 1;
+        }
+        pos = skip_space(text, pos);
+        if peek(text, pos) != 61 {
+            return Err(error_at(pos, &"expected = after an attribute name"));
+        }
+        pos = skip_space(text, pos + 1);
+        let quote = peek(text, pos);
+        if quote != 34 && quote != 39 {
+            return Err(error_at(pos, &"attribute values must be quoted"));
+        }
+        pos += 1;
+        var value: String = "";
+        while true {
+            let inner = peek(text, pos);
+            if inner < 0 {
+                return Err(error_at(start, &"unterminated attribute value"));
+            }
+            if inner == quote {
+                pos += 1;
+                break;
+            }
+            if inner == 60 {
+                return Err(error_at(pos, &"raw < in an attribute value"));
+            }
+            if inner == 38 {
+                let entity = parse_entity(text, pos)?;
+                value = __nexa_str_concat(&value, &entity.value);
+                pos = entity.pos;
+            } else if inner == 9 || inner == 10 || inner == 13 {
+                // XML attribute normalization folds literal
+                // whitespace to a space.
+                value = __nexa_str_concat(&value, &" ");
+                pos += 1;
+            } else {
+                value = __nexa_str_concat(&value, &__nexa_str_substr(text, pos, 1));
+                pos += 1;
+            }
+        }
+        __nexa_vec_push_str(&mut attr_names, attr_name);
+        __nexa_vec_push_str(&mut attr_values, value);
+    }
+    return Err(error_at(start, &"unterminated tag"));
+}
+
+// Skip a comment, CDATA section, processing instruction or DOCTYPE
+// at `start` (`<!` or `<?`). Returns the position just past it, or
+// -2 when `start` is none of those. CDATA content, when requested
+// through `cdata_out`, is appended to it.
+fn skip_markup(text: &String, start: i64, cdata_out: &mut Vector<String>) -> Result<i64, String> {
+    if starts_with_at(text, start, &"<!--") {
+        let end = index_of(text, &"-->", start + 4);
+        if end < 0 {
+            return Err(error_at(start, &"unterminated comment"));
+        }
+        if index_of(text, &"--", start + 4) < end {
+            return Err(error_at(start, &"-- inside a comment"));
+        }
+        return Ok(end + 3);
+    }
+    if starts_with_at(text, start, &"<![CDATA[") {
+        let end = index_of(text, &"]]>", start + 9);
+        if end < 0 {
+            return Err(error_at(start, &"unterminated CDATA section"));
+        }
+        __nexa_vec_push_str(cdata_out, __nexa_str_substr(text, start + 9, end - (start + 9)));
+        return Ok(end + 3);
+    }
+    if starts_with_at(text, start, &"<?") {
+        let end = index_of(text, &"?>", start + 2);
+        if end < 0 {
+            return Err(error_at(start, &"unterminated processing instruction"));
+        }
+        return Ok(end + 2);
+    }
+    if starts_with_at(text, start, &"<!DOCTYPE") {
+        var pos = start + 9;
+        var quote: i64 = 0;
+        while pos < __nexa_str_len(text) {
+            let code = peek(text, pos);
+            if quote != 0 {
+                if code == quote {
+                    quote = 0;
+                }
+            } else if code == 34 || code == 39 {
+                quote = code;
+            } else if code == 91 {
+                return Err(error_at(start, &"DOCTYPE internal subsets are not supported"));
+            } else if code == 62 {
+                return Ok(pos + 1);
+            }
+            pos += 1;
+        }
+        return Err(error_at(start, &"unterminated DOCTYPE"));
+    }
+    return Ok(-2);
+}
+
+// Check the well-formedness subset described at the top of this
+// file. The error names the character position of the problem.
+pub fn validate(text: &String) -> Result<Unit, String> {
+    let len = __nexa_str_len(text);
+    var pos: i64 = 0;
+    if peek(text, 0) == 65279 {
+        pos = 1;
+    }
+    var stack: Vector<String> = [];
+    var saw_root = false;
+    var closed_root = false;
+    while pos < len {
+        let code = peek(text, pos);
+        if code == 60 {
+            var scratch: Vector<String> = [];
+            let skipped = skip_markup(text, pos, &mut scratch)?;
+            if skipped >= 0 {
+                if starts_with_at(text, pos, &"<![CDATA[") && __nexa_vec_len_str(&stack) == 0 {
+                    return Err(error_at(pos, &"CDATA outside the root element"));
+                }
+                pos = skipped;
+                continue;
+            }
+            if peek(text, pos + 1) == 47 {
+                // Closing tag.
+                var name_pos = pos + 2;
+                if !is_name_start(peek(text, name_pos)) {
+                    return Err(error_at(pos, &"malformed closing tag"));
+                }
+                let name_start = name_pos;
+                while is_name_char(peek(text, name_pos)) {
+                    name_pos += 1;
+                }
+                let name = __nexa_str_substr(text, name_start, name_pos - name_start);
+                name_pos = skip_space(text, name_pos);
+                if peek(text, name_pos) != 62 {
+                    return Err(error_at(pos, &"malformed closing tag"));
+                }
+                let depth = __nexa_vec_len_str(&stack);
+                if depth == 0 {
+                    return Err(error_at(pos, &f"closing tag </{name}> with no open element"));
+                }
+                let open = __nexa_vec_pop_str(&mut stack);
+                if open != name {
+                    return Err(error_at(pos, &f"closing tag </{name}> does not match <{open}>"));
+                }
+                if __nexa_vec_len_str(&stack) == 0 {
+                    closed_root = true;
+                }
+                pos = name_pos + 1;
+                continue;
+            }
+            if !is_name_start(peek(text, pos + 1)) {
+                return Err(error_at(pos, &"raw < in text (use &lt;)"));
+            }
+            if closed_root {
+                return Err(error_at(pos, &"more than one root element"));
+            }
+            let tag = parse_open_tag(text, pos)?;
+            saw_root = true;
+            let tag_pos = tag.pos;
+            if tag.self_closing {
+                if __nexa_vec_len_str(&stack) == 0 {
+                    closed_root = true;
+                }
+            } else {
+                if __nexa_vec_len_str(&stack) >= 256 {
+                    return Err(error_at(pos, &"elements nested too deeply"));
+                }
+                __nexa_vec_push_str(&mut stack, tag.name);
+            }
+            pos = tag_pos;
+            continue;
+        }
+        if code == 38 {
+            if __nexa_vec_len_str(&stack) == 0 {
+                return Err(error_at(pos, &"entity outside the root element"));
+            }
+            let entity = parse_entity(text, pos)?;
+            pos = entity.pos;
+            continue;
+        }
+        if starts_with_at(text, pos, &"]]>") {
+            return Err(error_at(pos, &"]]> in text"));
+        }
+        if code < 32 && code != 9 && code != 10 && code != 13 {
+            return Err(error_at(pos, &"control character in text"));
+        }
+        if __nexa_vec_len_str(&stack) == 0 && !is_space(code) {
+            return Err(error_at(pos, &"text outside the root element"));
+        }
+        pos += 1;
+    }
+    if __nexa_vec_len_str(&stack) > 0 {
+        let open = __nexa_vec_get_str(&stack, __nexa_vec_len_str(&stack) - 1);
+        return Err(error_at(len, &f"unclosed element <{open}>"));
+    }
+    if !saw_root {
+        return Err(error_at(0, &"no root element"));
+    }
+    return Ok(());
+}
+
+pub fn is_valid(text: &String) -> bool {
+    match validate(text) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+// The decoded value of attribute `attr` on the first `<tag>`
+// element, or None.
+pub fn attr_of(text: &String, tag: &String, attr: &String) -> Option<String> {
+    let len = __nexa_str_len(text);
+    var pos: i64 = 0;
+    while pos < len {
+        if peek(text, pos) == 60 {
+            var scratch: Vector<String> = [];
+            match skip_markup(text, pos, &mut scratch) {
+                Ok(skipped) => {
+                    if skipped >= 0 {
+                        pos = skipped;
+                        continue;
+                    }
+                }
+                Err(_) => {
+                    return None;
+                }
+            }
+            if is_name_start(peek(text, pos + 1)) {
+                match parse_open_tag(text, pos) {
+                    Ok(parsed) => {
+                        if parsed.name == *tag {
+                            var i: i64 = 0;
+                            while i < __nexa_vec_len_str(&parsed.attr_names) {
+                                if __nexa_vec_get_str(&parsed.attr_names, i) == *attr {
+                                    return Some(__nexa_vec_get_str(&parsed.attr_values, i));
+                                }
+                                i += 1;
+                            }
+                            return None;
+                        }
+                        pos = parsed.pos;
+                        continue;
+                    }
+                    Err(_) => {
+                        return None;
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+    return None;
+}
+
+// The character content of the first `<tag>` element (nested tags
+// removed, CDATA literal, entities decoded), or None. A
+// self-closing element has empty text.
+pub fn text_of(text: &String, tag: &String) -> Option<String> {
+    let len = __nexa_str_len(text);
+    var pos: i64 = 0;
+    while pos < len {
+        if peek(text, pos) == 60 {
+            var scratch: Vector<String> = [];
+            match skip_markup(text, pos, &mut scratch) {
+                Ok(skipped) => {
+                    if skipped >= 0 {
+                        pos = skipped;
+                        continue;
+                    }
+                }
+                Err(_) => {
+                    return None;
+                }
+            }
+            if is_name_start(peek(text, pos + 1)) {
+                match parse_open_tag(text, pos) {
+                    Ok(parsed) => {
+                        if parsed.name == *tag {
+                            if parsed.self_closing {
+                                return Some("");
+                            }
+                            return element_text(text, tag, parsed.pos);
+                        }
+                        pos = parsed.pos;
+                        continue;
+                    }
+                    Err(_) => {
+                        return None;
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+    return None;
+}
+
+// Character content from just past `<tag ...>` to its matching
+// `</tag>`, counting nested elements with the same name.
+fn element_text(text: &String, tag: &String, start: i64) -> Option<String> {
+    let len = __nexa_str_len(text);
+    var out: String = "";
+    var depth: i64 = 1;
+    var pos = start;
+    while pos < len {
+        let code = peek(text, pos);
+        if code == 60 {
+            var cdata: Vector<String> = [];
+            match skip_markup(text, pos, &mut cdata) {
+                Ok(skipped) => {
+                    if skipped >= 0 {
+                        var i: i64 = 0;
+                        while i < __nexa_vec_len_str(&cdata) {
+                            out = __nexa_str_concat(&out, &__nexa_vec_get_str(&cdata, i));
+                            i += 1;
+                        }
+                        pos = skipped;
+                        continue;
+                    }
+                }
+                Err(_) => {
+                    return None;
+                }
+            }
+            if peek(text, pos + 1) == 47 {
+                var name_pos = pos + 2;
+                let name_start = name_pos;
+                while is_name_char(peek(text, name_pos)) {
+                    name_pos += 1;
+                }
+                let name = __nexa_str_substr(text, name_start, name_pos - name_start);
+                name_pos = skip_space(text, name_pos);
+                if peek(text, name_pos) != 62 {
+                    return None;
+                }
+                if name == *tag {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(out);
+                    }
+                }
+                pos = name_pos + 1;
+                continue;
+            }
+            if is_name_start(peek(text, pos + 1)) {
+                match parse_open_tag(text, pos) {
+                    Ok(parsed) => {
+                        if parsed.name == *tag && !parsed.self_closing {
+                            depth += 1;
+                        }
+                        pos = parsed.pos;
+                        continue;
+                    }
+                    Err(_) => {
+                        return None;
+                    }
+                }
+            }
+            return None;
+        }
+        if code == 38 {
+            match parse_entity(text, pos) {
+                Ok(entity) => {
+                    out = __nexa_str_concat(&out, &entity.value);
+                    pos = entity.pos;
+                    continue;
+                }
+                Err(_) => {
+                    return None;
+                }
+            }
+        }
+        out = __nexa_str_concat(&out, &__nexa_str_substr(text, pos, 1));
+        pos += 1;
+    }
+    return None;
+}

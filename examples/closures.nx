@@ -56,13 +56,11 @@ fn main() -> i32 {
     print(add_five(37));
 
     // Store closures in structs and vectors.
-    let greeter = Greeter {
-        greet: |name| "hello " + *name,
-    };
-    print((greeter.greet)(&"nexa"));
+    let greeter = Greeter { greet: |name| "hello " + *name };
+    print(greeter.greet(&"nexa"));
     var fns: Vector<fn(i64) -> i64> = [|x| x + 100, double];
-    print((fns[0])(1));
-    print((fns[1])(2));
+    print(fns[0](1));
+    print(fns[1](2));
 
     // Higher-order vector functions. The generic forms borrow each
     // element; the concrete forms pass values.

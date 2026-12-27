@@ -775,17 +775,21 @@ impl Vm<'_, '_> {
                 args.len()
             )));
         }
-        let mut locals: Vec<Cell> = (0..func.locals).map(|_| cell(Value::Unit)).collect();
-        for (index, arg) in args.into_iter().enumerate() {
-            if let Some(slot) = locals.get_mut(index + 1) {
-                *slot = cell(arg);
-            }
+        // Build locals directly: slot 0 is reserved, args follow, the
+        // rest start as Unit. (Previously every slot was allocated as
+        // Unit first and arg slots were then replaced, wasting an
+        // allocation per argument on every call.)
+        let mut locals: Vec<Cell> = Vec::with_capacity(usize::from(func.locals));
+        locals.push(cell(Value::Unit));
+        locals.extend(args.into_iter().map(cell));
+        while locals.len() < usize::from(func.locals) {
+            locals.push(cell(Value::Unit));
         }
         Ok(Frame {
             function,
             pc: 0,
             locals,
-            stack: Vec::new(),
+            stack: Vec::with_capacity(16),
         })
     }
 

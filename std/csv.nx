@@ -1,0 +1,187 @@
+module csv;
+
+// CSV reading and writing (RFC 4180 shape), in pure NEXA.
+//
+// `parse` reads a whole document into rows of fields. Records are
+// separated by CRLF, LF or a bare CR; a trailing separator does not
+// add an extra row, and empty input has zero rows. A field may be
+// quoted with `"` only when the quote is the field's first
+// character; inside a quoted field `""` is one quote and commas and
+// newlines are literal. Spaces are part of the field (never
+// trimmed). A quote inside an unquoted field, characters after a
+// closing quote, or an unterminated quoted field are errors naming
+// the character position. One leading UTF-8 byte-order mark
+// (U+FEFF) is skipped, as spreadsheet exports often add it.
+//
+// `format` writes rows with LF separators and a trailing LF;
+// `format_record` writes one record with no separator. A field is
+// quoted exactly when it contains a comma, quote, CR or LF (quotes
+// doubled), except that a record with a single empty field is
+// written as `""` so it does not read back as zero rows. Formatting
+// then parsing returns the original rows.
+//
+// Positions count Unicode scalar values (chars).
+
+fn peek(text: &String, pos: i64) -> i64 {
+    return __nexa_str_char_at(text, pos);
+}
+
+fn error_at(pos: i64, what: &String) -> String {
+    return f"invalid CSV at character {pos}: {what}";
+}
+
+struct ParsedField {
+    value: String,
+    // Position just past the field: at a comma, a record separator,
+    // or the end of the text.
+    pos: i64,
+}
+
+fn parse_field(text: &String, start: i64) -> Result<ParsedField, String> {
+    let len = __nexa_str_len(text);
+    if peek(text, start) == 34 {
+        var out: String = "";
+        var pos = start + 1;
+        while true {
+            let code = peek(text, pos);
+            if code < 0 {
+                return Err(error_at(start, &"unterminated quoted field"));
+            }
+            if code == 34 {
+                if peek(text, pos + 1) == 34 {
+                    out = __nexa_str_concat(&out, &"\"");
+                    pos += 2;
+                    continue;
+                }
+                pos += 1;
+                break;
+            }
+            out = __nexa_str_concat(&out, &__nexa_str_substr(text, pos, 1));
+            pos += 1;
+        }
+        let after = peek(text, pos);
+        if pos < len && after != 44 && after != 10 && after != 13 {
+            return Err(error_at(pos, &"unexpected character after closing quote"));
+        }
+        return Ok(ParsedField { value: out, pos: pos });
+    }
+    var pos = start;
+    while pos < len {
+        let code = peek(text, pos);
+        if code == 44 || code == 10 || code == 13 {
+            break;
+        }
+        if code == 34 {
+            return Err(error_at(pos, &"quote inside an unquoted field"));
+        }
+        pos += 1;
+    }
+    return Ok(ParsedField { value: __nexa_str_substr(text, start, pos - start), pos: pos });
+}
+
+// Parse a whole CSV document into rows of fields.
+pub fn parse(text: &String) -> Result<Vector<Vector<String>>, String> {
+    var rows: Vector<Vector<String>> = [];
+    let len = __nexa_str_len(text);
+    var pos: i64 = 0;
+    if peek(text, 0) == 65279 {
+        pos = 1;
+    }
+    while pos < len {
+        var row: Vector<String> = [];
+        while true {
+            let field = parse_field(text, pos)?;
+            pos = field.pos;
+            __nexa_vec_push_str(&mut row, field.value);
+            if peek(text, pos) == 44 {
+                pos += 1;
+                // A trailing comma means a final empty field, which
+                // the next parse_field call produces at the
+                // separator or end of text.
+                continue;
+            }
+            break;
+        }
+        __nexa_vec_push(&mut rows, row);
+        // Consume one record separator: CRLF, LF or bare CR.
+        if peek(text, pos) == 13 && peek(text, pos + 1) == 10 {
+            pos += 2;
+        } else if peek(text, pos) == 10 || peek(text, pos) == 13 {
+            pos += 1;
+        }
+    }
+    return Ok(rows);
+}
+
+// Parse one record (no record separator outside quotes). A trailing
+// CRLF/LF/CR is accepted and ignored.
+pub fn parse_record(text: &String) -> Result<Vector<String>, String> {
+    let rows = parse(text)?;
+    let count = __nexa_vec_len(&rows);
+    if count == 0 {
+        var empty: Vector<String> = [];
+        __nexa_vec_push_str(&mut empty, "");
+        return Ok(empty);
+    }
+    if count > 1 {
+        return Err("invalid CSV: expected a single record");
+    }
+    return Ok(rows[0]);
+}
+
+// One field as CSV text: quoted (with quotes doubled) exactly when
+// it contains a comma, quote, CR or LF.
+pub fn format_field(field: &String) -> String {
+    let needs_quotes = __nexa_str_contains(field, &",") || __nexa_str_contains(field, &"\"") || __nexa_str_contains(field, &"\n") || __nexa_str_contains(field, &"\r");
+    if !needs_quotes {
+        return __nexa_str_concat(field, &"");
+    }
+    var out: String = "\"";
+    var i: i64 = 0;
+    let len = __nexa_str_len(field);
+    while i < len {
+        if peek(field, i) == 34 {
+            out = __nexa_str_concat(&out, &"\"\"");
+        } else {
+            out = __nexa_str_concat(&out, &__nexa_str_substr(field, i, 1));
+        }
+        i += 1;
+    }
+    out = __nexa_str_concat(&out, &"\"");
+    return out;
+}
+
+// One record as CSV text, with no trailing separator. A record
+// with no fields formats as the empty string; a single empty field
+// formats as `""`.
+pub fn format_record(fields: &Vector<String>) -> String {
+    let count = __nexa_vec_len_str(fields);
+    if count == 1 && __nexa_str_len(&__nexa_vec_get_str(fields, 0)) == 0 {
+        return "\"\"";
+    }
+    var out: String = "";
+    var i: i64 = 0;
+    while i < count {
+        if i > 0 {
+            out = __nexa_str_concat(&out, &",");
+        }
+        let field = __nexa_vec_get_str(fields, i);
+        out = __nexa_str_concat(&out, &format_field(&field));
+        i += 1;
+    }
+    return out;
+}
+
+// Rows as a CSV document: LF separators, trailing LF when there is
+// at least one row, empty string for no rows.
+pub fn format(rows: &Vector<Vector<String>>) -> String {
+    var out: String = "";
+    var i: i64 = 0;
+    let count = __nexa_vec_len(rows);
+    while i < count {
+        out = __nexa_str_concat(&out, &format_record(&rows[i]));
+        out = __nexa_str_concat(&out, &"\n");
+        i += 1;
+    }
+    return out;
+}
