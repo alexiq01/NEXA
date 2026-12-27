@@ -54,7 +54,7 @@ pub fn yield_now() {
 // it does not cancel them — call `group_cancel_all` first for
 // structured cancellation.
 pub struct TaskGroup<T> {
-    handles: Vector<Task<T>>
+    handles: Vector<Task<T>>,
 }
 
 pub fn group_new<T>() -> TaskGroup<T> {
@@ -121,18 +121,22 @@ pub fn group_join<T>(group: TaskGroup<T>) -> Vector<T> {
 pub enum Select2<A, B> {
     First(A),
     Second(B),
-    Timeout
+    Timeout,
 }
 
 pub fn select2<A, B>(first: &Channel<A>, second: &Channel<B>, timeout_ms: i64) -> Select2<A, B> {
     var waited: i64 = 0;
     while true {
         match first.try_recv() {
-            Some(value) => { return Select2::First(value); }
+            Some(value) => {
+                return Select2::First(value);
+            }
             None => {}
         }
         match second.try_recv() {
-            Some(value) => { return Select2::Second(value); }
+            Some(value) => {
+                return Select2::Second(value);
+            }
             None => {}
         }
         if waited >= timeout_ms {

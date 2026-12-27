@@ -30,19 +30,19 @@ fn main() -> i32 {
     let handle = spawn slow();
     match handle.await_timeout(50) {
         Some(value) => print(value),
-        None => print("timed out")
+        None => print("timed out"),
     }
 
     // Channel timeouts return Option instead of blocking forever.
     let ch: Channel<i64> = channel();
     match ch.try_recv() {
         Some(value) => print(value),
-        None => print("empty")
+        None => print("empty"),
     }
     ch.send(42);
     match ch.recv_timeout(1000) {
         Some(value) => print(value),
-        None => print("timed out")
+        None => print("timed out"),
     }
 
     // Two-channel select with timeout (polling; first channel wins
@@ -53,7 +53,7 @@ fn main() -> i32 {
     match concurrency::select2(&a, &b, 1000) {
         concurrency::Select2::First(value) => print(value),
         concurrency::Select2::Second(value) => print(value),
-        concurrency::Select2::Timeout => print("timed out")
+        concurrency::Select2::Timeout => print("timed out"),
     }
     return 0;
 }

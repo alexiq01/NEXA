@@ -1,0 +1,900 @@
+module regex;
+
+// Regular expressions, written in pure NEXA. The pattern is compiled
+// to a Thompson NFA and run with a Pike VM simulation: the thread
+// simulation is linear in the text for a fixed pattern and there
+// is no backtracking, so no catastrophic exponential case like
+// `(a+)+$` on a long non-matching string. (Char indexing itself
+// scans from the start of the string, as everywhere in std, so
+// very long texts are still quadratic in that intrinsic.)
+//
+// Supported subset (anything else is an error from `validate`, never
+// a silent misread):
+//
+// - literal characters, `.` (any char except newline)
+// - anchors `^` (start of text) and `$` (end of text, or just
+//   before a final newline); no multiline mode
+// - greedy quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`
+//   (bounds at most 1000) and their lazy forms `*?`, `+?`, `??`,
+//   `{n,m}?`
+// - character classes `[...]`, `[^...]`, ranges `a-z`, a literal
+//   `]` first or `-` at either end, and `\d`/`\w`/`\s` inside
+// - escapes `\d \D \w \W \s \S` (ASCII definitions: `\d` is
+//   `[0-9]`, `\w` is `[A-Za-z0-9_]`, `\s` is `[ \t\n\r\f\v]`),
+//   `\n \r \t \f \v \0`, and `\` before any punctuation for that
+//   literal character
+// - groups `(...)` and `(?:...)` for grouping only, and
+//   alternation `|`; leftmost match wins, then the usual greedy /
+//   alternation preference order
+//
+// Not supported (errors, with the pattern position): capture-group
+// extraction, backreferences, lookaround, flags such as `(?i)`,
+// `\b` and other letter escapes, `\D`/`\W`/`\S` inside `[...]`,
+// quantifiers with nothing to repeat or after an anchor. A `{` that
+// does not start a `{n...}` quantifier is a literal `{`.
+//
+// Positions and lengths count Unicode scalar values (chars), like
+// `std::strings`. Patterns compiling to more than 10000 NFA
+// instructions, or nested more than 128 groups deep, are rejected.
+
+pub struct Match {
+    pub start: i64,
+    pub end: i64,
+    pub text: String,
+}
+
+// NFA instruction opcodes. `xs`/`ys` hold the operands: the char
+// code for CHAR, the class index for CLASS, jump targets for
+// SPLIT/JMP. `nexts` is the successor instruction for the
+// consuming and anchor instructions.
+const OP_CHAR: i64 = 0;
+const OP_ANY: i64 = 1;
+const OP_CLASS: i64 = 2;
+const OP_SPLIT: i64 = 3;
+const OP_JMP: i64 = 4;
+const OP_BOL: i64 = 5;
+const OP_EOL: i64 = 6;
+const OP_MATCH: i64 = 7;
+const MAX_INSTRUCTIONS: i64 = 10000;
+const MAX_DEPTH: i64 = 128;
+const MAX_REPEAT: i64 = 1000;
+
+struct Compiler {
+    pattern: String,
+    pos: i64,
+    start: i64,
+    ops: Vector<i64>,
+    xs: Vector<i64>,
+    ys: Vector<i64>,
+    nexts: Vector<i64>,
+    // Character classes: class i is ranges[class_start[i] ..
+    //    // class_start[i] + class_len[i]] as (lo, hi) codepoint pairs,
+    // negated when class_neg[i] is 1.
+    class_neg: Vector<i64>,
+    class_start: Vector<i64>,
+    class_len: Vector<i64>,
+    ranges: Vector<i64>,
+}
+
+// A compiled fragment: entry instruction plus the dangling operand
+// slots to patch to whatever comes next. A slot is encoded as
+// instruction * 4 + (0 for xs, 1 for ys, 2 for nexts).
+struct Frag {
+    start: i64,
+    outs: Vector<i64>,
+}
+
+struct Atom {
+    frag: Frag,
+    anchor: bool,
+}
+
+fn peek(c: &Compiler) -> i64 {
+    return __nexa_str_char_at(&c.pattern, c.pos);
+}
+
+fn peek_at(c: &Compiler, offset: i64) -> i64 {
+    return __nexa_str_char_at(&c.pattern, c.pos + offset);
+}
+
+fn error_at(pos: i64, what: &String) -> String {
+    return f"invalid regex at character {pos}: {what}";
+}
+
+fn is_digit(code: i64) -> bool {
+    return code >= 48 && code <= 57;
+}
+
+fn is_alpha(code: i64) -> bool {
+    return code >= 65 && code <= 90 || code >= 97 && code <= 122;
+}
+
+fn emit(c: &mut Compiler, op: i64, x: i64, y: i64) -> i64 {
+    let index = __nexa_vec_len_i64(&c.ops);
+    __nexa_vec_push_i64(&mut c.ops, op);
+    __nexa_vec_push_i64(&mut c.xs, x);
+    __nexa_vec_push_i64(&mut c.ys, y);
+    __nexa_vec_push_i64(&mut c.nexts, -1);
+    return index;
+}
+
+fn single_out(instruction: i64, slot: i64) -> Vector<i64> {
+    var outs: Vector<i64> = [];
+    __nexa_vec_push_i64(&mut outs, instruction * 4 + slot);
+    return outs;
+}
+
+fn patch(c: &mut Compiler, outs: &Vector<i64>, target: i64) {
+    var i: i64 = 0;
+    let count = __nexa_vec_len_i64(outs);
+    while i < count {
+        let encoded = __nexa_vec_get_i64(outs, i);
+        if encoded % 4 == 0 {
+            __nexa_vec_set_i64(&mut c.xs, encoded / 4, target);
+        } else if encoded % 4 == 1 {
+            __nexa_vec_set_i64(&mut c.ys, encoded / 4, target);
+        } else {
+            __nexa_vec_set_i64(&mut c.nexts, encoded / 4, target);
+        }
+        i += 1;
+    }
+}
+
+fn append_outs(into: &mut Vector<i64>, from: &Vector<i64>) {
+    var i: i64 = 0;
+    let count = __nexa_vec_len_i64(from);
+    while i < count {
+        __nexa_vec_push_i64(into, __nexa_vec_get_i64(from, i));
+        i += 1;
+    }
+}
+
+fn concat(c: &mut Compiler, left: Frag, right: Frag) -> Frag {
+    patch(c, &left.outs, right.start);
+    return Frag { start: left.start, outs: right.outs };
+}
+
+fn epsilon(c: &mut Compiler) -> Frag {
+    let jump = emit(c, OP_JMP, -1, 0);
+    return Frag { start: jump, outs: single_out(jump, 0) };
+}
+
+fn add_range(ranges: &mut Vector<i64>, lo: i64, hi: i64) {
+    __nexa_vec_push_i64(ranges, lo);
+    __nexa_vec_push_i64(ranges, hi);
+}
+
+// Ranges for \d, \w or \s (the caller handles \D/\W/\S negation).
+fn add_escape_class(ranges: &mut Vector<i64>, kind: i64) {
+    if kind == 100 {
+        // d
+        add_range(ranges, 48, 57);
+    } else if kind == 119 {
+        // w
+        add_range(ranges, 48, 57);
+        add_range(ranges, 65, 90);
+        add_range(ranges, 95, 95);
+        add_range(ranges, 97, 122);
+    } else {
+        // s: tab, LF, VT, FF, CR, space
+        add_range(ranges, 9, 13);
+        add_range(ranges, 32, 32);
+    }
+}
+
+fn store_class(c: &mut Compiler, negated: bool, ranges: &Vector<i64>) -> i64 {
+    let index = __nexa_vec_len_i64(&c.class_neg);
+    __nexa_vec_push_i64(&mut c.class_neg, if negated { 1 } else { 0 });
+    __nexa_vec_push_i64(&mut c.class_start, __nexa_vec_len_i64(&c.ranges));
+    __nexa_vec_push_i64(&mut c.class_len, __nexa_vec_len_i64(ranges));
+    append_outs(&mut c.ranges, ranges);
+    return index;
+}
+
+fn class_atom(c: &mut Compiler, negated: bool, ranges: &Vector<i64>) -> Atom {
+    let index = store_class(c, negated, ranges);
+    let instruction = emit(c, OP_CLASS, index, 0);
+    return Atom { frag: Frag { start: instruction, outs: single_out(instruction, 2) }, anchor: false };
+}
+
+// The codepoint an escape letter stands for, or -1 when the escape
+// is not a simple character escape. `kind` is the char after `\`.
+fn escape_char(kind: i64) -> i64 {
+    if kind == 110 {
+        return 10;
+    }
+    if kind == 114 {
+        return 13;
+    }
+    if kind == 116 {
+        return 9;
+    }
+    if kind == 102 {
+        return 12;
+    }
+    if kind == 118 {
+        return 11;
+    }
+    if kind == 48 {
+        return 0;
+    }
+    return -1;
+}
+
+// Parse one class item at c.pos (just past `[` or a previous item).
+// Returns the single codepoint, or -2 when the item added ranges
+// directly to `ranges` (a \d/\w/\s escape).
+fn parse_class_item(c: &mut Compiler, ranges: &mut Vector<i64>) -> Result<i64, String> {
+    let code = peek(c);
+    if code != 92 {
+        c.pos += 1;
+        return Ok(code);
+    }
+    let kind = peek_at(c, 1);
+    if kind < 0 {
+        return Err(error_at(c.pos, &"trailing backslash in character class"));
+    }
+    if kind == 100 || kind == 119 || kind == 115 {
+        add_escape_class(ranges, kind);
+        c.pos += 2;
+        return Ok(-2);
+    }
+    if kind == 68 || kind == 87 || kind == 83 {
+        return Err(error_at(c.pos, &"\\D, \\W and \\S are not supported inside [...]"));
+    }
+    let escaped = escape_char(kind);
+    if escaped >= 0 {
+        c.pos += 2;
+        return Ok(escaped);
+    }
+    if is_alpha(kind) || is_digit(kind) {
+        return Err(error_at(c.pos, &"unsupported escape in character class"));
+    }
+    c.pos += 2;
+    return Ok(kind);
+}
+
+fn parse_class(c: &mut Compiler) -> Result<Atom, String> {
+    // c.pos is just past `[`.
+    var negated = false;
+    if peek(c) == 94 {
+        negated = true;
+        c.pos += 1;
+    }
+    var ranges: Vector<i64> = [];
+    var first = true;
+    while true {
+        let code = peek(c);
+        if code < 0 {
+            return Err(error_at(c.pos, &"unterminated character class"));
+        }
+        if code == 93 && !first {
+            c.pos += 1;
+            break;
+        }
+        first = false;
+        let lo = parse_class_item(c, &mut ranges)?;
+        if lo == -2 {
+            continue;
+        }
+        // A `-` forms a range only when something other than `]`
+        // follows it; otherwise it is a literal `-` item next round.
+        if peek(c) == 45 && peek_at(c, 1) >= 0 && peek_at(c, 1) != 93 {
+            c.pos += 1;
+            var scratch: Vector<i64> = [];
+            let hi = parse_class_item(c, &mut scratch)?;
+            if hi == -2 {
+                return Err(error_at(c.pos, &"a class escape cannot be a range endpoint"));
+            }
+            if lo > hi {
+                return Err(error_at(c.pos, &"character class range is reversed"));
+            }
+            add_range(&mut ranges, lo, hi);
+        } else {
+            add_range(&mut ranges, lo, lo);
+        }
+    }
+    if __nexa_vec_len_i64(&ranges) == 0 {
+        return Err(error_at(c.pos, &"empty character class"));
+    }
+    return Ok(class_atom(c, negated, &ranges));
+}
+
+fn parse_atom(c: &mut Compiler, depth: i64) -> Result<Atom, String> {
+    let start = c.pos;
+    let code = peek(c);
+    if code < 0 {
+        return Err(error_at(start, &"unexpected end of pattern"));
+    }
+    c.pos += 1;
+    if code == 40 {
+        // (
+        if peek(c) == 63 {
+            if peek_at(c, 1) == 58 {
+                c.pos += 2;
+            } else {
+                return Err(error_at(start, &"only (?:...) group syntax is supported (no lookaround or flags)"));
+            }
+        }
+        if depth >= MAX_DEPTH {
+            return Err(error_at(start, &"groups nested too deeply"));
+        }
+        let inner = parse_alt(c, depth + 1)?;
+        if peek(c) != 41 {
+            return Err(error_at(start, &"unclosed group"));
+        }
+        c.pos += 1;
+        return Ok(Atom { frag: inner, anchor: false });
+    }
+    if code == 91 {
+        return parse_class(c);
+    }
+    if code == 46 {
+        let instruction = emit(c, OP_ANY, 0, 0);
+        return Ok(Atom { frag: Frag { start: instruction, outs: single_out(instruction, 2) }, anchor: false });
+    }
+    if code == 94 || code == 36 {
+        let instruction = emit(c, if code == 94 { OP_BOL } else { OP_EOL }, 0, 0);
+        return Ok(Atom { frag: Frag { start: instruction, outs: single_out(instruction, 2) }, anchor: true });
+    }
+    if code == 42 || code == 43 || code == 63 {
+        return Err(error_at(start, &"quantifier has nothing to repeat"));
+    }
+    if code == 41 {
+        return Err(error_at(start, &"unmatched )"));
+    }
+    if code == 92 {
+        let kind = peek(c);
+        if kind < 0 {
+            return Err(error_at(start, &"trailing backslash"));
+        }
+        c.pos += 1;
+        if kind == 100 || kind == 119 || kind == 115 {
+            var ranges: Vector<i64> = [];
+            add_escape_class(&mut ranges, kind);
+            return Ok(class_atom(c, false, &ranges));
+        }
+        if kind == 68 || kind == 87 || kind == 83 {
+            var ranges: Vector<i64> = [];
+            add_escape_class(&mut ranges, kind + 32);
+            return Ok(class_atom(c, true, &ranges));
+        }
+        let escaped = escape_char(kind);
+        if escaped >= 0 {
+            let instruction = emit(c, OP_CHAR, escaped, 0);
+            return Ok(Atom { frag: Frag { start: instruction, outs: single_out(instruction, 2) }, anchor: false });
+        }
+        if is_alpha(kind) || is_digit(kind) {
+            return Err(error_at(start, &"unsupported escape (no \\b, backreferences or unicode classes)"));
+        }
+        let instruction = emit(c, OP_CHAR, kind, 0);
+        return Ok(Atom { frag: Frag { start: instruction, outs: single_out(instruction, 2) }, anchor: false });
+    }
+    let instruction = emit(c, OP_CHAR, code, 0);
+    return Ok(Atom { frag: Frag { start: instruction, outs: single_out(instruction, 2) }, anchor: false });
+}
+
+fn apply_star(c: &mut Compiler, atom: Frag, lazy: bool) -> Frag {
+    let split = emit(c, OP_SPLIT, -1, -1);
+    patch(c, &atom.outs, split);
+    if lazy {
+        __nexa_vec_set_i64(&mut c.ys, split, atom.start);
+        return Frag { start: split, outs: single_out(split, 0) };
+    }
+    __nexa_vec_set_i64(&mut c.xs, split, atom.start);
+    return Frag { start: split, outs: single_out(split, 1) };
+}
+
+fn apply_plus(c: &mut Compiler, atom: Frag, lazy: bool) -> Frag {
+    let split = emit(c, OP_SPLIT, -1, -1);
+    patch(c, &atom.outs, split);
+    if lazy {
+        __nexa_vec_set_i64(&mut c.ys, split, atom.start);
+        return Frag { start: atom.start, outs: single_out(split, 0) };
+    }
+    __nexa_vec_set_i64(&mut c.xs, split, atom.start);
+    return Frag { start: atom.start, outs: single_out(split, 1) };
+}
+
+fn apply_question(c: &mut Compiler, atom: Frag, lazy: bool) -> Frag {
+    let split = emit(c, OP_SPLIT, -1, -1);
+    var outs = atom.outs;
+    if lazy {
+        __nexa_vec_set_i64(&mut c.ys, split, atom.start);
+        __nexa_vec_push_i64(&mut outs, split * 4);
+    } else {
+        __nexa_vec_set_i64(&mut c.xs, split, atom.start);
+        __nexa_vec_push_i64(&mut outs, split * 4 + 1);
+    }
+    return Frag { start: split, outs: outs };
+}
+
+struct Bounds {
+    min: i64,
+    // -1 means unbounded.
+    max: i64,
+}
+
+// Parse `{n}`, `{n,}`, `{n,m}` or `{,m}` (minimum 0); c.pos is at
+// `{` and what follows is known to start a bound.
+fn parse_bounds(c: &mut Compiler) -> Result<Bounds, String> {
+    let start = c.pos;
+    c.pos += 1;
+    var min: i64 = 0;
+    while is_digit(peek(c)) {
+        min = min * 10 + (peek(c) - 48);
+        if min > MAX_REPEAT {
+            return Err(error_at(start, &"repeat bound is too large (at most 1000)"));
+        }
+        c.pos += 1;
+    }
+    if peek(c) == 125 {
+        c.pos += 1;
+        return Ok(Bounds { min: min, max: min });
+    }
+    if peek(c) != 44 {
+        return Err(error_at(start, &"malformed {n,m} quantifier"));
+    }
+    c.pos += 1;
+    if peek(c) == 125 {
+        c.pos += 1;
+        return Ok(Bounds { min: min, max: -1 });
+    }
+    if !is_digit(peek(c)) {
+        return Err(error_at(start, &"malformed {n,m} quantifier"));
+    }
+    var max: i64 = 0;
+    while is_digit(peek(c)) {
+        max = max * 10 + (peek(c) - 48);
+        if max > MAX_REPEAT {
+            return Err(error_at(start, &"repeat bound is too large (at most 1000)"));
+        }
+        c.pos += 1;
+    }
+    if peek(c) != 125 {
+        return Err(error_at(start, &"malformed {n,m} quantifier"));
+    }
+    c.pos += 1;
+    if max < min {
+        return Err(error_at(start, &"repeat minimum is greater than maximum"));
+    }
+    return Ok(Bounds { min: min, max: max });
+}
+
+// Compile the atom at `atom_start` repeated per `bounds`,
+// recompiling its pattern text for each copy. The copy compiled by
+// the caller stays unreachable; that keeps ownership simple.
+fn apply_bounds(c: &mut Compiler, atom_start: i64, bounds: Bounds, lazy: bool, depth: i64) -> Result<Frag, String> {
+    let after_quantifier = c.pos;
+    var result = epsilon(c);
+    var have_result = false;
+    var copy_index: i64 = 0;
+    while copy_index < bounds.min {
+        c.pos = atom_start;
+        let copy = parse_atom(c, depth)?.frag;
+        if have_result {
+            result = concat(c, result, copy);
+        } else {
+            result = copy;
+            have_result = true;
+        }
+        copy_index += 1;
+        if __nexa_vec_len_i64(&c.ops) > MAX_INSTRUCTIONS {
+            return Err(error_at(atom_start, &"pattern compiles to too many instructions"));
+        }
+    }
+    if bounds.max < 0 {
+        c.pos = atom_start;
+        let star = apply_star(c, parse_atom(c, depth)?.frag, lazy);
+        if have_result {
+            result = concat(c, result, star);
+        } else {
+            result = star;
+            have_result = true;
+        }
+    } else {
+        var optional: i64 = 0;
+        while optional < bounds.max - bounds.min {
+            c.pos = atom_start;
+            let question = apply_question(c, parse_atom(c, depth)?.frag, lazy);
+            if have_result {
+                result = concat(c, result, question);
+            } else {
+                result = question;
+                have_result = true;
+            }
+            optional += 1;
+            if __nexa_vec_len_i64(&c.ops) > MAX_INSTRUCTIONS {
+                return Err(error_at(atom_start, &"pattern compiles to too many instructions"));
+            }
+        }
+    }
+    c.pos = after_quantifier;
+    if !have_result {
+        return Ok(epsilon(c));
+    }
+    return Ok(result);
+}
+
+fn parse_repeat(c: &mut Compiler, depth: i64) -> Result<Frag, String> {
+    let atom_start = c.pos;
+    let atom = parse_atom(c, depth)?;
+    let code = peek(c);
+    let quantified = code == 42 || code == 43 || code == 63 || code == 123 && (is_digit(peek_at(c, 1)) || peek_at(c, 1) == 44 && is_digit(peek_at(c, 2)));
+    if !quantified {
+        return Ok(atom.frag);
+    }
+    if atom.anchor {
+        return Err(error_at(atom_start, &"a quantifier cannot follow ^ or $"));
+    }
+    if code == 123 {
+        let bounds = parse_bounds(c)?;
+        var lazy = false;
+        if peek(c) == 63 {
+            lazy = true;
+            c.pos += 1;
+        }
+        return apply_bounds(c, atom_start, bounds, lazy, depth);
+    }
+    c.pos += 1;
+    var lazy = false;
+    if peek(c) == 63 {
+        lazy = true;
+        c.pos += 1;
+    }
+    if code == 42 {
+        return Ok(apply_star(c, atom.frag, lazy));
+    }
+    if code == 43 {
+        return Ok(apply_plus(c, atom.frag, lazy));
+    }
+    return Ok(apply_question(c, atom.frag, lazy));
+}
+
+fn parse_concat(c: &mut Compiler, depth: i64) -> Result<Frag, String> {
+    var result = epsilon(c);
+    var have_result = false;
+    while c.pos < __nexa_str_len(&c.pattern) && peek(c) != 124 && peek(c) != 41 {
+        let frag = parse_repeat(c, depth)?;
+        if have_result {
+            result = concat(c, result, frag);
+        } else {
+            result = frag;
+            have_result = true;
+        }
+        if __nexa_vec_len_i64(&c.ops) > MAX_INSTRUCTIONS {
+            return Err(error_at(c.pos, &"pattern compiles to too many instructions"));
+        }
+    }
+    if !have_result {
+        return Ok(epsilon(c));
+    }
+    return Ok(result);
+}
+
+fn parse_alt(c: &mut Compiler, depth: i64) -> Result<Frag, String> {
+    var left = parse_concat(c, depth)?;
+    while peek(c) == 124 {
+        c.pos += 1;
+        let right = parse_concat(c, depth)?;
+        let split = emit(c, OP_SPLIT, left.start, right.start);
+        var outs = left.outs;
+        append_outs(&mut outs, &right.outs);
+        left = Frag { start: split, outs: outs };
+    }
+    return Ok(left);
+}
+
+fn compile(pattern: &String) -> Result<Compiler, String> {
+    var c = Compiler { pattern: __nexa_str_concat(pattern, &""), pos: 0, start: 0, ops: [], xs: [], ys: [], nexts: [], class_neg: [], class_start: [], class_len: [], ranges: [] };
+    let frag = parse_alt(&mut c, 0)?;
+    if c.pos < __nexa_str_len(&c.pattern) {
+        if peek(&c) == 41 {
+            return Err(error_at(c.pos, &"unmatched )"));
+        }
+        return Err(error_at(c.pos, &"unexpected character"));
+    }
+    let matched = emit(&mut c, OP_MATCH, 0, 0);
+    patch(&mut c, &frag.outs, matched);
+    c.start = frag.start;
+    if __nexa_vec_len_i64(&c.ops) > MAX_INSTRUCTIONS {
+        return Err(error_at(0, &"pattern compiles to too many instructions"));
+    }
+    return Ok(c);
+}
+
+// ---------------------------------------------------------------------
+// Pike VM
+// ---------------------------------------------------------------------
+
+fn class_matches(c: &Compiler, index: i64, code: i64) -> bool {
+    let start = __nexa_vec_get_i64(&c.class_start, index);
+    let count = __nexa_vec_get_i64(&c.class_len, index);
+    var inside = false;
+    var i: i64 = 0;
+    while i < count {
+        let lo = __nexa_vec_get_i64(&c.ranges, start + i);
+        let hi = __nexa_vec_get_i64(&c.ranges, start + i + 1);
+        if code >= lo && code <= hi {
+            inside = true;
+        }
+        i += 2;
+    }
+    if __nexa_vec_get_i64(&c.class_neg, index) == 1 {
+        return !inside;
+    }
+    return inside;
+}
+
+fn at_end(text: &String, pos: i64) -> bool {
+    let len = __nexa_str_len(text);
+    if pos == len {
+        return true;
+    }
+    return pos == len - 1 && __nexa_str_char_at(text, pos) == 10;
+}
+
+// Add the epsilon closure of `pc` to a thread list, in priority
+// order. `visited` holds one generation stamp per instruction for
+// the list being built at this text position; it stops epsilon
+// loops and duplicates, and the higher-priority thread reaching an
+// instruction first wins. The stack vectors are caller-owned
+// scratch, emptied by each call.
+fn add_thread(c: &Compiler, list_pcs: &mut Vector<i64>, list_starts: &mut Vector<i64>, visited: &mut Vector<i64>, generation: i64, stack_pcs: &mut Vector<i64>, stack_starts: &mut Vector<i64>, pc: i64, pos: i64, start: i64, text: &String) {
+    __nexa_vec_push_i64(stack_pcs, pc);
+    __nexa_vec_push_i64(stack_starts, start);
+    while __nexa_vec_len_i64(stack_pcs) > 0 {
+        let current = __nexa_vec_pop_i64(stack_pcs);
+        let current_start = __nexa_vec_pop_i64(stack_starts);
+        if __nexa_vec_get_i64(visited, current) == generation {
+            continue;
+        }
+        __nexa_vec_set_i64(visited, current, generation);
+        let op = __nexa_vec_get_i64(&c.ops, current);
+        if op == OP_JMP {
+            __nexa_vec_push_i64(stack_pcs, __nexa_vec_get_i64(&c.xs, current));
+            __nexa_vec_push_i64(stack_starts, current_start);
+        } else if op == OP_SPLIT {
+            // Push the lower-priority branch first so the preferred
+            // branch is explored (and listed) first.
+            __nexa_vec_push_i64(stack_pcs, __nexa_vec_get_i64(&c.ys, current));
+            __nexa_vec_push_i64(stack_starts, current_start);
+            __nexa_vec_push_i64(stack_pcs, __nexa_vec_get_i64(&c.xs, current));
+            __nexa_vec_push_i64(stack_starts, current_start);
+        } else if op == OP_BOL {
+            if pos == 0 {
+                __nexa_vec_push_i64(stack_pcs, __nexa_vec_get_i64(&c.nexts, current));
+                __nexa_vec_push_i64(stack_starts, current_start);
+            }
+        } else if op == OP_EOL {
+            if at_end(text, pos) {
+                __nexa_vec_push_i64(stack_pcs, __nexa_vec_get_i64(&c.nexts, current));
+                __nexa_vec_push_i64(stack_starts, current_start);
+            }
+        } else {
+            __nexa_vec_push_i64(list_pcs, current);
+            __nexa_vec_push_i64(list_starts, current_start);
+        }
+    }
+}
+
+fn clear_i64(values: &mut Vector<i64>) {
+    while __nexa_vec_len_i64(values) > 0 {
+        __nexa_vec_pop_i64(values);
+    }
+}
+
+// Leftmost match at or after `from`, or None. Each thread carries
+// the position it started at; a fresh start thread is injected at
+// every position (lowest priority) until a match is found.
+fn search_from(c: &Compiler, text: &String, from: i64) -> Option<Match> {
+    let len = __nexa_str_len(text);
+    var clist_pcs: Vector<i64> = [];
+    var clist_starts: Vector<i64> = [];
+    var nlist_pcs: Vector<i64> = [];
+    var nlist_starts: Vector<i64> = [];
+    var stack_pcs: Vector<i64> = [];
+    var stack_starts: Vector<i64> = [];
+    var visited: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < __nexa_vec_len_i64(&c.ops) {
+        __nexa_vec_push_i64(&mut visited, 0);
+        i += 1;
+    }
+    var generation: i64 = 1;
+    var matched_start: i64 = -1;
+    var matched_end: i64 = -1;
+    var pos = from;
+    while pos <= len {
+        if matched_start < 0 {
+            add_thread(c, &mut clist_pcs, &mut clist_starts, &mut visited, generation, &mut stack_pcs, &mut stack_starts, c.start, pos, pos, text);
+        }
+        // A MATCH thread records a match; threads listed after it
+        // are lower priority and are cut, threads before it may
+        // still extend the match (greedy preference).
+        var thread_index: i64 = 0;
+        let thread_count = __nexa_vec_len_i64(&clist_pcs);
+        while thread_index < thread_count {
+            let pc = __nexa_vec_get_i64(&clist_pcs, thread_index);
+            if __nexa_vec_get_i64(&c.ops, pc) == OP_MATCH {
+                matched_start = __nexa_vec_get_i64(&clist_starts, thread_index);
+                matched_end = pos;
+                while __nexa_vec_len_i64(&clist_pcs) > thread_index {
+                    __nexa_vec_pop_i64(&mut clist_pcs);
+                    __nexa_vec_pop_i64(&mut clist_starts);
+                }
+                break;
+            }
+            thread_index += 1;
+        }
+        if pos == len {
+            break;
+        }
+        if matched_start >= 0 && __nexa_vec_len_i64(&clist_pcs) == 0 {
+            break;
+        }
+        let code = __nexa_str_char_at(text, pos);
+        clear_i64(&mut nlist_pcs);
+        clear_i64(&mut nlist_starts);
+        generation += 1;
+        var j: i64 = 0;
+        let count = __nexa_vec_len_i64(&clist_pcs);
+        while j < count {
+            let pc = __nexa_vec_get_i64(&clist_pcs, j);
+            let op = __nexa_vec_get_i64(&c.ops, pc);
+            var consumes = false;
+            if op == OP_CHAR {
+                consumes = code == __nexa_vec_get_i64(&c.xs, pc);
+            } else if op == OP_ANY {
+                consumes = code != 10;
+            } else if op == OP_CLASS {
+                consumes = class_matches(c, __nexa_vec_get_i64(&c.xs, pc), code);
+            }
+            if consumes {
+                add_thread(c, &mut nlist_pcs, &mut nlist_starts, &mut visited, generation, &mut stack_pcs, &mut stack_starts, __nexa_vec_get_i64(&c.nexts, pc), pos + 1, __nexa_vec_get_i64(&clist_starts, j), text);
+            }
+            j += 1;
+        }
+        // Swap current/next lists by moving through temporaries;
+        // the old current list becomes the next scratch list.
+        var swap_pcs = clist_pcs;
+        clist_pcs = nlist_pcs;
+        nlist_pcs = swap_pcs;
+        var swap_starts = clist_starts;
+        clist_starts = nlist_starts;
+        nlist_starts = swap_starts;
+        pos += 1;
+    }
+    if matched_start < 0 {
+        return None;
+    }
+    return Some(Match { start: matched_start, end: matched_end, text: __nexa_str_substr(text, matched_start, matched_end - matched_start) });
+}
+
+// ---------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------
+
+// Check that `pattern` is in the supported subset. The error names
+// the character position of the problem.
+pub fn validate(pattern: &String) -> Result<Unit, String> {
+    let compiled = compile(pattern)?;
+    if compiled.start < 0 {
+        return Err("invalid regex");
+    }
+    return Ok(());
+}
+
+pub fn is_valid(pattern: &String) -> bool {
+    match compile(pattern) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+// The leftmost match of `pattern` in `text`, if any. `start`/`end`
+// are char indices, `end` exclusive.
+pub fn find(pattern: &String, text: &String) -> Result<Option<Match>, String> {
+    let compiled = compile(pattern)?;
+    return Ok(search_from(&compiled, text, 0));
+}
+
+pub fn is_match(pattern: &String, text: &String) -> Result<bool, String> {
+    let compiled = compile(pattern)?;
+    match search_from(&compiled, text, 0) {
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+// Every non-overlapping match, left to right. An empty match
+// advances the search by one char, so `a*` on "baa" matches "",
+// "aa" and "" (at the end).
+pub fn find_all(pattern: &String, text: &String) -> Result<Vector<Match>, String> {
+    let compiled = compile(pattern)?;
+    var matches: Vector<Match> = [];
+    let len = __nexa_str_len(text);
+    var from: i64 = 0;
+    while from <= len {
+        match search_from(&compiled, text, from) {
+            Some(found) => {
+                let end = found.end;
+                let start = found.start;
+                __nexa_vec_push(&mut matches, found);
+                if end > start {
+                    from = end;
+                } else {
+                    from = end + 1;
+                }
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    return Ok(matches);
+}
+
+// Replace every non-overlapping match with `replacement`, taken
+// literally (no `$1` group references).
+pub fn replace_all(pattern: &String, text: &String, replacement: &String) -> Result<String, String> {
+    let compiled = compile(pattern)?;
+    var out: String = "";
+    let len = __nexa_str_len(text);
+    var from: i64 = 0;
+    var copied: i64 = 0;
+    while from <= len {
+        match search_from(&compiled, text, from) {
+            Some(found) => {
+                out = __nexa_str_concat(&out, &__nexa_str_substr(text, copied, found.start - copied));
+                out = __nexa_str_concat(&out, replacement);
+                copied = found.end;
+                if found.end > found.start {
+                    from = found.end;
+                } else {
+                    // Empty match: copy the next char verbatim and
+                    // search after it, like find_all.
+                    if found.end < len {
+                        out = __nexa_str_concat(&out, &__nexa_str_substr(text, found.end, 1));
+                        copied = found.end + 1;
+                    }
+                    from = found.end + 1;
+                }
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    out = __nexa_str_concat(&out, &__nexa_str_substr(text, copied, len - copied));
+    return Ok(out);
+}
+
+// Split `text` on every non-overlapping match. Empty pieces are
+// kept, including at the ends; an empty match splits between
+// characters.
+pub fn split(pattern: &String, text: &String) -> Result<Vector<String>, String> {
+    let compiled = compile(pattern)?;
+    var parts: Vector<String> = [];
+    let len = __nexa_str_len(text);
+    var from: i64 = 0;
+    var piece_start: i64 = 0;
+    while from <= len {
+        match search_from(&compiled, text, from) {
+            Some(found) => {
+                __nexa_vec_push_str(&mut parts, __nexa_str_substr(text, piece_start, found.start - piece_start));
+                piece_start = found.end;
+                if found.end > found.start {
+                    from = found.end;
+                } else {
+                    from = found.end + 1;
+                }
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    __nexa_vec_push_str(&mut parts, __nexa_str_substr(text, piece_start, len - piece_start));
+    return Ok(parts);
+}

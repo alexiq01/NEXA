@@ -151,27 +151,79 @@ pub fn resolve(arg: Option<&Path>, cwd: &Path) -> Result<Resolved, String> {
 
 /// Collect `.nx` files under `dir`, recursively, sorted, skipping
 /// `target/` build output.
+///
+/// Symlinked directories are followed, but each canonical directory
+/// is visited once: a symlink cycle (`src/loop -> .`) must not hang
+/// `nexac fmt`/`doc`/`test` forever, and a directory reachable by
+/// two paths is collected once. Depth is capped as a backstop.
 #[must_use]
 pub fn collect_nx_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    collect_into(dir, &mut files);
+    let mut visited = std::collections::HashSet::new();
+    collect_into(dir, &mut files, &mut visited, 0);
     files.sort();
+    files.dedup();
     files
 }
 
-fn collect_into(dir: &Path, files: &mut Vec<PathBuf>) {
+fn collect_into(
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    if let Ok(canonical) = std::fs::canonicalize(dir) {
+        if !visited.insert(canonical) {
+            return;
+        }
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    // Deterministic order, real directories before symlinked ones,
+    // so a directory reachable both ways is collected by its real
+    // path.
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| {
+        (
+            entry.file_type().is_ok_and(|kind| kind.is_symlink()),
+            entry.file_name(),
+        )
+    });
+    for entry in entries {
         let path = entry.path();
         if path.is_dir() {
             if path.file_name().is_some_and(|n| n == "target") {
                 continue;
             }
-            collect_into(&path, files);
+            collect_into(&path, files, visited, depth + 1);
         } else if path.extension().is_some_and(|ext| ext == "nx") {
             files.push(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_nx_files_survives_symlink_cycles() {
+        // Regression: collect_into followed symlinked directories
+        // with no visited set, so a cycle hung `nexac fmt` forever.
+        let dir = std::env::temp_dir().join(format!("nexa-collect-cycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir");
+        std::fs::write(dir.join("src/main.nx"), "module main;\n").expect("main");
+        std::os::unix::fs::symlink(&dir, dir.join("src/loop")).expect("cycle symlink");
+        std::os::unix::fs::symlink(dir.join("src"), dir.join("alias")).expect("alias symlink");
+        let files = collect_nx_files(&dir);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].ends_with("src/main.nx"), "{files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

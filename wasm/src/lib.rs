@@ -939,6 +939,24 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_bare_variant_is_diagnosed_not_arbitrary() {
+        let files = project(&[(
+            "main.nx",
+            "module main;\nenum A { Same, OnlyA }\nenum B { Same, OnlyB }\nfn main() -> i32 { let x = Same; return 0; }\n",
+        )]);
+        let outcome = execute_project(&files, "main.nx", true);
+        assert_eq!(outcome.exit_code, 1, "{:?}", outcome.diagnostics);
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "NX0803" && d.message.contains("ambiguous")),
+            "{:?}",
+            outcome.diagnostics
+        );
+    }
+
+    #[test]
     fn project_frame_round_trip_and_rejects_garbage() {
         fn frame(entry: &str, files: &[(&str, &str)]) -> Vec<u8> {
             let mut out = Vec::new();

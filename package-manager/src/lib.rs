@@ -406,6 +406,15 @@ impl Resolver {
         stack: &mut Vec<String>,
     ) -> Result<(), PackageError> {
         validate_package_name(&dependency.name, &format!("a dependency of `{requirer}`"))?;
+        if stack.len() > 128 {
+            return Err(PackageError::new(
+                "NX0904",
+                format!(
+                    "dependency chain is too deep (more than 128 packages): {}",
+                    stack.join(" -> ")
+                ),
+            ));
+        }
         let constraint = match &dependency.version {
             Some(text) => Some(Constraint::parse(text).map_err(|message| {
                 PackageError::new(
@@ -504,7 +513,11 @@ impl Resolver {
                 dir,
                 source: None,
                 git: None,
-                expected_checksum: None,
+                // The manifest parser rejects `checksum` with
+                // `path` today, but honor the pin if one is ever
+                // constructed programmatically instead of silently
+                // ignoring it.
+                expected_checksum: dependency.checksum.clone(),
                 expected_version: None,
             });
         }
@@ -948,6 +961,21 @@ fn canonical(dir: &Path) -> Result<PathBuf, PackageError> {
 /// canonical, so this is a lexical computation.
 #[must_use]
 pub fn relative_source(root: &Path, dir: &Path) -> String {
+    // Different prefixes (e.g. Windows drive letters) have no
+    // relative path between them; record the absolute directory.
+    let prefix_of = |path: &Path| {
+        path.components()
+            .next()
+            .and_then(|component| match component {
+                Component::Prefix(prefix) => {
+                    Some(prefix.as_os_str().to_string_lossy().into_owned())
+                }
+                _ => None,
+            })
+    };
+    if prefix_of(root) != prefix_of(dir) {
+        return dir.display().to_string().replace('\\', "/");
+    }
     let root_parts: Vec<String> = root
         .components()
         .filter_map(|c| match c {

@@ -41,7 +41,8 @@ continue
 | `break <line>` (`b`) | Set a breakpoint on a source line (any file) |
 | `break <file>:<line>` | Set a breakpoint only in that file (basename) |
 | `breakpoints` | List breakpoints |
-| `delete <line>` (`d`) | Remove breakpoints on a line |
+| `delete <line>` (`d`) | Remove breakpoints on a line (every file) |
+| `delete <file>:<line>` | Remove that file's breakpoint on a line |
 | `run` (`r`), `continue` (`c`) | Run until a breakpoint or program exit |
 | `step` (`s`) | Step to the next source line, into calls |
 | `next` (`n`) | Step to the next source line at this call depth or shallower (over calls) |

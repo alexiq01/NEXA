@@ -420,11 +420,7 @@ pub fn filter_str(values: &Vector<String>, pred: fn(&String) -> bool) -> Vector<
     return result;
 }
 
-pub fn fold_str(
-    values: &Vector<String>,
-    init: String,
-    f: fn(String, &String) -> String,
-) -> String {
+pub fn fold_str(values: &Vector<String>, init: String, f: fn(String, &String) -> String) -> String {
     var acc = init;
     var i: i64 = 0;
     let count = __nexa_vec_len(values);

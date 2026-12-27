@@ -263,3 +263,36 @@ fn debug_help_and_usage_errors() {
     assert_eq!(out.code, 1);
     assert!(out.stderr.contains("does not exist"), "{}", out.stderr);
 }
+
+#[test]
+fn malformed_commands_report_errors_and_stay_paused() {
+    let dir = temp_dir("malformed");
+    write(&dir.join("demo.nx"), DEMO);
+    let out = nexac_debug(
+        &dir,
+        &["demo.nx"],
+        "break 11 junk\nlist abc\nlist 999\nlist 0\nbreak demo.nx:11\nbreakpoints\n\
+         delete demo.nx:11\nbreakpoints\nrun extra\nprint x extra\nquit\n",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    for expected in [
+        "error: 'break' takes one argument",
+        "error: 'abc' is not a line number",
+        "error: line 999 is past the end of demo.nx",
+        "error: '0' is not a line number",
+        "breakpoint set at demo.nx:11",
+        "deleted breakpoint at demo.nx:11",
+        "no breakpoints",
+        "error: 'run' takes no arguments",
+        "error: 'print' takes one argument",
+        "quitting",
+    ] {
+        assert!(
+            out.stdout.contains(expected),
+            "missing {expected:?} in:\n{}",
+            out.stdout
+        );
+    }
+    // Nothing ran: quit happened at the entry pause.
+    assert!(!out.stdout.contains("\n42\n"), "{}", out.stdout);
+}

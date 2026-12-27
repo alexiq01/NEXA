@@ -338,3 +338,30 @@ fn path_dependency_still_resolves_alongside_registry() {
         .source
         .starts_with("git+file://"));
 }
+
+#[test]
+fn tampered_cache_git_config_is_refused() {
+    if !git_available() {
+        return;
+    }
+    let root = temp_dir("tamper-config");
+    let (repo, _commit, checksum) = mathlib_repo(&root);
+    let index = write_index(&root, &repo, &checksum);
+    let app = make_app(&root, "mathlib = \"^1.2\"\n", "");
+    let resolution = resolve_with_options(&app, &options(&root, Some(&index))).expect("resolves");
+
+    // Plant a command-naming key in the cached checkout's local
+    // config. A later fetch/checkout must refuse the checkout
+    // instead of letting git run the command.
+    let checkout = resolution.packages[0].dir.clone();
+    // Append directly: `git config` itself is not the attacker.
+    let config_path = checkout.join(".git").join("config");
+    let mut config = std::fs::read_to_string(&config_path).expect("read config");
+    config.push_str("[core]\n\tsshCommand = touch /tmp/nexa-pwned\n");
+    std::fs::write(&config_path, config).expect("tamper config");
+    let error = resolve_with_options(&app, &options(&root, Some(&index)))
+        .expect_err("tampered config refused");
+    assert_eq!(error.code, "NX0910", "{error}");
+    assert!(error.message.contains("unexpected git config"), "{error}");
+    assert!(error.message.contains("core.sshcommand"), "{error}");
+}

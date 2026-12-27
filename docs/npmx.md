@@ -194,7 +194,13 @@ The checksum is SHA-256 over the package's sources in
 deterministic order: `nexa.toml` first, then every `.nx` file
 under `src/` recursively, sorted by relative path. Each file
 contributes `relative-path, 0x00, file bytes, 0x00`, so renames
-and content changes both change the checksum. SHA-256 is
+and content changes both change the checksum. Symlinks inside
+`src/` (including a symlinked `src/` itself) are rejected
+(`NX0901`): the compiler loads through them, so hashing around
+them would let a checksum pin describe different sources than the
+ones that compile. The lockfile itself is written by renaming a
+temporary file over `nexa.lock`, so a planted `nexa.lock` symlink
+cannot redirect the write onto another file. SHA-256 is
 implemented in the crate (zero external dependencies) and pinned
 by known-answer tests.
 
@@ -262,9 +268,18 @@ index/manifest may be `https://`, `http://`, `git://`, `ssh://`,
 `file://`, scp-style (`git@host:path`) or plain local paths;
 cloning is delegated to the system `git` (which must be
 installed). URLs that look like git options (`-...`) or use
-remote helpers (`ext::...`) are refused (`NX0910`), and credential
+remote helpers (`ext::...`) are refused (`NX0910`), as are
+http(s) URLs with embedded credentials (they would leak into
+`nexa.lock`); use SSH or a git credential helper. Credential
 prompts are disabled (`GIT_TERMINAL_PROMPT=0`), so a private
-repository needs working non-interactive git credentials.
+repository needs working non-interactive git credentials. Git is
+run with hooks and fsmonitor disabled, and a cached checkout whose
+local `.git/config` contains anything beyond what `git clone`
+writes (command-naming keys, worktree redirects, URL rewrites,
+config includes) is refused instead of being fetched or checked
+out; delete that cache directory to re-clone. Your global git
+config (ssh keys, credential helpers) is not audited and keeps
+working.
 
 ## `nexac add`
 

@@ -76,7 +76,7 @@ ABI classification lands.
 
 ## Status
 
-NEXA **v0.5.0** (2026-12-27) is the current release; v0.1.0
+NEXA **v0.6.0** (2026-12-27) is the current release; v0.1.0
 (2026-12-26) was the first, with all ten milestones below
 implemented and tested, and v0.2.0 (2026-12-27) added native
 memory freeing, generics monomorphization and the Windows runtime
@@ -93,7 +93,7 @@ same error type), stored inclusive ranges that iterate correctly
 It is still a young language, and nothing is advertised before it
 works and is tested.
 
-### Known limitations (v0.5.0)
+### Known limitations (v0.6.0)
 
 - Native memory is freed at scope exit/drop (strings, vectors,
   nested aggregates, queued channel elements, un-awaited task

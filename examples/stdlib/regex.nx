@@ -1,0 +1,30 @@
+module main;
+
+use std::regex;
+
+fn main() -> i32 {
+    match regex::find(&"[0-9]+", &"abc123def") {
+        Ok(Some(found)) => print(f"{found.start} {found.end} {found.text}"),
+        Ok(None) => print("no match"),
+        Err(message) => print(message),
+    }
+    match regex::find_all(&"\\w+", &"one, two; three") {
+        Ok(matches) => {
+            for found in matches {
+                print(found.text);
+            }
+        }
+        Err(message) => print(message),
+    }
+    match regex::replace_all(&"\\s+", &"a  b\tc", &"-") {
+        Ok(text) => print(text),
+        Err(message) => print(message),
+    }
+    match regex::is_match(&"^(cat|dog)s?$", &"dogs") {
+        Ok(yes) => print(yes),
+        Err(message) => print(message),
+    }
+    print(regex::is_valid(&"(a+)+$"));
+    print(regex::is_valid(&"a**"));
+    return 0;
+}

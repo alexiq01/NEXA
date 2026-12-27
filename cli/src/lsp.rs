@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use nexa_parser::ast::{Block, Expr, ExprKind, Item, ItemKind, Stmt, StmtKind};
@@ -91,7 +91,12 @@ impl Json {
             Json::Bool(true) => out.push_str("true"),
             Json::Bool(false) => out.push_str("false"),
             Json::Num(n) => {
-                if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+                if !n.is_finite() {
+                    // Never emit invalid JSON (`inf`/`NaN`); the
+                    // parser rejects non-finite numbers, so this is
+                    // only a defensive fallback.
+                    out.push_str("null");
+                } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
                     #[allow(clippy::cast_possible_truncation)]
                     out.push_str(&(*n as i64).to_string());
                 } else {
@@ -156,13 +161,18 @@ struct JsonParser<'a> {
     pos: usize,
 }
 
+/// Maximum JSON nesting depth accepted. Real LSP messages nest a
+/// few dozen levels at most; without a cap a hostile or broken
+/// client could overflow the stack with `[[[[...`.
+const MAX_JSON_DEPTH: usize = 128;
+
 impl JsonParser<'_> {
     fn parse(text: &str) -> Option<Json> {
         let mut parser = JsonParser {
             bytes: text.as_bytes(),
             pos: 0,
         };
-        let value = parser.value()?;
+        let value = parser.value(0)?;
         parser.ws();
         if parser.pos == parser.bytes.len() {
             Some(value)
@@ -184,7 +194,10 @@ impl JsonParser<'_> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn value(&mut self) -> Option<Json> {
+    fn value(&mut self, depth: usize) -> Option<Json> {
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
         match self.peek()? {
             b'{' => {
                 self.pos += 1;
@@ -194,14 +207,14 @@ impl JsonParser<'_> {
                     return Some(Json::Obj(pairs));
                 }
                 loop {
-                    let Json::Str(key) = self.value()? else {
+                    let Json::Str(key) = self.value(depth + 1)? else {
                         return None;
                     };
                     if self.peek() != Some(b':') {
                         return None;
                     }
                     self.pos += 1;
-                    let value = self.value()?;
+                    let value = self.value(depth + 1)?;
                     pairs.push((key, value));
                     match self.peek()? {
                         b',' => self.pos += 1,
@@ -221,7 +234,7 @@ impl JsonParser<'_> {
                     return Some(Json::Arr(items));
                 }
                 loop {
-                    items.push(self.value()?);
+                    items.push(self.value(depth + 1)?);
                     match self.peek()? {
                         b',' => self.pos += 1,
                         b']' => {
@@ -250,23 +263,48 @@ impl JsonParser<'_> {
     }
 
     fn number(&mut self) -> Option<Json> {
+        // Strict JSON number grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?
+        // ([eE][+-]?[0-9]+)? — no leading `+`, leading zeros, bare
+        // `.5`/`1.`, and no non-finite results (`1e999`).
         let start = self.pos;
-        while self.pos < self.bytes.len()
-            && matches!(
-                self.bytes[self.pos],
-                b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
-            )
-        {
+        if self.bytes.get(self.pos) == Some(&b'-') {
             self.pos += 1;
         }
-        if start == self.pos {
-            return None;
+        match self.bytes.get(self.pos) {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
         }
-        std::str::from_utf8(&self.bytes[start..self.pos])
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+        }
+        let value: f64 = std::str::from_utf8(&self.bytes[start..self.pos])
             .ok()?
-            .parse::<f64>()
-            .ok()
-            .map(Json::Num)
+            .parse()
+            .ok()?;
+        value.is_finite().then_some(Json::Num(value))
     }
 
     fn hex4(&mut self) -> Option<u32> {
@@ -312,9 +350,10 @@ impl JsonParser<'_> {
                                 {
                                     self.pos += 2;
                                     let second = self.hex4()?;
-                                    let cp = 0x10000
-                                        + ((first - 0xD800) << 10)
-                                        + second.checked_sub(0xDC00)?;
+                                    if !(0xDC00..0xE000).contains(&second) {
+                                        return None;
+                                    }
+                                    let cp = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
                                     out.push(char::from_u32(cp)?);
                                 } else {
                                     return None;
@@ -326,6 +365,7 @@ impl JsonParser<'_> {
                         _ => return None,
                     }
                 }
+                0x00..=0x1F => return None,
                 _ => {
                     // Copy one UTF-8 scalar.
                     let rest = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
@@ -343,7 +383,12 @@ impl JsonParser<'_> {
 // ---------------------------------------------------------------------
 
 fn offset_to_position(text: &str, offset: usize) -> (u32, u32) {
-    let offset = offset.min(text.len());
+    // Clamp into the text and down to a char boundary, so a span
+    // that lands mid-char (or past the end) cannot panic slicing.
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
     let mut line = 0u32;
     let mut line_start = 0usize;
     for (i, byte) in text.bytes().enumerate() {
@@ -439,7 +484,11 @@ struct Symbol {
 /// (doc `///` or plain, which is how `std/*.nx` documents items),
 /// returned without the slashes.
 fn docs_above(text: &str, offset: usize) -> String {
-    let before = &text[..offset.min(text.len())];
+    let mut end = offset.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &text[..end];
     let mut lines: Vec<&str> = Vec::new();
     for line in before.lines().rev() {
         let trimmed = line.trim();
@@ -633,7 +682,8 @@ fn collect_stmt_locals(stmt: &Stmt, text: &str, out: &mut Vec<(String, Span, Str
                     "{} {}: {}",
                     if *mutable { "var" } else { "let" },
                     name.name,
-                    &text[ty.span.start as usize..ty.span.end as usize]
+                    text.get(ty.span.start as usize..ty.span.end as usize)
+                        .unwrap_or("")
                 ),
                 None => format!("{} {}", if *mutable { "var" } else { "let" }, name.name),
             };
@@ -896,6 +946,7 @@ fn hover_markdown(detail: &str, docs: &str) -> String {
 struct Server {
     documents: HashMap<String, String>,
     root: Option<PathBuf>,
+    initialized: bool,
     shutdown: bool,
     exit_code: Option<i32>,
 }
@@ -905,6 +956,7 @@ impl Server {
         Server {
             documents: HashMap::new(),
             root: None,
+            initialized: false,
             shutdown: false,
             exit_code: None,
         }
@@ -912,10 +964,93 @@ impl Server {
 
     #[allow(clippy::too_many_lines)]
     fn handle(&mut self, message: &Json) -> Vec<Json> {
-        let method = message.get("method").and_then(Json::as_str).unwrap_or("");
-        let id = message.get("id").cloned();
-        let params = message.get("params").cloned().unwrap_or(Json::Null);
         let mut out = Vec::new();
+        // Envelope validation (JSON-RPC 2.0 / LSP base protocol):
+        // malformed messages get an error response when they carry
+        // a usable id, and are dropped otherwise — never a panic
+        // or a hang, and the server keeps serving later messages.
+        let error_response = |id: Json, code: i64, text: &str| {
+            Json::obj(vec![
+                ("jsonrpc", Json::str("2.0")),
+                ("id", id),
+                (
+                    "error",
+                    Json::obj(vec![
+                        ("code", Json::num(code)),
+                        ("message", Json::str(text)),
+                    ]),
+                ),
+            ])
+        };
+        if !matches!(message, Json::Obj(_)) {
+            // Includes batch arrays, which LSP does not support.
+            out.push(error_response(
+                Json::Null,
+                -32600,
+                "invalid request: expected a JSON-RPC object",
+            ));
+            return out;
+        }
+        let id = message.get("id").cloned();
+        if let Some(id_value) = &id {
+            if !matches!(id_value, Json::Str(_) | Json::Num(_) | Json::Null) {
+                out.push(error_response(
+                    Json::Null,
+                    -32600,
+                    "invalid request: id must be a string, number or null",
+                ));
+                return out;
+            }
+        }
+        let Some(method) = message.get("method").and_then(Json::as_str) else {
+            if let Some(id_value) = id {
+                out.push(error_response(
+                    id_value,
+                    -32600,
+                    "invalid request: missing method",
+                ));
+            }
+            return out;
+        };
+        let method = method.to_owned();
+        let method = method.as_str();
+        if let Some(version) = message.get("jsonrpc") {
+            if version.as_str() != Some("2.0") {
+                if let Some(id_value) = id {
+                    out.push(error_response(
+                        id_value,
+                        -32600,
+                        "invalid request: jsonrpc must be \"2.0\"",
+                    ));
+                }
+                return out;
+            }
+        }
+        // Lifecycle: only `initialize` and `exit` before initialize;
+        // only `exit` after shutdown (LSP specification).
+        if self.shutdown && method != "exit" {
+            if let Some(id_value) = id {
+                out.push(error_response(id_value, -32600, "server is shut down"));
+            }
+            return out;
+        }
+        if !self.initialized && method != "initialize" && method != "exit" {
+            if let Some(id_value) = id {
+                out.push(error_response(id_value, -32002, "server not initialized"));
+            }
+            return out;
+        }
+        if self.initialized && method == "initialize" {
+            if let Some(id_value) = id {
+                out.push(error_response(
+                    id_value,
+                    -32600,
+                    "server already initialized",
+                ));
+            }
+            return out;
+        }
+        let params = message.get("params").cloned().unwrap_or(Json::Null);
         let respond = |out: &mut Vec<Json>, result: Json| {
             if let Some(id) = &id {
                 out.push(Json::obj(vec![
@@ -927,6 +1062,7 @@ impl Server {
         };
         match method {
             "initialize" => {
+                self.initialized = true;
                 self.root = params
                     .get("rootUri")
                     .and_then(Json::as_str)
@@ -1044,8 +1180,10 @@ impl Server {
                 self.documents.insert(uri.to_owned(), new_text.to_owned());
             }
             Some(range) => {
+                // A ranged change for a document that was never
+                // opened cannot be applied; ignore it instead of
+                // treating the fragment as the whole document.
                 let Some(current) = self.documents.get(uri).cloned() else {
-                    self.documents.insert(uri.to_owned(), new_text.to_owned());
                     return;
                 };
                 let start = range
@@ -1054,6 +1192,11 @@ impl Server {
                 let end = range
                     .get("end")
                     .map_or(current.len(), |pos| position_of(&current, pos));
+                if start > end {
+                    // Reversed range: applying it would duplicate
+                    // text and corrupt the document. Ignore it.
+                    return;
+                }
                 let mut updated = String::with_capacity(current.len() + new_text.len());
                 updated.push_str(&current[..start.min(current.len())]);
                 updated.push_str(new_text);
@@ -1492,16 +1635,20 @@ fn completion_items(text: &str, offset: usize) -> Vec<Json> {
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    // file:///path or file://host/path (host ignored, usually empty
-    // or localhost).
-    let path = if let Some(stripped) = rest.strip_prefix("localhost") {
-        stripped
-    } else if rest.starts_with('/') {
-        rest
-    } else {
-        &rest[rest.find('/')?..]
-    };
-    Some(PathBuf::from(percent_decode(path)))
+    // file:///path and file://localhost/path are local paths;
+    // file://server/share is a UNC path, kept as //server/share.
+    // (A host that merely starts with "localhost", like
+    // file://localhostfoo/path, is a UNC host, not localhost.)
+    if let Some(stripped) = rest.strip_prefix("localhost/") {
+        return Some(PathBuf::from(percent_decode(&format!("/{stripped}"))));
+    }
+    if rest.starts_with('/') {
+        return Some(PathBuf::from(percent_decode(rest)));
+    }
+    if rest.contains('/') {
+        return Some(PathBuf::from(percent_decode(&format!("//{rest}"))));
+    }
+    None
 }
 
 fn percent_decode(text: &str) -> String {
@@ -1543,9 +1690,24 @@ fn path_to_uri(path: &Path) -> String {
 // stdio transport
 // ---------------------------------------------------------------------
 
+/// Largest accepted message body. Full-document sync of a huge
+/// file is the biggest legitimate message; anything beyond this is
+/// a broken or hostile client, and trusting its `Content-Length`
+/// would let it force a giant allocation.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Largest accepted header line, and most header lines per message.
+const MAX_HEADER_LINE: u64 = 8192;
+const MAX_HEADER_LINES: usize = 64;
+
 /// Run the LSP server on stdin/stdout until `exit` (or EOF).
 /// Returns the process exit code: 0 after a proper
 /// `shutdown` + `exit`, 1 otherwise, per the LSP specification.
+///
+/// Malformed input never panics or hangs the server: a body that is
+/// not valid JSON gets a JSON-RPC parse error (`-32700`, id null)
+/// and serving continues; unusable framing (missing/oversized
+/// `Content-Length`, oversized headers) ends the session with
+/// exit code 1 because the stream can no longer be resynchronized.
 #[must_use]
 pub fn run_stdio() -> i32 {
     let stdin = std::io::stdin();
@@ -1557,11 +1719,22 @@ pub fn run_stdio() -> i32 {
         let Some(body) = read_message(&mut reader) else {
             return server.exit_code.unwrap_or(1);
         };
-        let Some(message) = JsonParser::parse(&body) else {
-            continue;
+        let outgoing = match std::str::from_utf8(&body).ok().and_then(JsonParser::parse) {
+            Some(message) => server.handle(&message),
+            None => vec![Json::obj(vec![
+                ("jsonrpc", Json::str("2.0")),
+                ("id", Json::Null),
+                (
+                    "error",
+                    Json::obj(vec![
+                        ("code", Json::num(-32700)),
+                        ("message", Json::str("parse error: invalid JSON")),
+                    ]),
+                ),
+            ])],
         };
-        for outgoing in server.handle(&message) {
-            let text = outgoing.to_json_string();
+        for message in outgoing {
+            let text = message.to_json_string();
             let _ = write!(writer, "Content-Length: {}\r\n\r\n{}", text.len(), text);
             let _ = writer.flush();
         }
@@ -1571,26 +1744,109 @@ pub fn run_stdio() -> i32 {
     }
 }
 
-fn read_message(reader: &mut impl BufRead) -> Option<String> {
+/// Read one framed message body, or `None` on EOF / unusable
+/// framing. The body is returned as bytes so invalid UTF-8 is a
+/// parse error for the caller, not a dead server.
+fn read_message(reader: &mut impl BufRead) -> Option<Vec<u8>> {
     let mut content_length: Option<usize> = None;
-    loop {
+    for _ in 0..MAX_HEADER_LINES {
         let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return None,
-            Ok(_) => {}
+        // Cap the header line so a client that never sends a
+        // newline cannot grow memory without bound.
+        let read = reader
+            .by_ref()
+            .take(MAX_HEADER_LINE + 1)
+            .read_line(&mut line)
+            .ok()?;
+        if read == 0 || line.len() as u64 > MAX_HEADER_LINE {
+            return None;
         }
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
-            break;
+            let length = content_length?;
+            if length > MAX_MESSAGE_BYTES {
+                return None;
+            }
+            let mut buffer = vec![0u8; length];
+            reader.read_exact(&mut buffer).ok()?;
+            return Some(buffer);
         }
         if let Some((name, value)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().ok();
+                let value = value.trim();
+                // Digits only: no sign, no whitespace inside.
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let parsed: usize = value.parse().ok()?;
+                if let Some(previous) = content_length {
+                    if previous != parsed {
+                        return None;
+                    }
+                }
+                content_length = Some(parsed);
             }
         }
     }
-    let length = content_length?;
-    let mut buffer = vec![0u8; length];
-    reader.read_exact(&mut buffer).ok()?;
-    String::from_utf8(buffer).ok()
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_parser_rejects_malformed_numbers_and_nesting() {
+        for bad in [
+            "1e999",
+            "+1",
+            "01",
+            ".5",
+            "1.",
+            "1e",
+            "-",
+            "[1,]",
+            "{\"a\":1,}",
+            "\"\\ud800\\u0041\"",
+            "\"\\udc00\"",
+            "\"raw\tcontrol\"",
+        ] {
+            assert!(JsonParser::parse(bad).is_none(), "{bad:?} must be rejected");
+        }
+        assert!(JsonParser::parse(&"[".repeat(10_000)).is_none());
+        for good in [
+            "0",
+            "-0.5e+10",
+            "\"\\ud83d\\ude00\"",
+            "{\"a\":[1,true,null]}",
+        ] {
+            assert!(JsonParser::parse(good).is_some(), "{good:?} must parse");
+        }
+    }
+
+    #[test]
+    fn uri_to_path_localhost_and_unc() {
+        assert_eq!(
+            uri_to_path("file:///tmp/a%20b/main.nx"),
+            Some(PathBuf::from("/tmp/a b/main.nx"))
+        );
+        assert_eq!(
+            uri_to_path("file://localhost/tmp/main.nx"),
+            Some(PathBuf::from("/tmp/main.nx"))
+        );
+        // A host merely starting with "localhost" is not localhost.
+        assert_eq!(
+            uri_to_path("file://localhostfoo/share/main.nx"),
+            Some(PathBuf::from("//localhostfoo/share/main.nx"))
+        );
+        assert_eq!(uri_to_path("untitled:Untitled-1"), None);
+    }
+
+    #[test]
+    fn offset_to_position_clamps_mid_char_and_past_end() {
+        let text = "a😀b\ncd";
+        // Byte offset inside the emoji clamps to its start.
+        assert_eq!(offset_to_position(text, 2), (0, 1));
+        assert_eq!(offset_to_position(text, 10_000), (1, 2));
+    }
 }
