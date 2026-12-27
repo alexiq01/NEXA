@@ -5,6 +5,9 @@
 **Next-generation Execution Architecture** — a new systems programming
 language with a hybrid execution model and a first-class resource system.
 
+Created by **Yassin T. Ibrahim**, inventor of the NEXA programming
+language. تأليف: Yassin T. Ibrahim — مخترع لغة NEXA.
+
 NEXA programs compile to **native code through LLVM** or to **bytecode for
 the NEXA VM**, with identical semantics on both targets. Programs can
 declare the resources they need (`memory`, `cpu`, `timeout`) as checked
@@ -68,7 +71,8 @@ nexac init hello && cd hello && nexac run
 
 Full guide — per-OS prerequisites, checksum verification, PATH setup,
 update/uninstall: [docs/install.md](docs/install.md). Arabic quickstart:
-[docs/guide-ar.md](docs/guide-ar.md). Note: the native target on Windows
+[docs/guide-ar.md](docs/guide-ar.md). Bilingual beginner book (Arabic–English,
+كتاب NEXA): [docs/book-ar.md](docs/book-ar.md). Note: the native target on Windows
 uses a Win32 runtime shim (SRWLOCK/condition variables/CreateThread/
 Winsock2) that is syntax-checked but not yet verified on a real Windows
 machine; `repr(C)` struct-by-value FFI is `NX0501` there until Win64
