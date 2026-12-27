@@ -1,0 +1,69 @@
+{
+  "activationEvents": [
+    "onLanguage:nexa"
+  ],
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "nexa.restartServer",
+        "title": "NEXA: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "properties": {
+        "nexa.serverPath": {
+          "default": "nexac",
+          "description": "Path to the nexac binary. The language server is started as `nexac lsp`.",
+          "type": "string"
+        },
+        "nexa.trace.server": {
+          "default": "off",
+          "description": "Log language-server messages to the NEXA output channel.",
+          "enum": [
+            "off",
+            "messages"
+          ],
+          "type": "string"
+        }
+      },
+      "title": "NEXA"
+    },
+    "grammars": [
+      {
+        "language": "nexa",
+        "path": "./syntaxes/nexa.tmLanguage.json",
+        "scopeName": "source.nexa"
+      }
+    ],
+    "languages": [
+      {
+        "aliases": [
+          "NEXA",
+          "nexa"
+        ],
+        "configuration": "./language-configuration.json",
+        "extensions": [
+          ".nx"
+        ],
+        "id": "nexa"
+      }
+    ]
+  },
+  "description": "NEXA language support: syntax highlighting plus diagnostics, hover, completion and go-to-definition from the `nexac lsp` language server.",
+  "displayName": "NEXA",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "license": "Apache-2.0",
+  "main": "./extension.js",
+  "name": "nexa",
+  "publisher": "nexa",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alexiq01/NEXA"
+  },
+  "version": "0.1.0"
+}

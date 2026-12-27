@@ -1,4 +1,4 @@
-# NEXA Studio
+# NEXA Studio v0.4.0
 
 <p align="center"><img src="assets/logo.jpg" alt="NEXA logo" width="360"></p>
 
@@ -17,9 +17,19 @@ not a JavaScript imitation.
   on the WASM VM; stdout, exit code and runtime in the Output panel
 - Diagnostics as editor markers + Problems panel (click to jump)
 - Examples gallery (hello, calculator, guessing game, generics,
-  tasks/channels, strings) with English and Iraqi Arabic descriptions
-- Settings: dark/light theme, font size, word wrap, minimap,
-  Arabic (RTL) UI toggle — editor stays LTR; PWA-installable
+  tasks/channels, strings, JSON, channel pipeline, plus a clearly
+  flagged closures v0.4 preview) with English and Iraqi Arabic
+  descriptions
+- Terminal panel with real commands: `help`, `run [file]`,
+  `check [file]`, `fmt [file]`, `ls`, `cat <file>`, `open <file>`,
+  `version`, `clear` (with ↑/↓ history)
+- Find/replace (Ctrl+F / Ctrl+H, top-bar button; Monaco's built-in
+  widget, prompt-driven in the plain-editor fallback); word wrap
+  (Alt+Z) and minimap toggles in Settings
+- First-visit language choice (Arabic first) plus a prominent
+  top-bar language toggle; Settings: dark/light theme, font size,
+  word wrap, minimap, Arabic (RTL) UI — editor stays LTR;
+  PWA-installable
 - Official logo branding: splash, header, favicon, blue-purple
   gradient theme matching the emblem
 
@@ -28,7 +38,12 @@ not a JavaScript imitation.
 Filesystem and networking intrinsics return clear runtime errors in
 the browser ("filesystem is not available in the browser"); stdin is
 EOF; execution is capped (50M instructions); sibling-file modules
-are not resolved (embedded `std::` works). Long-running programs run
+are not resolved (embedded `std::` works) — the current WASM ABI is
+single-source (`run`/`check` only, no project map, no formatter),
+so importing a project file shows a clear Arabic+English notice in
+Output and `fmt` honestly points at the `nexac fmt` CLI instead of
+pretending. If a future engine glue exposes `runProject`/`format`,
+Studio picks them up automatically. Long-running programs run
 synchronously on the page thread.
 
 ## Build & deploy

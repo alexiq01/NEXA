@@ -81,6 +81,7 @@ Assigning to a `let` or `const` binding is a compile error.
 | Other | `bool`, `char`, `String`, `Unit` |
 | Compound | `Array<T, N>`, `Vector<T>`, `Option<T>`, `Result<T, E>` |
 | References | `&T` (shared), `&mut T` (exclusive) |
+| Functions | `fn(A) -> B` (closure value), `extern "C" fn(A) -> B` (C function pointer) |
 
 There are no implicit numeric conversions. Converting between numeric types
 requires an explicit `as` cast, which is checked where the value can overflow
@@ -130,9 +131,104 @@ runs only when the pattern matches, and a false guard falls
 through to the next arm. Guarded arms never count toward
 exhaustiveness, and guard bindings must be copy types (`NX0227`),
 because a failed guard must leave the scrutinee intact. Conditions
-must be `bool`; there is no truthiness. There are no
-closures/lambdas yet: named functions are values, captures are not
-supported.
+must be `bool`; there is no truthiness. Named functions are values
+and coerce to closure values where a `fn(A) -> B` type is expected;
+closures with captures are section 5a.
+
+## 5a. Closures (v0.4)
+
+```nexa
+let add = |x: i64| x + 1;          // expression body
+let inc = || { count += 1; count }; // block body, captures `count`
+apply(|x| x * 2, 21);               // parameter type inferred
+```
+
+- Syntax: `|params| expr` or `|params| { statements }`. Parameters
+  may be annotated (`|x: i64|`), mutable (`|var x|`), or inferred
+  from the expected `fn(A) -> B` type at the use site. A parameter
+  that can be neither annotated nor inferred is `NX0228`. An
+  explicit return type requires a block body: `|x| -> i64 { x }`.
+  The return type otherwise comes from the expected type or the
+  body. The expression body is greedy; parenthesize a closure used
+  as an operand.
+- A closure value has type `fn(A) -> B`. It can be stored in
+  variables, struct fields, enum payloads, arrays and vectors,
+  passed to and returned from functions, sent over channels, passed
+  to spawned tasks, and called indirectly. A named function (or a
+  function-item value) coerces to a closure value with an empty
+  environment. Closures are move types, not `Copy`.
+- Captures are **by value** at creation: a `Copy` capture is copied
+  (the source stays usable and later changes to either side are
+  independent); a non-`Copy` capture is **moved** into the closure
+  environment, so using the source afterwards is the usual moved
+  value error (`NX0301`). Capturing `&T` copies the reference;
+  capturing `&mut T` moves it. The borrow checker applies as usual:
+  a closure capturing a reference cannot outlive the referent.
+- A captured `var` (or mutable parameter) may be assigned inside the
+  closure; the environment persists across calls, so a counter
+  closure counts up. The outer variable itself is **not** changed —
+  capture is by value, not by reference. Assigning to a captured
+  `let` is `NX0205`.
+- Moving a non-`Copy` capture out of the environment inside the
+  closure (including into a nested closure) is rejected (`NX0303`);
+  borrow it or copy from it instead. Nested closures may capture
+  `Copy` values through an enclosing closure.
+- `return` inside a closure returns from the closure. `break` and
+  `continue` cannot cross a closure boundary. A closure is not
+  self-recursive: its own binding is not in scope inside its body;
+  use a named `fn` for recursion.
+- A closure is not an `extern "C"` function pointer and cannot be
+  used where one is expected (`NX0228`), cannot be compared with
+  `==`/`!=` (`NX0228`), cannot be cast to or from a raw pointer or
+  C function pointer (`NX0208`), and cannot return a reference
+  (`NX0228`). `print(closure)` prints `<fn>` and consumes the
+  closure like any moved argument. `spawn` takes a named `task fn`;
+  pass a closure to it as an argument instead of spawning the
+  closure itself.
+
+## 5b. Generic bounds and `Vector<T>` (v0.4)
+
+A type parameter may declare the builtin bounds `Ord` (ordering
+comparisons `< <= > >=`, and equality) and `Eq` (equality), combined
+with `+`: `fn min<T: Ord>(a: T, b: T) -> T`. Inside the generic
+body, operators on `T` are allowed exactly as the bounds permit;
+arithmetic on a bare `T` is still rejected (there is no numeric
+bound yet). At each instantiation the concrete type must satisfy
+the bound, and a generic caller forwarding its own parameter must
+declare the bound itself; violations and unknown bound names are
+`NX0229`. User-defined trait bounds are not supported yet.
+Orderable types are the integers, floats, `char`, `String` and raw
+pointers; equatable types are everything except closures, channels,
+ranges and task handles (and aggregates containing closures).
+`std::core` provides generic `min`/`max`/`clamp` on this basis.
+
+`Vector<T>` is generic on both targets for every element type with
+a finite layout, including move types (`String`, structs, nested
+vectors, closures, `Option<T>`, `Unit`). `std::collections`
+provides generic `new`/`push`/`pop`/`len`/`set`/`swap`/`contains`
+(`T: Eq`)/`reverse`/`sort` (`T: Ord`)/`sort_by`, plus higher-order
+`map`/`fold`/`for_each`/`any`/`all` over element references and
+consuming `map_owned`/`filter_owned`/`fold_owned`. There is
+deliberately no generic owned `get<T>(&Vector<T>, i) -> Option<T>`
+and no borrowed generic `filter` returning `Vector<T>`: both would
+duplicate ownership of a move-type element. Index (`values[i]`,
+bounds-checked) or borrow (`&values[i]`) instead; the concrete
+`get_i64` (copies) and `get_str` (duplicates the string) remain.
+Known limitations of this feature set:
+
+- Closure parameter inference is local: annotations or an expected
+  `fn(A) -> B` type are required, and two closures cannot infer each
+  other's parameter types.
+- Only the builtin `Ord`/`Eq` bounds exist; no arithmetic, `Clone`,
+  or user trait bounds, so generic code cannot add, clone, or
+  format a bare `T`.
+- Aggregate equality (`==` on structs/enums/vectors/tuples/arrays)
+  is supported on the VM but is `NX0501` on the native backend, so
+  e.g. `contains` with a struct element type does not run natively.
+- A `Vector<T>` whose element type has no finite layout (a by-value
+  recursive type) is `NX0501` natively.
+- Captured-variable mutation is visible only through the closure
+  itself, never through the outer variable (capture by value).
 
 ## 6. Data types
 

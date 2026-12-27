@@ -2062,3 +2062,171 @@ fn http_get_loopback_vm_and_native() {
         let _ = server.join();
     }
 }
+
+#[test]
+fn differential_closures_basic() {
+    let source = r#"
+module main;
+
+struct Holder {
+    f: fn(i64) -> i64,
+}
+
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+    return f(x);
+}
+
+fn double(x: i64) -> i64 {
+    return x * 2;
+}
+
+fn main() -> i32 {
+    let base = 10;
+    let add = |x: i64| x + base;
+    print(add(5));
+    print(base);
+    var count = 0;
+    let bump = |step: i64| -> i64 {
+        count += step;
+        return count;
+    };
+    print(bump(1));
+    print(bump(2));
+    print(apply(|x| x * 3, 7));
+    print(apply(double, 21));
+    let holder = Holder { f: |x| x - 1 };
+    print((holder.f)(10));
+    var fns: Vector<fn(i64) -> i64> = [|x| x + 100, double];
+    print((fns[0])(1));
+    print((fns[1])(2));
+    let greeting = "hi";
+    let greet = |name: &String| greeting + " " + *name;
+    print(greet(&"nexa"));
+    print((|x: i64| x + 1)(41));
+    return 0;
+}
+"#;
+    let expected = "15\n10\n1\n3\n21\n42\n9\n101\n4\nhi nexa\n42\n";
+    assert_eq!(run_vm(source), expected, "VM output");
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected, "native output");
+        let (live, _) = alloc_stats(&stderr);
+        assert_eq!(live, 0, "leaked native allocations: {stderr}");
+    }
+}
+
+#[test]
+fn differential_closures_example() {
+    let source = include_str!("../../../examples/closures.nx");
+    let expected =
+        "15\n10\n1\n2\n0\n21\n42\n42\nhello nexa\n101\n4\n28\n1\nbanana\npear!\n3\n10\nbanana\n";
+    assert_eq!(run_vm(source), expected, "VM output");
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected, "native output");
+        let (live, _) = alloc_stats(&stderr);
+        assert_eq!(live, 0, "leaked native allocations: {stderr}");
+    }
+}
+
+#[test]
+fn differential_generic_vectors_and_comparisons() {
+    let source = r#"
+module main;
+use std::collections;
+use std::core;
+
+struct Point {
+    x: i64,
+    label: String,
+}
+
+fn main() -> i32 {
+    var floats: Vector<f64> = [1.5, 0.5];
+    collections::push(&mut floats, 2.5);
+    collections::sort(&mut floats);
+    print(floats[0]);
+    print(floats[2]);
+    match collections::pop(&mut floats) {
+        Some(v) => print(v),
+        None => print("none"),
+    }
+    var points: Vector<Point> = [
+        Point { x: 2, label: "b" },
+        Point { x: 1, label: "a" },
+    ];
+    collections::sort_by(&mut points, |a, b| a.x < b.x);
+    print(&points[0].label);
+    let labels = collections::map(&points, |p| p.label + "!");
+    print(&labels[1]);
+    let kept = collections::filter_owned(points, |p| p.x > 1);
+    print(collections::len(&kept));
+    var nested: Vector<Vector<i64>> = [[1, 2], [3]];
+    collections::push(&mut nested[0], 9);
+    print(nested[0][2]);
+    var words: Vector<String> = ["pear", "fig"];
+    print(collections::contains(&words, &"fig"));
+    collections::reverse(&mut words);
+    print(&words[0]);
+    print(collections::fold_str(&words, "", |acc, w| acc + *w + ","));
+    print(core::min('b', 'a'));
+    print(core::clamp(2.5, 0.0, 2.0));
+    print(core::max("apple", "banana"));
+    var units: Vector<Unit> = [(), ()];
+    collections::push(&mut units, ());
+    print(collections::len(&units));
+    return 0;
+}
+"#;
+    let expected = "0.5\n2.5\n2.5\na\nb!\n1\n9\ntrue\nfig\nfig,pear,\na\n2\nbanana\n3\n";
+    assert_eq!(run_vm(source), expected, "VM output");
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected, "native output");
+        let (live, _) = alloc_stats(&stderr);
+        assert_eq!(live, 0, "leaked native allocations: {stderr}");
+    }
+}
+
+#[test]
+fn closure_and_bound_diagnostics() {
+    // Moved capture used afterwards.
+    let loaded = load(
+        "module main;
+         fn main() -> i32 {
+             let text = \"hi\";
+             let g = || text + \"!\";
+             print(text);
+             print(g());
+             return 0;
+         }",
+    );
+    assert!(
+        diagnostics_text(&loaded).contains("NX0301"),
+        "{}",
+        diagnostics_text(&loaded)
+    );
+    // Unsatisfied Ord bound at a call site.
+    let loaded = load(
+        "module main;
+         use std::core;
+         struct Pair { x: i64 }
+         fn main() -> i32 {
+             let p = core::min(Pair { x: 1 }, Pair { x: 2 });
+             print(p.x);
+             return 0;
+         }",
+    );
+    assert!(
+        diagnostics_text(&loaded).contains("NX0229"),
+        "{}",
+        diagnostics_text(&loaded)
+    );
+}

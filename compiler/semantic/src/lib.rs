@@ -36,6 +36,11 @@
 //!   printable type
 //! - `NX0227` match guard binds a non-copy pattern value (the binding
 //!   would be moved before the guard decides)
+//! - `NX0228` closure misuse: parameter type cannot be inferred, a
+//!   closure used where an `extern "C"` function pointer is expected,
+//!   closure equality/casts, or a closure returning a reference
+//! - `NX0229` unknown or unsatisfied generic bound (`Ord`/`Eq` are the
+//!   builtin bounds)
 //! - `NX0401` unsupported foreign ABI (only `extern "C"`)
 //! - `NX0402` type is not FFI-safe in a foreign signature / `repr(C)` struct
 //! - `NX0403` invalid FFI ownership annotation
@@ -58,7 +63,17 @@
 //!   cross-module checking is the driver crate's job (`nexa-driver`),
 //!   which merges modules before analysis.
 //! - Generic inference is local (from argument types at a call site);
-//!   there is no whole-program inference or trait-bound checking yet.
+//!   there is no whole-program inference. The builtin bounds `Ord`
+//!   and `Eq` are checked (operators on `T: Ord`/`T: Eq`, and every
+//!   instantiation); user trait bounds are not supported yet and are
+//!   diagnosed (`NX0229`) instead of being silently ignored.
+//! - Closures (`|x| expr`, `|x| { stmts }`) capture by value: `Copy`
+//!   captures are copied, other captures are moved into the closure
+//!   environment, and reference captures capture the reference. A
+//!   closure's type is `fn(A) -> B`; it is a move type and cannot be
+//!   compared, cast to a pointer, or return a reference. Captures and
+//!   the resolved signature are recorded in
+//!   [`SemanticResult::closures`] for HIR lowering.
 //! - Match exhaustiveness is checked for enums, `Option`, `Result` and
 //!   `bool`; other scrutinee types require a wildcard or binding arm.
 //! - Ownership, moves and lifetimes are checked later over MIR
@@ -76,9 +91,9 @@ mod types;
 pub use types::{FloatTy, IntTy, Ty};
 
 use nexa_parser::ast::{
-    AssignOp, AttrArg, Attribute, BinaryOp, Block, ConstDecl, EnumDecl, Expr, ExprKind,
-    ExternBlock, ExternFn, FnDecl, GenericKind, Ident, ImplDecl, InterpPart, Item, ItemKind,
-    MatchBody, Param, Path, Pattern, PatternKind, Program, ResourceDecl, Stmt, StmtKind,
+    AssignOp, AttrArg, Attribute, BinaryOp, Block, Closure, ClosureBody, ConstDecl, EnumDecl, Expr,
+    ExprKind, ExternBlock, ExternFn, FnDecl, GenericKind, Ident, ImplDecl, InterpPart, Item,
+    ItemKind, MatchBody, Param, Path, Pattern, PatternKind, Program, ResourceDecl, Stmt, StmtKind,
     StructDecl, TraitDecl, Type, TypeKind, UnaryOp, VariantKind,
 };
 use nexa_source::{Diagnostic, SourceFile, Span};
@@ -178,6 +193,24 @@ pub enum DefinitionInfo {
     },
 }
 
+/// One variable captured by a closure, in first-use order.
+#[derive(Debug, Clone)]
+pub struct CaptureInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub mutable: bool,
+}
+
+/// Resolved closure signature and captures, for HIR lowering. The
+/// closure body is lifted to a synthetic function whose hidden first
+/// parameter is `&mut (capture types...)`.
+#[derive(Debug, Clone)]
+pub struct ClosureInfo {
+    pub params: Vec<(String, Ty, bool)>, // name, type, mutable
+    pub ret: Ty,
+    pub captures: Vec<CaptureInfo>,
+}
+
 #[derive(Debug, Default)]
 pub struct SemanticResult {
     pub diagnostics: Vec<Diagnostic>,
@@ -190,6 +223,8 @@ pub struct SemanticResult {
     pub definitions: HashMap<String, DefinitionInfo>,
     /// Inherent + trait-implementation methods by receiver type name.
     pub methods: HashMap<String, Vec<FunctionInfo>>,
+    /// Resolved closure signatures/captures keyed by closure span.
+    pub closures: HashMap<(u32, u32), ClosureInfo>,
 }
 
 impl SemanticResult {
@@ -240,6 +275,7 @@ pub fn analyze(program: &Program) -> SemanticResult {
         type_types: analyzer.type_types,
         definitions,
         methods,
+        closures: analyzer.closures,
     }
 }
 
@@ -260,6 +296,24 @@ pub fn check_source(file: &SourceFile) -> SemanticResult {
 // Symbol table
 // ---------------------------------------------------------------------------
 
+/// A builtin generic bound. `Ord` allows `< <= > >=` (and equality);
+/// `Eq` allows `== !=`. These are the only bounds; anything else in
+/// bound position is `NX0229`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    Ord,
+    Eq,
+}
+
+impl Bound {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ord => "Ord",
+            Self::Eq => "Eq",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FnSig {
     name: String,
@@ -267,6 +321,8 @@ struct FnSig {
     ret: Ty,
     is_task: bool,
     generics: Vec<String>,
+    /// Builtin bounds per generic parameter (`Ord`/`Eq`).
+    bounds: Vec<(String, Vec<Bound>)>,
     span: Span,
     is_extern: bool,
     link_name: String,
@@ -291,6 +347,7 @@ impl FnSig {
             ret,
             is_task,
             generics,
+            bounds: Vec::new(),
             span,
             is_extern: false,
             link_lib: None,
@@ -350,6 +407,7 @@ enum Symbol {
     Struct {
         fields: Vec<(String, Ty)>,
         generics: Vec<String>,
+        bounds: Vec<(String, Vec<Bound>)>,
         span: Span,
         repr_c: bool,
         opaque: bool,
@@ -357,6 +415,7 @@ enum Symbol {
     Enum {
         variants: Vec<(String, VariantDef)>,
         generics: Vec<String>,
+        bounds: Vec<(String, Vec<Bound>)>,
         span: Span,
     },
     Trait {
@@ -408,6 +467,15 @@ struct Binding {
     mutable: bool,
 }
 
+/// A closure body currently being checked: bindings resolved from a
+/// scope shallower than `base_depth` are captures.
+struct ClosureContext {
+    base_depth: usize,
+    captures: Vec<CaptureInfo>,
+    /// `return` value types seen in this closure (span, type).
+    returns: Vec<(Span, Ty)>,
+}
+
 #[derive(Default)]
 struct Analyzer {
     diagnostics: Vec<Diagnostic>,
@@ -416,6 +484,9 @@ struct Analyzer {
     methods: HashMap<String, Vec<FnSig>>,
     scopes: Vec<HashMap<String, Binding>>,
     generic_params: Vec<String>,
+    generic_bounds: Vec<(String, Vec<Bound>)>,
+    closures: HashMap<(u32, u32), ClosureInfo>,
+    closure_contexts: Vec<ClosureContext>,
     self_type: Option<Ty>,
     current_return: Option<Ty>,
     loop_depth: usize,
@@ -519,6 +590,7 @@ impl Analyzer {
                         span,
                         repr_c,
                         opaque,
+                        ..
                     } => DefinitionInfo::Struct {
                         fields: fields.clone(),
                         generics: generics.clone(),
@@ -530,6 +602,7 @@ impl Analyzer {
                         variants,
                         generics,
                         span,
+                        ..
                     } => DefinitionInfo::Enum {
                         variants: variants
                             .iter()
@@ -585,6 +658,7 @@ impl Analyzer {
                 Some(Symbol::Struct {
                     fields: Vec::new(),
                     generics: generic_names(&decl.generics),
+                    bounds: parse_bounds(&decl.generics),
                     span: decl.name.span,
                     repr_c: is_repr_c(&item.attributes),
                     opaque: false,
@@ -595,6 +669,7 @@ impl Analyzer {
                 Some(Symbol::Enum {
                     variants: Vec::new(),
                     generics: generic_names(&decl.generics),
+                    bounds: parse_bounds(&decl.generics),
                     span: decl.name.span,
                 }),
             ),
@@ -636,6 +711,7 @@ impl Analyzer {
                         Symbol::Struct {
                             fields: Vec::new(),
                             generics: Vec::new(),
+                            bounds: Vec::new(),
                             span: opaque.span,
                             repr_c: true,
                             opaque: true,
@@ -665,6 +741,21 @@ impl Analyzer {
     fn collect(&mut self, program: &Program) {
         for item in &program.items {
             self.register_item_name(item);
+            // Builtin bounds are validated once, here, so unknown
+            // bounds are diagnosed instead of silently ignored.
+            match &item.kind {
+                ItemKind::Fn(decl) => self.validate_bounds(&decl.generics),
+                ItemKind::Struct(decl) => self.validate_bounds(&decl.generics),
+                ItemKind::Enum(decl) => self.validate_bounds(&decl.generics),
+                ItemKind::Trait(decl) => self.validate_bounds(&decl.generics),
+                ItemKind::Impl(decl) => {
+                    self.validate_bounds(&decl.generics);
+                    for method in &decl.methods {
+                        self.validate_bounds(&method.generics);
+                    }
+                }
+                _ => {}
+            }
         }
 
         // Phase B: resolve signatures and fields.
@@ -1115,8 +1206,10 @@ impl Analyzer {
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let saved = std::mem::replace(&mut self.generic_params, generic_names(generics));
+        let saved_bounds = std::mem::replace(&mut self.generic_bounds, parse_bounds(generics));
         let out = f(self);
         self.generic_params = saved;
+        self.generic_bounds = saved_bounds;
         out
     }
 
@@ -1134,7 +1227,8 @@ impl Analyzer {
             .chain(decl.generics.iter())
             .cloned()
             .collect();
-        self.with_generics(&all_generics, |a| {
+        let bounds = parse_bounds(&all_generics);
+        let mut sig = self.with_generics(&all_generics, |a| {
             let params = decl
                 .params
                 .iter()
@@ -1152,7 +1246,9 @@ impl Analyzer {
                 generic_names(&all_generics),
                 decl.name.span,
             )
-        })
+        });
+        sig.bounds = bounds;
+        sig
     }
 
     fn fill_struct(&mut self, decl: &StructDecl) {
@@ -1218,7 +1314,8 @@ impl Analyzer {
             name: decl.name.name.clone(),
             args: Vec::new(),
         });
-        let methods = self.with_generics(&decl.generics, |a| {
+        let trait_bounds = parse_bounds(&decl.generics);
+        let mut methods = self.with_generics(&decl.generics, |a| {
             decl.methods
                 .iter()
                 .map(|m| {
@@ -1238,6 +1335,10 @@ impl Analyzer {
                 })
                 .collect::<Vec<_>>()
         });
+        for method in &mut methods {
+            method.bounds.clone_from(&trait_bounds);
+            method.generics = generic_names(&decl.generics);
+        }
         self.self_type = saved_self;
         if let Some(Symbol::Trait { methods: slot, .. }) = self.symbols.get_mut(&decl.name.name) {
             *slot = methods;
@@ -1473,6 +1574,28 @@ fn generic_names(generics: &[nexa_parser::ast::GenericParam]) -> Vec<String> {
         .iter()
         .filter_map(|g| match &g.kind {
             GenericKind::Type { name, .. } => Some(name.name.clone()),
+            GenericKind::Lifetime(_) => None,
+        })
+        .collect()
+}
+
+/// Builtin bounds declared on generic parameters, ignoring unknown
+/// bound names (diagnosed once by `validate_bounds`).
+fn parse_bounds(generics: &[nexa_parser::ast::GenericParam]) -> Vec<(String, Vec<Bound>)> {
+    generics
+        .iter()
+        .filter_map(|g| match &g.kind {
+            GenericKind::Type { name, bounds } => Some((
+                name.name.clone(),
+                bounds
+                    .iter()
+                    .filter_map(|b| match b.last() {
+                        "Ord" => Some(Bound::Ord),
+                        "Eq" => Some(Bound::Eq),
+                        _ => None,
+                    })
+                    .collect(),
+            )),
             GenericKind::Lifetime(_) => None,
         })
         .collect()
@@ -1767,6 +1890,145 @@ impl Analyzer {
             .find_map(|scope| scope.get(name).cloned())
     }
 
+    fn validate_bounds(&mut self, generics: &[nexa_parser::ast::GenericParam]) {
+        for generic in generics {
+            if let GenericKind::Type { name, bounds } = &generic.kind {
+                for bound in bounds {
+                    if !matches!(bound.last(), "Ord" | "Eq") {
+                        self.error_help(
+                            "NX0229",
+                            format!(
+                                "unknown bound `{}` on generic parameter `{}`",
+                                bound.last(),
+                                name.name
+                            ),
+                            bound.span,
+                            "the builtin bounds are `Ord` (ordering and equality) and `Eq` (equality); user trait bounds are not supported yet",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether `ty` satisfies a builtin bound. A generic parameter
+    /// satisfies it only when the parameter itself declares the bound
+    /// (`Ord` also satisfies `Eq`).
+    fn bound_satisfied(&self, ty: &Ty, bound: Bound) -> bool {
+        if ty.contains_unknown() {
+            return true;
+        }
+        if let Ty::Named { name, args } = ty {
+            if args.is_empty() && self.generic_params.iter().any(|g| g == name) {
+                return self.generic_bounds.iter().any(|(param, bounds)| {
+                    param == name
+                        && bounds
+                            .iter()
+                            .any(|b| *b == bound || (*b == Bound::Ord && bound == Bound::Eq))
+                });
+            }
+        }
+        match bound {
+            Bound::Ord => ty.is_orderable(),
+            Bound::Eq => ty.is_equatable() && !contains_closure_ty(ty),
+        }
+    }
+
+    fn check_bound_instantiations(
+        &mut self,
+        bounds: &[(String, Vec<Bound>)],
+        substitutions: &HashMap<String, Ty>,
+        span: Span,
+    ) {
+        for (param, param_bounds) in bounds {
+            if let Some(ty) = substitutions.get(param) {
+                for bound in param_bounds {
+                    if !self.bound_satisfied(ty, *bound) {
+                        let (param, ty, bound) = (param.clone(), ty.clone(), *bound);
+                        self.error_help(
+                            "NX0229",
+                            format!(
+                                "type {ty} does not satisfy the bound `{param}: {}`",
+                                bound.name()
+                            ),
+                            span,
+                            match bound {
+                                Bound::Ord => {
+                                    "Ord types are integers, floats, char, String and raw pointers"
+                                }
+                                Bound::Eq => {
+                                    "Eq types are all types except closures, channels, ranges and task handles"
+                                }
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A named type that is neither a declared type nor a generic
+    /// parameter of the enclosing item: at a generic call site this is
+    /// the callee's type variable, which the argument itself must
+    /// determine (e.g. `U` in `map<T, U>(&Vector<T>, fn(&T) -> U)`).
+    fn is_inference_var(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Named { name, args } => {
+                args.is_empty()
+                    && !self.generic_params.iter().any(|g| g == name)
+                    && !self.symbols.contains_key(name)
+            }
+            _ => false,
+        }
+    }
+
+    fn contains_inference_var(&self, ty: &Ty) -> bool {
+        if self.is_inference_var(ty) {
+            return true;
+        }
+        match ty {
+            Ty::Named { args, .. } => args.iter().any(|a| self.contains_inference_var(a)),
+            Ty::Reference { inner, .. }
+            | Ty::Pointer { inner, .. }
+            | Ty::Array { element: inner, .. }
+            | Ty::Range { element: inner, .. }
+            | Ty::TaskHandle(inner) => self.contains_inference_var(inner),
+            Ty::Tuple(items) => items.iter().any(|t| self.contains_inference_var(t)),
+            Ty::Fn { params, ret, .. } | Ty::FnPointer { params, ret, .. } => {
+                params.iter().any(|t| self.contains_inference_var(t))
+                    || self.contains_inference_var(ret)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_generic_param(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Named { name, args } if args.is_empty()
+            && self.generic_params.iter().any(|g| g == name))
+    }
+
+    fn lookup_with_depth(&self, name: &str) -> Option<(Binding, usize)> {
+        self.scopes
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(depth, scope)| scope.get(name).cloned().map(|b| (b, depth)))
+    }
+
+    /// Record a use of an outer binding as a capture of every
+    /// enclosing closure it crosses.
+    fn record_capture(&mut self, name: &str, binding: &Binding, depth: usize) {
+        for context in &mut self.closure_contexts {
+            if depth < context.base_depth && !context.captures.iter().any(|c| c.name == name) {
+                context.captures.push(CaptureInfo {
+                    name: name.to_owned(),
+                    ty: binding.ty.clone(),
+                    mutable: binding.mutable,
+                });
+            }
+        }
+    }
+
     /// Check a block; returns the tail expression type or `Unit`.
     /// `expected` is propagated to the tail expression for literal
     /// adoption and match/if arm checking.
@@ -1818,32 +2080,35 @@ impl Analyzer {
             }
             StmtKind::Return(value) => {
                 let expected = self.current_return.clone().unwrap_or(Ty::Unit);
-                match value {
-                    Some(expr) => {
-                        let got = self.check_expr(expr, Some(&expected));
-                        if expected == Ty::Unit {
-                            self.error_help(
-                                "NX0211",
-                                "cannot return a value from a function returning Unit",
-                                expr.span,
-                                "remove the value, or declare a return type",
-                            );
-                        } else if !got.compatible_with(&expected) {
-                            self.error(
-                                "NX0211",
-                                format!("return type mismatch: expected {expected}, found {got}"),
-                                expr.span,
-                            );
-                        }
+                if let Some(expr) = value {
+                    let got = self.check_expr(expr, Some(&expected));
+                    if let Some(context) = self.closure_contexts.last_mut() {
+                        context.returns.push((expr.span, got.clone()));
                     }
-                    None => {
-                        if expected != Ty::Unit && !expected.is_unknown() {
-                            self.error(
-                                "NX0211",
-                                format!("missing return value: function must return {expected}"),
-                                stmt.span,
-                            );
-                        }
+                    if expected == Ty::Unit {
+                        self.error_help(
+                            "NX0211",
+                            "cannot return a value from a function returning Unit",
+                            expr.span,
+                            "remove the value, or declare a return type",
+                        );
+                    } else if !got.compatible_with(&expected) {
+                        self.error(
+                            "NX0211",
+                            format!("return type mismatch: expected {expected}, found {got}"),
+                            expr.span,
+                        );
+                    }
+                } else {
+                    if let Some(context) = self.closure_contexts.last_mut() {
+                        context.returns.push((stmt.span, Ty::Unit));
+                    }
+                    if expected != Ty::Unit && !expected.is_unknown() {
+                        self.error(
+                            "NX0211",
+                            format!("missing return value: function must return {expected}"),
+                            stmt.span,
+                        );
                     }
                 }
             }
@@ -2223,6 +2488,7 @@ impl Analyzer {
                 ty
             }
             ExprKind::Spawn(inner) => self.check_spawn(inner, expr.span),
+            ExprKind::Closure(closure) => self.check_closure(closure, expected, expr.span),
             ExprKind::Await(inner) => {
                 let inner_ty = self.check_expr(inner, None);
                 match inner_ty {
@@ -2318,15 +2584,40 @@ impl Analyzer {
         ty
     }
 
+    #[allow(clippy::too_many_lines)]
     fn check_path_expr(&mut self, path: &Path, expected: Option<&Ty>) -> Ty {
         if path.segments.len() == 1 {
             let name = path.last();
-            if let Some(binding) = self.lookup(name) {
+            if let Some((binding, depth)) = self.lookup_with_depth(name) {
+                let name = name.to_owned();
+                self.record_capture(&name, &binding, depth);
                 return binding.ty;
             }
             match self.symbols.get(name) {
                 Some(Symbol::Const { ty, .. }) => return ty.clone(),
-                Some(Symbol::Fn(sig)) => return generic_fn_value_ty(sig, expected),
+                Some(Symbol::Fn(sig)) => {
+                    let sig = sig.clone();
+                    if !sig.generics.is_empty() {
+                        if let Some(
+                            Ty::Fn { params, ret, .. } | Ty::FnPointer { params, ret, .. },
+                        ) = expected
+                        {
+                            let mut substitutions: HashMap<String, Ty> = HashMap::new();
+                            for ((_, param_ty, _), concrete) in sig.params.iter().zip(params.iter())
+                            {
+                                infer_generics(
+                                    param_ty,
+                                    concrete,
+                                    &sig.generics,
+                                    &mut substitutions,
+                                );
+                            }
+                            infer_generics(&sig.ret, ret, &sig.generics, &mut substitutions);
+                            self.check_bound_instantiations(&sig.bounds, &substitutions, path.span);
+                        }
+                    }
+                    return generic_fn_value_ty(&sig, expected);
+                }
                 Some(Symbol::Import { .. }) => return Ty::Unknown,
                 Some(_) => {
                     self.error(
@@ -2531,10 +2822,15 @@ impl Analyzer {
                     variants.iter().find(|(n, _)| n == path.last())
                 {
                     let def_fields = def_fields.clone();
+                    let bounds = match self.symbols.get(&enum_name) {
+                        Some(Symbol::Enum { bounds, .. }) => bounds.clone(),
+                        _ => Vec::new(),
+                    };
                     let args = self.check_literal_fields(
                         &def_fields,
                         fields,
                         &generics,
+                        &bounds,
                         expected,
                         &enum_name,
                         span,
@@ -2560,10 +2856,18 @@ impl Analyzer {
             Some(Symbol::Struct {
                 fields: def_fields,
                 generics,
+                bounds,
                 ..
             }) => {
-                let args =
-                    self.check_literal_fields(&def_fields, fields, &generics, expected, name, span);
+                let args = self.check_literal_fields(
+                    &def_fields,
+                    fields,
+                    &generics,
+                    &bounds,
+                    expected,
+                    name,
+                    span,
+                );
                 Ty::Named {
                     name: name.to_owned(),
                     args,
@@ -2610,11 +2914,13 @@ impl Analyzer {
     /// the expected type (when it names this type) and from field
     /// value types. Returns the inferred type arguments in
     /// declaration order (`Unknown` where nothing determines them).
+    #[allow(clippy::too_many_arguments)]
     fn check_literal_fields(
         &mut self,
         def_fields: &[(String, Ty)],
         fields: &[(Ident, Expr)],
         generics: &[String],
+        bounds: &[(String, Vec<Bound>)],
         expected: Option<&Ty>,
         type_name: &str,
         span: Span,
@@ -2629,7 +2935,11 @@ impl Analyzer {
         }
         let mut seen: Vec<String> = Vec::new();
         let mut checked: Vec<(String, Ty, Ty, Span)> = Vec::new();
-        for (field_name, value) in fields {
+        // Closure fields are checked last so other fields can seed
+        // the generic substitutions their parameter types need.
+        let mut ordered: Vec<&(Ident, Expr)> = fields.iter().collect();
+        ordered.sort_by_key(|(_, value)| matches!(value.kind, ExprKind::Closure(_)));
+        for (field_name, value) in ordered {
             if seen.contains(&field_name.name) {
                 self.error(
                     "NX0215",
@@ -2640,15 +2950,7 @@ impl Analyzer {
             seen.push(field_name.name.clone());
             if let Some((_, field_ty)) = def_fields.iter().find(|(n, _)| n == &field_name.name) {
                 let seeded = field_ty.substitute(&substitutions);
-                let mentions_generic = generics.iter().any(|g| ty_mentions(&seeded, g));
-                let got = self.check_expr(
-                    value,
-                    if mentions_generic {
-                        None
-                    } else {
-                        Some(&seeded)
-                    },
-                );
+                let got = self.check_expr(value, Some(&seeded));
                 infer_generics(field_ty, &got, generics, &mut substitutions);
                 checked.push((field_name.name.clone(), field_ty.clone(), got, value.span));
             } else {
@@ -2673,6 +2975,7 @@ impl Analyzer {
                 );
             }
         }
+        self.check_bound_instantiations(bounds, &substitutions, span);
         for (def_name, _) in def_fields {
             if !seen.contains(def_name) {
                 self.error(
@@ -2723,11 +3026,14 @@ impl Analyzer {
     ) -> Ty {
         // Method call: `value.method(args)`.
         if let ExprKind::Field { base, name } = &callee.kind {
-            return self.check_method_call(base, name, args, span);
+            return self.check_method_call(base, name, args, span, callee.span);
         }
         if let ExprKind::Path(path) = &callee.kind {
-            if path.segments.len() == 1 {
+            if path.segments.len() == 1 && self.lookup(path.last()).is_none() {
                 let name = path.last();
+                if let Some(op) = intrinsics::generic_vec_op(name) {
+                    return self.check_generic_vec_call(op, args, span);
+                }
                 if let Some(intrinsic) = intrinsics::lookup(name) {
                     if self.lookup(name).is_none() {
                         let sig = FnSig::plain(
@@ -2811,11 +3117,15 @@ impl Analyzer {
                 }
                 // Bare tuple variant constructor.
                 if let Some((enum_name, generics, tys)) = self.find_tuple_variant(name) {
+                    let bounds = match self.symbols.get(&enum_name) {
+                        Some(Symbol::Enum { bounds, .. }) => bounds.clone(),
+                        _ => Vec::new(),
+                    };
                     return self.check_variant_args(
-                        &enum_name, &generics, name, &tys, args, expected, span,
+                        &enum_name, &generics, &bounds, name, &tys, args, expected, span,
                     );
                 }
-            } else {
+            } else if path.segments.len() > 1 {
                 // `Enum::Variant(args)`.
                 let enum_name = path.segments[path.segments.len() - 2].name.clone();
                 if let Some(Symbol::Enum {
@@ -2826,9 +3136,14 @@ impl Analyzer {
                     match variants.iter().find(|(n, _)| n == &variant_name) {
                         Some((_, VariantDef::Tuple(tys))) => {
                             let tys = tys.clone();
+                            let bounds = match self.symbols.get(&enum_name) {
+                                Some(Symbol::Enum { bounds, .. }) => bounds.clone(),
+                                _ => Vec::new(),
+                            };
                             return self.check_variant_args(
                                 &enum_name,
                                 &generics,
+                                &bounds,
                                 &variant_name,
                                 &tys,
                                 args,
@@ -2999,6 +3314,7 @@ impl Analyzer {
         &mut self,
         enum_name: &str,
         generics: &[String],
+        bounds: &[(String, Vec<Bound>)],
         variant_name: &str,
         tys: &[Ty],
         args: &[Expr],
@@ -3029,20 +3345,16 @@ impl Analyzer {
             }
         }
         let mut checked: Vec<(Ty, Ty, Span)> = Vec::new();
-        for (arg, ty) in args.iter().zip(tys.iter()) {
+        let mut ordered: Vec<usize> = (0..args.len().min(tys.len())).collect();
+        ordered.sort_by_key(|&i| matches!(args[i].kind, ExprKind::Closure(_)));
+        for i in ordered {
+            let (arg, ty) = (&args[i], &tys[i]);
             let seeded = ty.substitute(&substitutions);
-            let mentions_generic = generics.iter().any(|g| ty_mentions(&seeded, g));
-            let got = self.check_expr(
-                arg,
-                if mentions_generic {
-                    None
-                } else {
-                    Some(&seeded)
-                },
-            );
+            let got = self.check_expr(arg, Some(&seeded));
             infer_generics(ty, &got, generics, &mut substitutions);
             checked.push((ty.clone(), got, arg.span));
         }
+        self.check_bound_instantiations(bounds, &substitutions, span);
         for (ty, got, arg_span) in &checked {
             let expected_ty = ty.substitute(&substitutions);
             if !got.compatible_with(&expected_ty) {
@@ -3095,21 +3407,24 @@ impl Analyzer {
             );
         }
         let mut substitutions: HashMap<String, Ty> = seed;
-        let mut arg_tys = Vec::new();
-        for (arg, (_, param_ty, _)) in args.iter().zip(params.iter()) {
+        // Closure arguments are checked last so the other arguments
+        // seed the generic substitutions their parameter types need
+        // (e.g. `map(&values, |x| ...)` infers `T` from `values`).
+        let mut arg_tys: Vec<Option<Ty>> = vec![None; args.len().min(params.len())];
+        let mut ordered: Vec<usize> = (0..arg_tys.len()).collect();
+        ordered.sort_by_key(|&i| matches!(args[i].kind, ExprKind::Closure(_)));
+        for i in ordered {
+            let (arg, param_ty) = (&args[i], &params[i].1);
             let seeded_ty = param_ty.substitute(&substitutions);
-            let mentions_generic = sig.generics.iter().any(|g| ty_mentions(&seeded_ty, g));
-            let got = self.check_expr(
-                arg,
-                if mentions_generic {
-                    None
-                } else {
-                    Some(&seeded_ty)
-                },
-            );
+            let got = self.check_expr(arg, Some(&seeded_ty));
             infer_generics(param_ty, &got, &sig.generics, &mut substitutions);
-            arg_tys.push(got);
+            arg_tys[i] = Some(got);
         }
+        self.check_bound_instantiations(&sig.bounds, &substitutions, span);
+        let arg_tys: Vec<Ty> = arg_tys
+            .into_iter()
+            .map(|t| t.unwrap_or(Ty::Unknown))
+            .collect();
         for (arg, (got, (_, param_ty, _))) in args.iter().zip(arg_tys.iter().zip(params.iter())) {
             let expected = param_ty.substitute(&substitutions);
             if !got.compatible_with(&expected) {
@@ -3323,7 +3638,14 @@ impl Analyzer {
         }
     }
 
-    fn check_method_call(&mut self, base: &Expr, name: &Ident, args: &[Expr], span: Span) -> Ty {
+    fn check_method_call(
+        &mut self,
+        base: &Expr,
+        name: &Ident,
+        args: &[Expr],
+        span: Span,
+        callee_span: Span,
+    ) -> Ty {
         let base_ty = self.check_expr(base, None);
         if let Some(ty) = self.check_runtime_method(&base_ty, name, args, span) {
             return ty;
@@ -3364,6 +3686,11 @@ impl Analyzer {
         }
         // Field holding a function value?
         let field_ty = self.field_type(&base_ty, name, span);
+        // HIR reads the callee expression's recorded type to build the
+        // indirect call; the field expression itself was never checked
+        // as a standalone expression.
+        self.expr_types
+            .insert((callee_span.start, callee_span.end), field_ty.clone());
         match field_ty {
             Ty::FnPointer {
                 extern_c,
@@ -3420,6 +3747,307 @@ impl Analyzer {
         }
     }
 
+    /// Check a closure literal. Parameter types come from annotations
+    /// or the expected `fn(...) -> ...` type; the return type from an
+    /// annotation, the expected type, or the body. Captures are
+    /// recorded by `record_capture` while the body is checked.
+    #[allow(clippy::too_many_lines)]
+    fn check_closure(&mut self, closure: &Closure, expected: Option<&Ty>, span: Span) -> Ty {
+        let (expected_params, expected_ret) = match expected {
+            Some(
+                Ty::FnPointer {
+                    extern_c: false,
+                    params,
+                    ret,
+                }
+                | Ty::Fn { params, ret, .. },
+            ) => (Some(params.clone()), Some((**ret).clone())),
+            Some(Ty::FnPointer { extern_c: true, .. }) => {
+                self.error_help(
+                    "NX0228",
+                    "a closure cannot be used as an `extern \"C\"` function pointer",
+                    span,
+                    "closures capture an environment and have no C ABI; pass a named function, or change the parameter type to `fn(...) -> ...`",
+                );
+                (None, None)
+            }
+            _ => (None, None),
+        };
+        if let Some(params) = &expected_params {
+            if params.len() != closure.params.len() {
+                self.error(
+                    "NX0228",
+                    format!(
+                        "closure takes {} parameter(s), but the expected function type takes {}",
+                        closure.params.len(),
+                        params.len()
+                    ),
+                    span,
+                );
+            }
+        }
+        let mut param_tys: Vec<(String, Ty, bool)> = Vec::new();
+        for (index, param) in closure.params.iter().enumerate() {
+            if param_tys.iter().any(|(n, _, _)| n == &param.name.name) {
+                self.error(
+                    "NX0203",
+                    format!("duplicate closure parameter `{}`", param.name.name),
+                    param.name.span,
+                );
+            }
+            let annotated = param.ty.as_ref().map(|t| self.resolve_type(t));
+            let expected_ty = expected_params
+                .as_ref()
+                .and_then(|params| params.get(index).cloned())
+                .filter(|ty| !self.is_inference_var(ty));
+            let ty = match (annotated, expected_ty) {
+                (Some(annotated), Some(expected_ty)) => {
+                    if !annotated.compatible_with(&expected_ty)
+                        && !expected_ty.compatible_with(&annotated)
+                    {
+                        self.error(
+                            "NX0204",
+                            format!(
+                                "closure parameter `{}` is annotated {annotated}, but the expected function type takes {expected_ty}",
+                                param.name.name
+                            ),
+                            param.span,
+                        );
+                    }
+                    annotated
+                }
+                (Some(annotated), None) => annotated,
+                (None, Some(expected_ty)) => expected_ty,
+                (None, None) => {
+                    self.error_help(
+                        "NX0228",
+                        format!(
+                            "cannot infer the type of closure parameter `{}`",
+                            param.name.name
+                        ),
+                        param.span,
+                        format!(
+                            "annotate it, e.g. `|{}: i64| ...`, or use the closure where a `fn(...) -> ...` type is expected",
+                            param.name.name
+                        ),
+                    );
+                    Ty::Unknown
+                }
+            };
+            param_tys.push((param.name.name.clone(), ty, param.mutable));
+        }
+        let explicit_ret = closure.return_type.as_ref().map(|t| self.resolve_type(t));
+        if let (Some(explicit), Some(expected_ret)) = (&explicit_ret, &expected_ret) {
+            if !self.contains_inference_var(expected_ret) && !explicit.compatible_with(expected_ret)
+            {
+                self.error(
+                    "NX0204",
+                    format!(
+                        "closure return type is annotated {explicit}, but the expected function type returns {expected_ret}"
+                    ),
+                    span,
+                );
+            }
+        }
+        // A return type still mentioning a callee type variable must
+        // be inferred from the body instead of adopted verbatim.
+        let known_ret = explicit_ret.clone().or_else(|| {
+            expected_ret
+                .clone()
+                .filter(|ret| !self.contains_inference_var(ret))
+        });
+        let body_expected = known_ret.clone().or_else(|| expected_ret.clone());
+
+        let saved_return = self
+            .current_return
+            .replace(known_ret.clone().unwrap_or(Ty::Unknown));
+        let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
+        let saved_unsafe = std::mem::replace(&mut self.unsafe_depth, 0);
+        self.closure_contexts.push(ClosureContext {
+            base_depth: self.scopes.len(),
+            captures: Vec::new(),
+            returns: Vec::new(),
+        });
+        self.scopes.push(HashMap::new());
+        for (name, ty, mutable) in &param_tys {
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert(
+                    name.clone(),
+                    Binding {
+                        ty: ty.clone(),
+                        mutable: *mutable,
+                    },
+                );
+            }
+        }
+        let (body_ty, body_has_value) = match &closure.body {
+            ClosureBody::Expr(expr) => (
+                self.check_expr(expr, body_expected.as_ref()),
+                !expr_definitely_returns(expr),
+            ),
+            ClosureBody::Block(block) => {
+                let ty = self.check_block(block, body_expected.as_ref());
+                (ty, block.tail.is_some())
+            }
+        };
+        self.scopes.pop();
+        let context = self.closure_contexts.pop().unwrap_or(ClosureContext {
+            base_depth: 0,
+            captures: Vec::new(),
+            returns: Vec::new(),
+        });
+        self.current_return = saved_return;
+        self.loop_depth = saved_loop;
+        self.unsafe_depth = saved_unsafe;
+
+        let ret = if let Some(known) = known_ret.clone() {
+            if body_has_value && !body_ty.is_unknown() && !body_ty.compatible_with(&known) {
+                self.error(
+                    "NX0211",
+                    format!("closure body has type {body_ty}, but the closure returns {known}"),
+                    span,
+                );
+            }
+            if !body_has_value
+                && known != Ty::Unit
+                && context.returns.is_empty()
+                && matches!(closure.body, ClosureBody::Block(_))
+            {
+                self.error_help(
+                    "NX0211",
+                    format!(
+                        "closure declares return type {known} but may finish without returning a value"
+                    ),
+                    span,
+                    "add a `return` statement or a final expression of the return type",
+                );
+            }
+            known
+        } else if body_has_value && !body_ty.is_unknown() {
+            body_ty
+        } else if let Some((_, first)) = context.returns.first() {
+            first.clone()
+        } else {
+            Ty::Unit
+        };
+        if known_ret.is_none() {
+            for (return_span, return_ty) in &context.returns {
+                if !return_ty.compatible_with(&ret) && !ret.compatible_with(return_ty) {
+                    self.error(
+                        "NX0211",
+                        format!("closure returns {return_ty} here, but its body type is {ret}"),
+                        *return_span,
+                    );
+                }
+            }
+        }
+        if ty_contains_reference_value(&ret) {
+            self.error_help(
+                "NX0228",
+                format!("a closure cannot return a reference (found {ret})"),
+                span,
+                "return an owned value; references into captures or parameters cannot outlive the call in this version",
+            );
+        }
+        let ty = Ty::FnPointer {
+            extern_c: false,
+            params: param_tys.iter().map(|(_, ty, _)| ty.clone()).collect(),
+            ret: Box::new(ret.clone()),
+        };
+        self.closures.insert(
+            (span.start, span.end),
+            ClosureInfo {
+                params: param_tys,
+                ret,
+                captures: context.captures,
+            },
+        );
+        ty
+    }
+
+    /// Generic vector intrinsics (`__nexa_vec_push` etc.): `T` is
+    /// inferred from the borrowed vector first argument.
+    fn check_generic_vec_call(
+        &mut self,
+        op: intrinsics::GenericVecOp,
+        args: &[Expr],
+        span: Span,
+    ) -> Ty {
+        use intrinsics::GenericVecOp as Op;
+        let (name, arity, mutable) = match op {
+            Op::Len => ("__nexa_vec_len", 1, false),
+            Op::Push => ("__nexa_vec_push", 2, true),
+            Op::Pop => ("__nexa_vec_pop", 1, true),
+            Op::Set => ("__nexa_vec_set", 3, true),
+            Op::Swap => ("__nexa_vec_swap", 3, true),
+        };
+        if args.len() != arity {
+            self.error(
+                "NX0206",
+                format!("`{name}` expects {arity} argument(s), got {}", args.len()),
+                span,
+            );
+            for arg in args {
+                self.check_expr(arg, None);
+            }
+            return Ty::Unknown;
+        }
+        let vector_ty = self.check_expr(&args[0], None);
+        let element = match &vector_ty {
+            Ty::Reference { mutable: m, inner } => match &**inner {
+                Ty::Named { name: n, args: a } if n == "Vector" => {
+                    if mutable && !m {
+                        self.error(
+                            "NX0222",
+                            format!("`{name}` needs `&mut Vector<T>`, found {vector_ty}"),
+                            args[0].span,
+                        );
+                    }
+                    a.first().cloned().unwrap_or(Ty::Unknown)
+                }
+                _ => {
+                    self.error(
+                        "NX0204",
+                        format!("`{name}` expects a borrowed Vector, found {vector_ty}"),
+                        args[0].span,
+                    );
+                    Ty::Unknown
+                }
+            },
+            Ty::Unknown => Ty::Unknown,
+            other => {
+                self.error(
+                    "NX0204",
+                    format!("`{name}` expects a borrowed Vector, found {other}"),
+                    args[0].span,
+                );
+                Ty::Unknown
+            }
+        };
+        let i64_ty = Ty::Int(IntTy::I64);
+        let rest: Vec<Ty> = match op {
+            Op::Len | Op::Pop => Vec::new(),
+            Op::Push => vec![element.clone()],
+            Op::Set => vec![i64_ty.clone(), element.clone()],
+            Op::Swap => vec![i64_ty.clone(), i64_ty],
+        };
+        for (arg, expected) in args[1..].iter().zip(rest.iter()) {
+            let got = self.check_expr(arg, Some(expected));
+            if !got.compatible_with(expected) {
+                self.error(
+                    "NX0204",
+                    format!("argument to `{name}` has type {got}, expected {expected}"),
+                    arg.span,
+                );
+            }
+        }
+        match op {
+            Op::Len => Ty::Int(IntTy::I64),
+            Op::Pop => element,
+            Op::Push | Op::Set | Op::Swap => Ty::Unit,
+        }
+    }
+
     fn check_spawn(&mut self, inner: &Expr, span: Span) -> Ty {
         if let ExprKind::Call { callee, args } = &inner.kind {
             if let ExprKind::Path(path) = &callee.kind {
@@ -3467,14 +4095,18 @@ impl Analyzer {
             return;
         }
         let numeric = |t: &Ty| t.is_numeric() || *t == Ty::Char || *t == Ty::Bool;
-        let ok = (numeric(from) && numeric(to))
-            || (from.is_pointer() && to.is_pointer())
-            || (from.is_pointer() && matches!(to, Ty::Int(IntTy::Usize | IntTy::Isize)))
-            || (matches!(from, Ty::Int(IntTy::Usize | IntTy::Isize)) && to.is_pointer())
-            || (matches!(from, Ty::Reference { .. }) && to.is_pointer())
-            || (matches!(from, Ty::Fn { .. }) && matches!(to, Ty::FnPointer { .. }))
-            || (matches!(from, Ty::FnPointer { .. }) && to.is_pointer())
-            || (from.is_pointer() && matches!(to, Ty::FnPointer { .. }));
+        // Closures are fat values with an environment: they cannot be
+        // cast to or from a raw pointer or a C function pointer.
+        let closure_cast = contains_closure_ty(from) || contains_closure_ty(to);
+        let ok = !closure_cast
+            && ((numeric(from) && numeric(to))
+                || (from.is_pointer() && to.is_pointer())
+                || (from.is_pointer() && matches!(to, Ty::Int(IntTy::Usize | IntTy::Isize)))
+                || (matches!(from, Ty::Int(IntTy::Usize | IntTy::Isize)) && to.is_pointer())
+                || (matches!(from, Ty::Reference { .. }) && to.is_pointer())
+                || (matches!(from, Ty::Fn { .. }) && matches!(to, Ty::FnPointer { .. }))
+                || (matches!(from, Ty::FnPointer { .. }) && to.is_pointer())
+                || (from.is_pointer() && matches!(to, Ty::FnPointer { .. })));
         if !ok {
             self.error("NX0208", format!("cannot cast {from} to {to}"), span);
             return;
@@ -3609,7 +4241,9 @@ impl Analyzer {
     fn check_place_inner(&mut self, expr: &Expr) -> (Ty, bool) {
         match &expr.kind {
             ExprKind::Path(path) if path.segments.len() == 1 => {
-                if let Some(binding) = self.lookup(path.last()) {
+                if let Some((binding, depth)) = self.lookup_with_depth(path.last()) {
+                    let name = path.last().to_owned();
+                    self.record_capture(&name, &binding, depth);
                     (binding.ty, binding.mutable)
                 } else if matches!(self.symbols.get(path.last()), Some(Symbol::Const { .. })) {
                     let ty = self.check_path_expr(path, None);
@@ -3809,6 +4443,7 @@ impl Analyzer {
         None
     }
 
+    #[allow(clippy::too_many_lines)]
     fn check_binary(
         &mut self,
         op: BinaryOp,
@@ -3881,14 +4516,29 @@ impl Analyzer {
                 }
             }
             B::Eq | B::NotEq => {
-                if (!same || !lhs_ty.is_equatable()) && !lhs_ty.is_unknown() && !rhs_ty.is_unknown()
+                let generic_eq =
+                    self.is_generic_param(&lhs_ty) && self.bound_satisfied(&lhs_ty, Bound::Eq);
+                if contains_closure_ty(&lhs_ty) || contains_closure_ty(&rhs_ty) {
+                    self.error_help(
+                        "NX0228",
+                        "closures cannot be compared for equality",
+                        span,
+                        "compare a captured value or a tag field instead",
+                    );
+                } else if (!same || (!lhs_ty.is_equatable() && !generic_eq))
+                    && !lhs_ty.is_unknown()
+                    && !rhs_ty.is_unknown()
                 {
                     self.operand_error(op, &lhs_ty, &rhs_ty, span);
                 }
                 Ty::Bool
             }
             B::Lt | B::LtEq | B::Gt | B::GtEq => {
-                if (!lhs_ty.is_orderable() || !same) && !lhs_ty.is_unknown() && !rhs_ty.is_unknown()
+                let generic_ord =
+                    self.is_generic_param(&lhs_ty) && self.bound_satisfied(&lhs_ty, Bound::Ord);
+                if ((!lhs_ty.is_orderable() && !generic_ord) || !same)
+                    && !lhs_ty.is_unknown()
+                    && !rhs_ty.is_unknown()
                 {
                     self.operand_error(op, &lhs_ty, &rhs_ty, span);
                 }
@@ -3971,21 +4621,6 @@ fn is_unsuffixed_literal(expr: &Expr) -> bool {
     }
 }
 
-fn ty_mentions(ty: &Ty, name: &str) -> bool {
-    match ty {
-        Ty::Named { name: n, args } => n == name || args.iter().any(|a| ty_mentions(a, name)),
-        Ty::Reference { inner, .. }
-        | Ty::Array { element: inner, .. }
-        | Ty::Range { element: inner, .. }
-        | Ty::TaskHandle(inner) => ty_mentions(inner, name),
-        Ty::Tuple(items) => items.iter().any(|t| ty_mentions(t, name)),
-        Ty::Fn { params, ret, .. } => {
-            params.iter().any(|t| ty_mentions(t, name)) || ty_mentions(ret, name)
-        }
-        _ => false,
-    }
-}
-
 /// Type of a function used as a value. A generic function infers its
 /// type arguments from the expected function type:
 /// `let f: fn(i64) -> i64 = identity;`
@@ -4047,6 +4682,22 @@ fn infer_generics(param: &Ty, arg: &Ty, generics: &[String], map: &mut HashMap<S
         )
         | (
             Ty::FnPointer {
+                params: p, ret: pr, ..
+            },
+            Ty::FnPointer {
+                params: a, ret: ar, ..
+            },
+        )
+        | (
+            Ty::FnPointer {
+                params: p, ret: pr, ..
+            },
+            Ty::Fn {
+                params: a, ret: ar, ..
+            },
+        )
+        | (
+            Ty::Fn {
                 params: p, ret: pr, ..
             },
             Ty::FnPointer {
@@ -4468,6 +5119,30 @@ fn edit_distance(a: &str, b: &str) -> usize {
         std::mem::swap(&mut previous, &mut current);
     }
     previous[b.len()]
+}
+
+/// True if a value of this type contains a closure anywhere inside
+/// it (closures have no equality and cannot be cast).
+fn contains_closure_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::FnPointer { extern_c, .. } => !extern_c,
+        Ty::Named { args, .. } => args.iter().any(contains_closure_ty),
+        Ty::Tuple(items) => items.iter().any(contains_closure_ty),
+        Ty::Array { element, .. } | Ty::TaskHandle(element) => contains_closure_ty(element),
+        _ => false,
+    }
+}
+
+/// True if a value of this type contains a reference as data (as
+/// opposed to a reference in a function signature).
+fn ty_contains_reference_value(ty: &Ty) -> bool {
+    match ty {
+        Ty::Reference { .. } => true,
+        Ty::Named { args, .. } => args.iter().any(ty_contains_reference_value),
+        Ty::Tuple(items) => items.iter().any(ty_contains_reference_value),
+        Ty::Array { element, .. } | Ty::TaskHandle(element) => ty_contains_reference_value(element),
+        _ => false,
+    }
 }
 
 /// Types that may be interpolated into an `f"..."` string: the scalar

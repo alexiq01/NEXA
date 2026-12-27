@@ -1,11 +1,12 @@
 module core;
 
 // Core helpers: comparisons, assertions and Option/Result utilities.
-// Generic functions are monomorphized per instantiation (v0.2.0), so
-// the Option helpers below also come in generic form; comparisons
-// stay concrete (i64/f64) because operators do not apply to a bare
-// type parameter `T` yet, and Vector helpers stay concrete because
-// the vector intrinsics are per element type.
+// Generic functions are monomorphized per instantiation. Since v0.4
+// a type parameter may declare the builtin bounds `Ord` (ordering
+// comparisons) and `Eq` (equality), which is what the generic
+// min/max/clamp at the bottom of this file use; the concrete
+// *_i64/*_f64 versions remain for compatibility. There is no
+// arithmetic bound yet, so `a + b` on a bare `T` is still rejected.
 
 pub fn min_i64(a: i64, b: i64) -> i64 {
     if a < b {
@@ -134,4 +135,26 @@ pub fn unwrap_or<T>(value: Option<T>, default_value: T) -> T {
         Some(inner) => inner,
         None => default_value,
     }
+}
+
+// Generic comparisons (v0.4 `Ord` bound). Both arguments are moved
+// in; the one not returned is dropped. Works for every orderable
+// type: integers, floats, char, String and raw pointers. For floats
+// NaN propagates from the second argument, like min_f64.
+pub fn min<T: Ord>(a: T, b: T) -> T {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+pub fn max<T: Ord>(a: T, b: T) -> T {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+pub fn clamp<T: Ord>(value: T, low: T, high: T) -> T {
+    return min(max(value, low), high);
 }

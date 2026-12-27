@@ -17,6 +17,7 @@
 
 pub mod commands;
 pub mod format;
+pub mod lsp;
 pub mod project;
 pub mod repl;
 

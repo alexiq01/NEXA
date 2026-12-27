@@ -47,7 +47,9 @@
 //! `std::time::Instant`/`SystemTime` panic on
 //! `wasm32-unknown-unknown`.
 
-use nexa_bytecode::{verify, AggregateKind, BinOp, Constant, Instruction, Module, TypeTag, UnOp};
+use nexa_bytecode::{
+    verify, AggregateKind, BinOp, Constant, Instruction, Module, TypeTag, UnOp, VecOp,
+};
 use nexa_semantic::{FloatTy, IntTy};
 use nexa_source::{Diagnostic, SourceFile};
 use std::cell::RefCell;
@@ -311,6 +313,13 @@ enum Value {
     Vector(Rc<RefCell<Vec<Cell>>>),
     Ref(Cell),
     Fn(u32),
+    /// Closure value (v0.4): lifted function plus its captured
+    /// environment cell (an aggregate of capture cells), or `None`
+    /// for a plain function item coerced to a closure.
+    Closure {
+        func: u32,
+        env: Option<Cell>,
+    },
     /// Channel handle (shared queue; clone shares).
     Channel(Rc<RefCell<ChannelState>>),
     /// Task handle (scheduler task id).
@@ -343,6 +352,11 @@ fn value_size(value: &Value, depth: usize) -> u64 {
                 .map(|item| 16 + value_size(&item.borrow(), depth + 1))
                 .sum::<u64>()
         }
+        Value::Closure { env, .. } => {
+            32 + env
+                .as_ref()
+                .map_or(0, |env| value_size(&env.borrow(), depth + 1))
+        }
         Value::Channel(_) => 128,
         Value::Task(_) => 64,
         _ => 16,
@@ -352,6 +366,9 @@ fn value_size(value: &Value, depth: usize) -> u64 {
 fn deep_clone(value: &Value, depth: usize) -> Result<Value, String> {
     if depth > 512 {
         return Err("value is nested too deeply to copy".to_owned());
+    }
+    if matches!(value, Value::Closure { .. }) {
+        return Err("closure values cannot be copied".to_owned());
     }
     Ok(match value {
         Value::Aggregate(agg) => {
@@ -482,7 +499,7 @@ fn format_value(value: &Value, depth: usize) -> String {
         Value::Char(c) => c.to_string(),
         Value::Str(s) => s.to_string(),
         Value::Ref(inner) => format_value(&inner.borrow(), depth + 1),
-        Value::Fn(_) => "<fn>".to_owned(),
+        Value::Fn(_) | Value::Closure { .. } => "<fn>".to_owned(),
         Value::Channel(_) => "<channel>".to_owned(),
         Value::Task(id) => format!("<task {id}>"),
         Value::Array(items) | Value::Vector(items) => {
@@ -1012,6 +1029,14 @@ impl Vm<'_> {
                     let callee = self.pop()?;
                     match callee {
                         Value::Fn(function) => self.push_frame(function as usize, args)?,
+                        Value::Closure { func, env } => {
+                            let mut full_args = Vec::with_capacity(args.len() + 1);
+                            if let Some(env) = env {
+                                full_args.push(Value::Ref(env));
+                            }
+                            full_args.extend(args);
+                            self.push_frame(func as usize, full_args)?;
+                        }
                         _ => return Err(self.error("call of a non-function value")),
                     }
                 }
@@ -1301,6 +1326,102 @@ impl Vm<'_> {
                     self.account_heap(value_size(&value, 0))?;
                     self.push(value);
                 }
+                Instruction::MakeClosure { func, captures } => {
+                    let mut fields = Vec::with_capacity(usize::from(captures));
+                    for _ in 0..captures {
+                        fields.push(self.pop()?);
+                    }
+                    fields.reverse();
+                    self.account_heap(64 + (fields.len() as u64) * 16)?;
+                    let env = cell(Value::Aggregate(Rc::new(RefCell::new(Aggregate {
+                        name: String::new(),
+                        kind: AggregateKind::Tuple,
+                        variant: -1,
+                        fields: fields.into_iter().map(cell).collect(),
+                    }))));
+                    self.push(Value::Closure {
+                        func: u32::from(func),
+                        env: Some(env),
+                    });
+                }
+                Instruction::FnToClosure => {
+                    let value = self.pop()?;
+                    match value {
+                        Value::Fn(func) => self.push(Value::Closure { func, env: None }),
+                        _ => return Err(self.error("closure coercion of a non-function value")),
+                    }
+                }
+                Instruction::VectorOp(op, arg_count) => {
+                    let args = self.pop_args(arg_count)?;
+                    let value = self.vector_op(op, &args)?;
+                    self.push(value);
+                }
+            }
+        }
+    }
+
+    /// Generic `Vector<T>` operation (v0.4): element type erased.
+    /// The first argument is a reference to the vector.
+    fn vector_op(&self, op: VecOp, args: &[Value]) -> Result<Value, RuntimeError> {
+        let Some(Value::Vector(items)) =
+            args.first().map(|arg| self.deref_value(arg)).transpose()?
+        else {
+            return Err(self.error("vector operation on a non-vector value"));
+        };
+        match op {
+            VecOp::Len => Ok(Value::Int(
+                i128::try_from(items.borrow().len()).unwrap_or(i128::MAX),
+            )),
+            VecOp::Push => {
+                let value = args
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| self.error("vector push is missing its value"))?;
+                items.borrow_mut().push(cell(value));
+                Ok(Value::Unit)
+            }
+            VecOp::Pop => {
+                let popped = items.borrow_mut().pop();
+                match popped {
+                    Some(element) => Ok(element.replace(Value::Unit)),
+                    None => Err(self.error("pop from an empty vector")),
+                }
+            }
+            VecOp::Set => {
+                let index = self.index_usize(
+                    args.get(1)
+                        .ok_or_else(|| self.error("vector set is missing its index"))?,
+                )?;
+                let value = args
+                    .get(2)
+                    .cloned()
+                    .ok_or_else(|| self.error("vector set is missing its value"))?;
+                let element = items
+                    .borrow()
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| self.error(format!("index out of bounds: index {index}")))?;
+                *element.borrow_mut() = value;
+                Ok(Value::Unit)
+            }
+            VecOp::Swap => {
+                let i = self.index_usize(
+                    args.get(1)
+                        .ok_or_else(|| self.error("vector swap is missing its first index"))?,
+                )?;
+                let j = self.index_usize(
+                    args.get(2)
+                        .ok_or_else(|| self.error("vector swap is missing its second index"))?,
+                )?;
+                let mut items = items.borrow_mut();
+                if i >= items.len() || j >= items.len() {
+                    return Err(self.error(format!(
+                        "index out of bounds: swap {i} and {j}, length {}",
+                        items.len()
+                    )));
+                }
+                items.swap(i, j);
+                Ok(Value::Unit)
             }
         }
     }

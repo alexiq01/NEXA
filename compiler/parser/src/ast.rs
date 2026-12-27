@@ -375,6 +375,36 @@ pub enum ExprKind {
         value: Box<Expr>,
         ty: Type,
     },
+    /// Closure (lambda) with captures: `|x| x + 1`, `|x: i64| -> i64 { x }`,
+    /// or `|| 42`. Its type is the non-extern function type
+    /// `fn(A) -> B`; captures are by value (copy for `Copy` types, move
+    /// otherwise — see `specs/language-spec-v1.md`).
+    Closure(Box<Closure>),
+}
+
+/// A closure literal. Boxed so `ExprKind` stays small: the parser's
+/// nesting-depth cap is calibrated against its stack frame size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Closure {
+    pub params: Vec<ClosureParam>,
+    pub return_type: Option<Type>,
+    pub body: ClosureBody,
+}
+
+/// One closure parameter. The type may be omitted when it can be
+/// inferred from the expected `fn(...) -> ...` type at the use site.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureParam {
+    pub mutable: bool,
+    pub name: Ident,
+    pub ty: Option<Type>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClosureBody {
+    Expr(Box<Expr>),
+    Block(Block),
 }
 
 #[derive(Debug, Clone, PartialEq)]

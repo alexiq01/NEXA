@@ -238,3 +238,39 @@ fn match_guard_is_preserved_in_hir() {
         other => panic!("expected let, got {other:?}"),
     }
 }
+
+#[test]
+fn closure_lifts_to_synthetic_function_with_env() {
+    let program = hir("module main;
+         fn main() -> i32 {
+             let base = 10;
+             let add = |x: i64| x + base;
+             print(add(1));
+             return 0;
+         }");
+    // The lifted closure is a top-level function taking the hidden
+    // environment reference first.
+    let lifted = program
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::Function(function) if function.name.starts_with("$closure$") => {
+                Some(function)
+            }
+            _ => None,
+        })
+        .expect("lifted closure function");
+    assert_eq!(lifted.params.len(), 2);
+    let env_local = &lifted.locals[lifted.params[0].0 as usize];
+    assert_eq!(env_local.name, "$env");
+    assert!(matches!(env_local.ty, Ty::Reference { .. }));
+    // The creation site carries the capture expressions.
+    let body = main_body(&program);
+    let found = body.statements.iter().any(|stmt| match &stmt.kind {
+        StmtKind::Let { value, .. } => {
+            matches!(&value.kind, ExprKind::Closure { captures, .. } if captures.len() == 1)
+        }
+        _ => false,
+    });
+    assert!(found, "closure creation with one capture in {body:?}");
+}

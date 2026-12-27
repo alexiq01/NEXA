@@ -11,7 +11,7 @@
 
 use crate::{
     compute_max_stack, AggregateKind as BcAggregateKind, BinOp, Constant, Function, Instruction,
-    LineEntry, Module, TypeTag, UnOp,
+    LineEntry, Module, TypeTag, UnOp, VecOp,
 };
 use nexa_hir::Constant as HirConstant;
 use nexa_mir::{
@@ -209,8 +209,10 @@ impl Compiler<'_> {
             | Ty::Float(_)
             | Ty::Reference { .. }
             | Ty::Fn { .. }
-            | Ty::FnPointer { .. }
             | Ty::Pointer { .. } => true,
+            // Closures own their captured environment: move types.
+            // Only thin `extern "C"` function pointers are Copy.
+            Ty::FnPointer { extern_c, .. } => *extern_c,
             Ty::Str | Ty::TaskHandle(_) | Ty::Unknown => false,
             Ty::Range { element, .. } | Ty::Array { element, .. } => {
                 self.is_copy_ty(element, depth + 1)
@@ -302,6 +304,7 @@ impl BodyCompiler<'_, '_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn terminator(&mut self, terminator: &Terminator) {
         match terminator {
             Terminator::Goto(target) => {
@@ -353,8 +356,25 @@ impl BodyCompiler<'_, '_> {
                 }
                 if let Some(index) = self.compiler.function_ids.get(function).copied() {
                     {
-                        for arg in args {
-                            self.operand(arg);
+                        let param_tys: Vec<Ty> = self
+                            .compiler
+                            .mir
+                            .functions
+                            .iter()
+                            .find(|body| body.name == *function)
+                            .map(|body| {
+                                body.params
+                                    .iter()
+                                    .filter_map(|param| body.locals.get(param.0 as usize))
+                                    .map(|local| local.ty.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for (arg, param) in args
+                            .iter()
+                            .zip(param_tys.iter().map(Some).chain(std::iter::repeat(None)))
+                        {
+                            self.operand_as(arg, param, *span);
                         }
                         self.emit(
                             Instruction::Spawn(
@@ -486,6 +506,28 @@ impl BodyCompiler<'_, '_> {
                     self.jump_target(target, span);
                     return;
                 }
+                _ if nexa_semantic::intrinsics::generic_vec_op(name).is_some() => {
+                    if !destination.projections.is_empty() {
+                        self.place_address(destination);
+                    }
+                    for arg in args {
+                        self.operand(arg);
+                    }
+                    let op = match nexa_semantic::intrinsics::generic_vec_op(name) {
+                        Some(nexa_semantic::intrinsics::GenericVecOp::Len) => VecOp::Len,
+                        Some(nexa_semantic::intrinsics::GenericVecOp::Push) => VecOp::Push,
+                        Some(nexa_semantic::intrinsics::GenericVecOp::Pop) => VecOp::Pop,
+                        Some(nexa_semantic::intrinsics::GenericVecOp::Set) => VecOp::Set,
+                        _ => VecOp::Swap,
+                    };
+                    self.emit(
+                        Instruction::VectorOp(op, u8::try_from(args.len()).unwrap_or(u8::MAX)),
+                        span,
+                    );
+                    self.store_destination(destination, span);
+                    self.jump_target(target, span);
+                    return;
+                }
                 _ if nexa_semantic::intrinsics::lookup(name).is_some() => {
                     if !destination.projections.is_empty() {
                         self.place_address(destination);
@@ -509,11 +551,18 @@ impl BodyCompiler<'_, '_> {
             self.place_address(destination);
         }
         let arg_count = u8::try_from(args.len()).unwrap_or(u8::MAX);
+        let param_tys: Vec<Ty> = match func.ty() {
+            Ty::Fn { params, .. } | Ty::FnPointer { params, .. } => params.clone(),
+            _ => Vec::new(),
+        };
         match func {
             Operand::Function(name, _) => {
                 if let Some(index) = self.compiler.function_ids.get(name).copied() {
-                    for arg in args {
-                        self.operand(arg);
+                    for (arg, param) in args
+                        .iter()
+                        .zip(param_tys.iter().map(Some).chain(std::iter::repeat(None)))
+                    {
+                        self.operand_as(arg, param, span);
                     }
                     self.emit(
                         Instruction::Call(u16::try_from(index).unwrap_or(u16::MAX), arg_count),
@@ -530,8 +579,11 @@ impl BodyCompiler<'_, '_> {
             }
             other => {
                 self.operand(other);
-                for arg in args {
-                    self.operand(arg);
+                for (arg, param) in args
+                    .iter()
+                    .zip(param_tys.iter().map(Some).chain(std::iter::repeat(None)))
+                {
+                    self.operand_as(arg, param, span);
                 }
                 self.emit(Instruction::CallIndirect(arg_count), span);
             }
@@ -558,9 +610,10 @@ impl BodyCompiler<'_, '_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn rvalue(&mut self, rvalue: &Rvalue, span: Span, expected: Option<&Ty>) {
         match rvalue {
-            Rvalue::Use(operand) => self.operand(operand),
+            Rvalue::Use(operand) => self.operand_as(operand, expected, span),
             Rvalue::Binary(op, lhs, rhs) => {
                 let Some(binop) = convert_binop(*op) else {
                     self.compiler
@@ -591,8 +644,9 @@ impl BodyCompiler<'_, '_> {
             }
             Rvalue::Borrow { place, .. } => self.place_address(place),
             Rvalue::Aggregate(kind, fields) => {
-                for field in fields {
-                    self.operand(field);
+                let field_tys = self.aggregate_field_tys(kind, expected, fields.len());
+                for (field, field_ty) in fields.iter().zip(field_tys.iter()) {
+                    self.operand_as(field, field_ty.as_ref(), span);
                 }
                 let is_vector_literal = matches!(kind, AggregateKind::Array)
                     && matches!(expected, Some(Ty::Named { name, .. }) if name == "Vector");
@@ -631,6 +685,25 @@ impl BodyCompiler<'_, '_> {
                     span,
                 );
             }
+            Rvalue::Closure { function, captures } => {
+                for capture in captures {
+                    self.operand(capture);
+                }
+                if let Some(index) = self.compiler.function_ids.get(function).copied() {
+                    self.emit(
+                        Instruction::MakeClosure {
+                            func: u16::try_from(index).unwrap_or(u16::MAX),
+                            captures: u16::try_from(captures.len()).unwrap_or(u16::MAX),
+                        },
+                        span,
+                    );
+                } else {
+                    self.compiler
+                        .unsupported(&format!("closure function `{function}`"), span);
+                    let unit = self.compiler.constant(Constant::Unit);
+                    self.emit(Instruction::Const(unit), span);
+                }
+            }
             Rvalue::Cast { operand, to } => {
                 let from = type_tag(operand.ty());
                 let target = type_tag(to);
@@ -655,6 +728,71 @@ impl BodyCompiler<'_, '_> {
                 self.emit(Instruction::IterElement, span);
             }
         }
+    }
+
+    /// Push an operand, coercing a plain function item to a closure
+    /// value when the destination type is a closure type.
+    fn operand_as(&mut self, operand: &Operand, expected: Option<&Ty>, span: Span) {
+        self.operand(operand);
+        if matches!(operand.ty(), Ty::Fn { .. })
+            && matches!(
+                expected,
+                Some(Ty::FnPointer {
+                    extern_c: false,
+                    ..
+                })
+            )
+        {
+            self.emit(Instruction::FnToClosure, span);
+        }
+    }
+
+    fn aggregate_field_tys(
+        &self,
+        kind: &AggregateKind,
+        expected: Option<&Ty>,
+        count: usize,
+    ) -> Vec<Option<Ty>> {
+        let tys: Vec<Ty> = match kind {
+            AggregateKind::Struct { name } => match self.compiler.mir.type_defs.get(name) {
+                Some(TypeDef::Struct { fields, .. }) => {
+                    fields.iter().map(|(_, ty)| ty.clone()).collect()
+                }
+                _ => Vec::new(),
+            },
+            AggregateKind::Variant {
+                enum_name, index, ..
+            } => match self.compiler.mir.type_defs.get(enum_name) {
+                Some(TypeDef::Enum { variants, .. }) => variants
+                    .get(*index)
+                    .map(|(_, info)| match info {
+                        nexa_semantic::VariantInfo::Unit => Vec::new(),
+                        nexa_semantic::VariantInfo::Tuple(tys) => tys.clone(),
+                        nexa_semantic::VariantInfo::Struct(fields) => {
+                            fields.iter().map(|(_, ty)| ty.clone()).collect()
+                        }
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            },
+            AggregateKind::Tuple => match expected {
+                Some(Ty::Tuple(items)) => items.clone(),
+                _ => Vec::new(),
+            },
+            AggregateKind::Array => {
+                let element = match expected {
+                    Some(Ty::Array { element, .. }) => Some((**element).clone()),
+                    Some(Ty::Named { name, args }) if name == "Vector" => args.first().cloned(),
+                    _ => None,
+                };
+                return vec![element; count];
+            }
+            AggregateKind::Range { .. } => match expected {
+                Some(Ty::Range { element, .. }) => vec![(**element).clone(); count],
+                _ => Vec::new(),
+            },
+        };
+        (0..count).map(|i| tys.get(i).cloned()).collect()
     }
 
     fn operand(&mut self, operand: &Operand) {

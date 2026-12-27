@@ -29,6 +29,11 @@
 //!   exempt via the iterator protocol (`Rvalue::IterElement`).
 //! - Generic parameters are move types (no `Copy` bounds yet), and
 //!   named types are move unless their definition is all-`Copy`.
+//! - Closures are move types (their environment may own captures);
+//!   only thin `extern "C"` function pointers are `Copy`. Capturing
+//!   a `Copy` value copies it, capturing anything else moves it into
+//!   the environment, and a captured reference keeps its borrow
+//!   provenance on the closure value.
 //! - Interprocedural lifetimes are not modeled: a reference returned
 //!   from a call is assumed to borrow from its reference arguments.
 //! - Unreachable blocks are not ownership-checked.
@@ -63,8 +68,9 @@ fn is_copy_inner<S: std::hash::BuildHasher>(
         | Ty::Int(_)
         | Ty::Float(_)
         | Ty::Fn { .. }
-        | Ty::Pointer { .. }
-        | Ty::FnPointer { .. } => true,
+        | Ty::Pointer { .. } => true,
+        // Closures own their capture environment: move type.
+        Ty::FnPointer { extern_c, .. } => *extern_c,
         Ty::Str | Ty::TaskHandle(_) => false,
         Ty::Reference { mutable, .. } => !mutable,
         Ty::Tuple(items) => items.iter().all(|t| is_copy_inner(t, type_defs, visiting)),
@@ -124,6 +130,9 @@ fn contains_reference(ty: &Ty) -> bool {
         Ty::Fn { params, ret, .. } => {
             params.iter().any(contains_reference) || contains_reference(ret)
         }
+        // A closure may capture references even when its signature
+        // does not mention any.
+        Ty::FnPointer { extern_c, .. } => !extern_c,
         _ => false,
     }
 }
@@ -859,6 +868,18 @@ impl BodyAnalyzer<'_> {
                 }
                 provenance
             }
+            Rvalue::Closure { captures, .. } => {
+                let mut provenance = BTreeSet::new();
+                for operand in captures {
+                    provenance.extend(self.transfer_operand_consume(
+                        operand,
+                        state,
+                        active_after,
+                        diagnose,
+                    ));
+                }
+                provenance
+            }
             Rvalue::Cast { operand, .. } => {
                 self.transfer_operand_read(operand, state, active_after, diagnose)
             }
@@ -1260,6 +1281,12 @@ impl BodyAnalyzer<'_> {
             }
             Rvalue::Aggregate(_, operands) => {
                 for operand in operands {
+                    Self::transfer_tokens(operand, dest_ids, live, snapshot);
+                    Self::generate_operand_use(operand, live, snapshot);
+                }
+            }
+            Rvalue::Closure { captures, .. } => {
+                for operand in captures {
                     Self::transfer_tokens(operand, dest_ids, live, snapshot);
                     Self::generate_operand_use(operand, live, snapshot);
                 }

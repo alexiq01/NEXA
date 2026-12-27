@@ -1,10 +1,12 @@
 module collections;
 
-// Vector operations for the concrete element types supported
-// natively: i64 and String. Mutating operations take `&mut Vector`,
-// reads take `&Vector`, so vectors are never moved by these calls.
-// `get`/`pop` return Option instead of panicking; `set` reports
-// whether the index was in bounds.
+// Vector operations. The generic Vector<T> functions and the
+// higher-order map/filter/fold functions are at the bottom of this
+// file (v0.4); the concrete i64/String functions come first for
+// compatibility. Mutating operations take `&mut Vector`, reads take
+// `&Vector`, so vectors are never moved by these calls. `get`/`pop`
+// return Option instead of panicking; `set` reports whether the
+// index was in bounds.
 
 pub fn new_i64() -> Vector<i64> {
     return __nexa_vec_new_i64();
@@ -162,4 +164,273 @@ pub fn reverse_str(values: &mut Vector<String>) {
         left += 1;
         right -= 1;
     }
+}
+
+// ---------------------------------------------------------------------
+// Generic Vector<T> (v0.4). These work for every element type,
+// including move types (String, structs, vectors, closures): elements
+// are never duplicated. There is deliberately no generic `get`
+// returning an owned element, because that would duplicate ownership
+// of a move-type element; index the vector (`values[i]`) or borrow an
+// element (`&values[i]`) instead. The concrete *_i64 / *_str
+// functions above remain for compatibility (their `get` copies /
+// duplicates, which is sound for those two types).
+
+pub fn new<T>() -> Vector<T> {
+    var values: Vector<T> = [];
+    return values;
+}
+
+pub fn push<T>(values: &mut Vector<T>, value: T) {
+    __nexa_vec_push(values, value);
+}
+
+pub fn pop<T>(values: &mut Vector<T>) -> Option<T> {
+    if __nexa_vec_len(values) == 0 {
+        return None;
+    }
+    return Some(__nexa_vec_pop(values));
+}
+
+pub fn len<T>(values: &Vector<T>) -> i64 {
+    return __nexa_vec_len(values);
+}
+
+// Replace an element, dropping the old one. Returns false (and drops
+// `value`) when the index is out of bounds.
+pub fn set<T>(values: &mut Vector<T>, index: i64, value: T) -> bool {
+    if index < 0 || index >= __nexa_vec_len(values) {
+        return false;
+    }
+    __nexa_vec_set(values, index, value);
+    return true;
+}
+
+pub fn swap<T>(values: &mut Vector<T>, i: i64, j: i64) -> bool {
+    let count = __nexa_vec_len(values);
+    if i < 0 || i >= count || j < 0 || j >= count {
+        return false;
+    }
+    __nexa_vec_swap(values, i, j);
+    return true;
+}
+
+pub fn contains<T: Eq>(values: &Vector<T>, needle: &T) -> bool {
+    var i: i64 = 0;
+    let count = __nexa_vec_len(values);
+    while i < count {
+        if values[i] == *needle {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn reverse<T>(values: &mut Vector<T>) {
+    var left: i64 = 0;
+    var right: i64 = __nexa_vec_len(values) - 1;
+    while left < right {
+        __nexa_vec_swap(values, left, right);
+        left += 1;
+        right -= 1;
+    }
+}
+
+// Ascending insertion sort (O(n^2)) using `<`/`>` on elements;
+// elements are swapped, never duplicated, so move types are fine.
+pub fn sort<T: Ord>(values: &mut Vector<T>) {
+    let count = __nexa_vec_len(values);
+    var i: i64 = 1;
+    while i < count {
+        var j: i64 = i;
+        while j > 0 && values[j - 1] > values[j] {
+            __nexa_vec_swap(values, j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+// Sort with a caller-supplied strict-less-than closure over element
+// references, e.g. sort_by(&mut values, |a, b| *a > *b) for descending.
+pub fn sort_by<T>(values: &mut Vector<T>, less: fn(&T, &T) -> bool) {
+    let count = __nexa_vec_len(values);
+    var i: i64 = 1;
+    while i < count {
+        var j: i64 = i;
+        while j > 0 && less(&values[j], &values[j - 1]) {
+            __nexa_vec_swap(values, j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------
+// Higher-order functions (v0.4 closures). The borrowed forms pass
+// element references to the closure, so the source vector is left
+// untouched and move-type elements are never duplicated. The
+// *_owned forms consume the vector and move each element into the
+// closure (or into the result, for filter_owned).
+
+pub fn map<T, U>(values: &Vector<T>, f: fn(&T) -> U) -> Vector<U> {
+    var result: Vector<U> = [];
+    var i: i64 = 0;
+    let count = __nexa_vec_len(values);
+    while i < count {
+        __nexa_vec_push(&mut result, f(&values[i]));
+        i += 1;
+    }
+    return result;
+}
+
+pub fn map_owned<T, U>(values: Vector<T>, f: fn(T) -> U) -> Vector<U> {
+    var result: Vector<U> = [];
+    for item in values {
+        __nexa_vec_push(&mut result, f(item));
+    }
+    return result;
+}
+
+// There is no borrowed generic filter returning Vector<T>: keeping an
+// element would duplicate its ownership. Consume the vector instead.
+pub fn filter_owned<T>(values: Vector<T>, pred: fn(&T) -> bool) -> Vector<T> {
+    var result: Vector<T> = [];
+    for item in values {
+        if pred(&item) {
+            __nexa_vec_push(&mut result, item);
+        }
+    }
+    return result;
+}
+
+pub fn fold<T, A>(values: &Vector<T>, init: A, f: fn(A, &T) -> A) -> A {
+    var acc = init;
+    var i: i64 = 0;
+    let count = __nexa_vec_len(values);
+    while i < count {
+        acc = f(acc, &values[i]);
+        i += 1;
+    }
+    return acc;
+}
+
+pub fn fold_owned<T, A>(values: Vector<T>, init: A, f: fn(A, T) -> A) -> A {
+    var acc = init;
+    for item in values {
+        acc = f(acc, item);
+    }
+    return acc;
+}
+
+pub fn for_each<T>(values: &Vector<T>, f: fn(&T)) {
+    var i: i64 = 0;
+    let count = __nexa_vec_len(values);
+    while i < count {
+        f(&values[i]);
+        i += 1;
+    }
+}
+
+pub fn any<T>(values: &Vector<T>, pred: fn(&T) -> bool) -> bool {
+    var i: i64 = 0;
+    let count = __nexa_vec_len(values);
+    while i < count {
+        if pred(&values[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn all<T>(values: &Vector<T>, pred: fn(&T) -> bool) -> bool {
+    var i: i64 = 0;
+    let count = __nexa_vec_len(values);
+    while i < count {
+        if !pred(&values[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Concrete higher-order forms: elements are passed by value (i64 is
+// Copy; String elements are duplicated for map_str, borrowed for
+// filter_str/fold_str).
+
+pub fn map_i64(values: &Vector<i64>, f: fn(i64) -> i64) -> Vector<i64> {
+    var result: Vector<i64> = [];
+    var i: i64 = 0;
+    let count = __nexa_vec_len(values);
+    while i < count {
+        __nexa_vec_push(&mut result, f(values[i]));
+        i += 1;
+    }
+    return result;
+}
+
+pub fn filter_i64(values: &Vector<i64>, pred: fn(i64) -> bool) -> Vector<i64> {
+    var result: Vector<i64> = [];
+    var i: i64 = 0;
+    let count = __nexa_vec_len(values);
+    while i < count {
+        if pred(values[i]) {
+            __nexa_vec_push(&mut result, values[i]);
+        }
+        i += 1;
+    }
+    return result;
+}
+
+pub fn fold_i64(values: &Vector<i64>, init: i64, f: fn(i64, i64) -> i64) -> i64 {
+    var acc = init;
+    var i: i64 = 0;
+    let count = __nexa_vec_len(values);
+    while i < count {
+        acc = f(acc, values[i]);
+        i += 1;
+    }
+    return acc;
+}
+
+pub fn map_str(values: &Vector<String>, f: fn(String) -> String) -> Vector<String> {
+    var result: Vector<String> = [];
+    var i: i64 = 0;
+    let count = __nexa_vec_len(values);
+    while i < count {
+        __nexa_vec_push(&mut result, f(__nexa_vec_get_str(values, i)));
+        i += 1;
+    }
+    return result;
+}
+
+pub fn filter_str(values: &Vector<String>, pred: fn(&String) -> bool) -> Vector<String> {
+    var result: Vector<String> = [];
+    var i: i64 = 0;
+    let count = __nexa_vec_len(values);
+    while i < count {
+        if pred(&values[i]) {
+            __nexa_vec_push(&mut result, __nexa_vec_get_str(values, i));
+        }
+        i += 1;
+    }
+    return result;
+}
+
+pub fn fold_str(
+    values: &Vector<String>,
+    init: String,
+    f: fn(String, &String) -> String,
+) -> String {
+    var acc = init;
+    var i: i64 = 0;
+    let count = __nexa_vec_len(values);
+    while i < count {
+        acc = f(acc, &values[i]);
+        i += 1;
+    }
+    return acc;
 }

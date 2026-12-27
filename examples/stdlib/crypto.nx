@@ -1,0 +1,39 @@
+module main;
+
+// Standard library crypto: SHA-256 (FIPS 180-4) and HMAC-SHA-256
+// (RFC 4231) in pure NEXA. The printed digests are the published
+// test vectors.
+
+use std::base64;
+use std::collections;
+use std::crypto;
+
+fn filled(byte: i64, count: i64) -> Vector<i64> {
+    var out = collections::new_i64();
+    var i: i64 = 0;
+    while i < count {
+        collections::push_i64(&mut out, byte);
+        i += 1;
+    }
+    return out;
+}
+
+fn main() -> i32 {
+    // FIPS 180-4 examples.
+    print(crypto::sha256(&""));
+    print(crypto::sha256(&"abc"));
+    print(crypto::sha256(&"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"));
+
+    // RFC 4231 HMAC-SHA-256 test case 2 (string form).
+    print(crypto::hmac_sha256(&"Jefe", &"what do ya want for nothing?"));
+
+    // RFC 4231 case 1: key is 20 bytes of 0x0b, data "Hi There".
+    // Byte-vector form, hex-encoded with std::base64.
+    let key = filled(0x0B, 20);
+    let message = base64::bytes_of(&"Hi There");
+    let mac = crypto::hmac_sha256_bytes(&key, &message);
+    print(base64::hex_encode_bytes(&mac));
+    print(crypto::secure_equals(&crypto::sha256(&"abc"), &"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    print(crypto::secure_equals(&crypto::sha256(&"abc"), &crypto::sha256(&"abd")));
+    return 0;
+}

@@ -262,6 +262,14 @@ pub enum Rvalue {
         collection: Place,
         index: Operand,
     },
+    /// Closure creation: lifted function name plus captured values.
+    /// The destination type is the closure type `fn(A) -> B`; the
+    /// lifted function's hidden first parameter is
+    /// `&mut (capture types...)`.
+    Closure {
+        function: String,
+        captures: Vec<Operand>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -586,6 +594,16 @@ fn dump_rvalue(rvalue: &Rvalue) -> String {
                 "iter_element({}, {})",
                 dump_place(collection),
                 dump_operand(index)
+            )
+        }
+        Rvalue::Closure { function, captures } => {
+            format!(
+                "closure {function}({})",
+                captures
+                    .iter()
+                    .map(dump_operand)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )
         }
     }

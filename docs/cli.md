@@ -218,3 +218,7 @@ effects of earlier statements (file writes, network sends) really
 do repeat. A statement that fails is not added to history, so one
 bad line cannot poison later evaluations. stdin inside evaluated
 code is empty (`read_line` returns `""`).
+
+## `nexac lsp` (v0.4.0)
+
+Stdio JSON-RPC language server: diagnostics, hover, completion, go-to-definition, document symbols. VS Code extension in `editors/vscode/`; any LSP client can spawn `nexac lsp`.

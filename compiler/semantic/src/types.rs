@@ -228,6 +228,9 @@ impl Ty {
     pub fn is_equatable(&self) -> bool {
         match self {
             Self::Range { .. } | Self::TaskHandle(_) => false,
+            // Closures capture an environment; they have no equality.
+            // Only thin `extern "C"` function pointers compare.
+            Self::FnPointer { extern_c, .. } => *extern_c,
             Self::Named { name, .. } => name != "Channel",
             _ => true,
         }

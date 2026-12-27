@@ -1,0 +1,310 @@
+module base64;
+
+// Base64 (RFC 4648, standard alphabet with `=` padding) and hex
+// encoding, in pure NEXA. String inputs/outputs are UTF-8 text;
+// byte-vector inputs/outputs hold one byte (0..255) per `i64`
+// element. Passing a byte outside 0..255 to an encoder panics,
+// like `std::math::pow_i64` on a negative exponent; decoding
+// malformed text returns `None` instead.
+//
+// Decoding is strict: base64 input must be canonical padded form
+// (length a multiple of 4, `=` only as the final one or two
+// characters, zero pad bits), with no whitespace. Hex input must
+// have even length; upper- and lower-case digits are both accepted,
+// output is lower-case.
+
+// Functions rather than `const String`: the native backend does
+// not emit string constants yet.
+fn alphabet() -> String {
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+}
+
+fn hex_digits() -> String {
+    return "0123456789abcdef";
+}
+
+fn check_byte(value: i64) {
+    if value < 0 || value > 255 {
+        __nexa_panic_str(&"byte value out of range 0..255");
+    }
+}
+
+// The UTF-8 bytes of `text`, one byte per element.
+pub fn bytes_of(text: &String) -> Vector<i64> {
+    var out: Vector<i64> = __nexa_vec_new_i64();
+    let count = __nexa_str_len(text);
+    var i: i64 = 0;
+    while i < count {
+        let cp = __nexa_str_char_at(text, i);
+        if cp < 0x80 {
+            __nexa_vec_push_i64(&mut out, cp);
+        } else if cp < 0x800 {
+            __nexa_vec_push_i64(&mut out, 0xC0 | cp >> 6);
+            __nexa_vec_push_i64(&mut out, 0x80 | (cp & 0x3F));
+        } else if cp < 0x10000 {
+            __nexa_vec_push_i64(&mut out, 0xE0 | cp >> 12);
+            __nexa_vec_push_i64(&mut out, 0x80 | (cp >> 6 & 0x3F));
+            __nexa_vec_push_i64(&mut out, 0x80 | (cp & 0x3F));
+        } else {
+            __nexa_vec_push_i64(&mut out, 0xF0 | cp >> 18);
+            __nexa_vec_push_i64(&mut out, 0x80 | (cp >> 12 & 0x3F));
+            __nexa_vec_push_i64(&mut out, 0x80 | (cp >> 6 & 0x3F));
+            __nexa_vec_push_i64(&mut out, 0x80 | (cp & 0x3F));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Decode UTF-8 bytes to text. `None` on any invalid sequence:
+// stray or truncated continuation bytes, overlong encodings,
+// surrogates, codepoints above U+10FFFF, or bytes outside 0..255.
+pub fn string_of_bytes(bytes: &Vector<i64>) -> Option<String> {
+    var out: String = "";
+    let count = __nexa_vec_len_i64(bytes);
+    var i: i64 = 0;
+    while i < count {
+        let first = __nexa_vec_get_i64(bytes, i);
+        if first < 0 || first > 255 {
+            return None;
+        }
+        var cp: i64 = 0;
+        var extra: i64 = 0;
+        var minimum: i64 = 0;
+        if first < 0x80 {
+            cp = first;
+        } else if first >= 0xC2 && first <= 0xDF {
+            cp = first & 0x1F;
+            extra = 1;
+            minimum = 0x80;
+        } else if first >= 0xE0 && first <= 0xEF {
+            cp = first & 0x0F;
+            extra = 2;
+            minimum = 0x800;
+        } else if first >= 0xF0 && first <= 0xF4 {
+            cp = first & 0x07;
+            extra = 3;
+            minimum = 0x10000;
+        } else {
+            return None;
+        }
+        if i + extra >= count {
+            return None;
+        }
+        var j: i64 = 1;
+        while j <= extra {
+            let cont = __nexa_vec_get_i64(bytes, i + j);
+            if cont < 0x80 || cont > 0xBF {
+                return None;
+            }
+            cp = cp << 6 | (cont & 0x3F);
+            j += 1;
+        }
+        if cp < minimum || cp > 0x10FFFF || cp >= 0xD800 && cp <= 0xDFFF {
+            return None;
+        }
+        out = __nexa_str_concat(&out, &__nexa_char_to_string(cp as char));
+        i += extra + 1;
+    }
+    return Some(out);
+}
+
+fn alphabet_char(index: i64) -> String {
+    return __nexa_str_substr(&alphabet(), index, 1);
+}
+
+// Encode bytes as canonical padded base64 (RFC 4648 section 4).
+pub fn encode_bytes(bytes: &Vector<i64>) -> String {
+    var out: String = "";
+    let count = __nexa_vec_len_i64(bytes);
+    var i: i64 = 0;
+    while i < count {
+        let a = __nexa_vec_get_i64(bytes, i);
+        check_byte(a);
+        var b: i64 = 0;
+        var c: i64 = 0;
+        let have_b = i + 1 < count;
+        let have_c = i + 2 < count;
+        if have_b {
+            b = __nexa_vec_get_i64(bytes, i + 1);
+            check_byte(b);
+        }
+        if have_c {
+            c = __nexa_vec_get_i64(bytes, i + 2);
+            check_byte(c);
+        }
+        out = __nexa_str_concat(&out, &alphabet_char(a >> 2));
+        out = __nexa_str_concat(&out, &alphabet_char((a & 3) << 4 | b >> 4));
+        if have_b {
+            out = __nexa_str_concat(&out, &alphabet_char((b & 15) << 2 | c >> 6));
+        } else {
+            out = __nexa_str_concat(&out, &"=");
+        }
+        if have_c {
+            out = __nexa_str_concat(&out, &alphabet_char(c & 63));
+        } else {
+            out = __nexa_str_concat(&out, &"=");
+        }
+        i += 3;
+    }
+    return out;
+}
+
+// Encode the UTF-8 bytes of `text` as base64.
+pub fn encode(text: &String) -> String {
+    let bytes = bytes_of(text);
+    return encode_bytes(&bytes);
+}
+
+// Value of one base64 digit, or -1 when not in the alphabet.
+fn digit_value(codepoint: i64) -> i64 {
+    if codepoint >= 65 && codepoint <= 90 {
+        return codepoint - 65;
+    }
+    if codepoint >= 97 && codepoint <= 122 {
+        return codepoint - 71;
+    }
+    if codepoint >= 48 && codepoint <= 57 {
+        return codepoint + 4;
+    }
+    if codepoint == 43 {
+        return 62;
+    }
+    if codepoint == 47 {
+        return 63;
+    }
+    return -1;
+}
+
+// Decode canonical padded base64 to bytes. `None` on bad length,
+// characters outside the alphabet, misplaced `=`, or non-zero
+// pad bits.
+pub fn decode_bytes(text: &String) -> Option<Vector<i64>> {
+    let count = __nexa_str_len(text);
+    if count % 4 != 0 {
+        return None;
+    }
+    var padding: i64 = 0;
+    if count >= 1 && __nexa_str_char_at(text, count - 1) == 61 {
+        padding = 1;
+        if count >= 2 && __nexa_str_char_at(text, count - 2) == 61 {
+            padding = 2;
+        }
+    }
+    var out: Vector<i64> = __nexa_vec_new_i64();
+    var i: i64 = 0;
+    while i < count {
+        let last_group = i + 4 == count;
+        var values: Vector<i64> = __nexa_vec_new_i64();
+        var j: i64 = 0;
+        while j < 4 {
+            let cp = __nexa_str_char_at(text, i + j);
+            if cp == 61 {
+                // `=` is only allowed in the padding positions.
+                if !last_group || j < 4 - padding {
+                    return None;
+                }
+                __nexa_vec_push_i64(&mut values, 0);
+            } else {
+                let value = digit_value(cp);
+                if value < 0 {
+                    return None;
+                }
+                __nexa_vec_push_i64(&mut values, value);
+            }
+            j += 1;
+        }
+        let v0 = __nexa_vec_get_i64(&values, 0);
+        let v1 = __nexa_vec_get_i64(&values, 1);
+        let v2 = __nexa_vec_get_i64(&values, 2);
+        let v3 = __nexa_vec_get_i64(&values, 3);
+        if last_group && padding == 2 && v1 & 15 != 0 {
+            return None;
+        }
+        if last_group && padding == 1 && v2 & 3 != 0 {
+            return None;
+        }
+        __nexa_vec_push_i64(&mut out, v0 << 2 | v1 >> 4);
+        if !last_group || padding < 2 {
+            __nexa_vec_push_i64(&mut out, (v1 & 15) << 4 | v2 >> 2);
+        }
+        if !last_group || padding < 1 {
+            __nexa_vec_push_i64(&mut out, (v2 & 3) << 6 | v3);
+        }
+        i += 4;
+    }
+    return Some(out);
+}
+
+// Decode base64 to text; `None` when the base64 is malformed or
+// the decoded bytes are not valid UTF-8.
+pub fn decode(text: &String) -> Option<String> {
+    match decode_bytes(text) {
+        Some(bytes) => string_of_bytes(&bytes),
+        None => None,
+    }
+}
+
+// Encode bytes as lower-case hex, two digits per byte.
+pub fn hex_encode_bytes(bytes: &Vector<i64>) -> String {
+    var out: String = "";
+    let count = __nexa_vec_len_i64(bytes);
+    var i: i64 = 0;
+    while i < count {
+        let byte = __nexa_vec_get_i64(bytes, i);
+        check_byte(byte);
+        out = __nexa_str_concat(&out, &__nexa_str_substr(&hex_digits(), byte >> 4, 1));
+        out = __nexa_str_concat(&out, &__nexa_str_substr(&hex_digits(), byte & 15, 1));
+        i += 1;
+    }
+    return out;
+}
+
+// Encode the UTF-8 bytes of `text` as lower-case hex.
+pub fn hex_encode(text: &String) -> String {
+    let bytes = bytes_of(text);
+    return hex_encode_bytes(&bytes);
+}
+
+fn hex_digit_value(codepoint: i64) -> i64 {
+    if codepoint >= 48 && codepoint <= 57 {
+        return codepoint - 48;
+    }
+    if codepoint >= 97 && codepoint <= 102 {
+        return codepoint - 87;
+    }
+    if codepoint >= 65 && codepoint <= 70 {
+        return codepoint - 55;
+    }
+    return -1;
+}
+
+// Decode hex (either case) to bytes. `None` on odd length or a
+// non-hex character.
+pub fn hex_decode_bytes(text: &String) -> Option<Vector<i64>> {
+    let count = __nexa_str_len(text);
+    if count % 2 != 0 {
+        return None;
+    }
+    var out: Vector<i64> = __nexa_vec_new_i64();
+    var i: i64 = 0;
+    while i < count {
+        let high = hex_digit_value(__nexa_str_char_at(text, i));
+        let low = hex_digit_value(__nexa_str_char_at(text, i + 1));
+        if high < 0 || low < 0 {
+            return None;
+        }
+        __nexa_vec_push_i64(&mut out, high << 4 | low);
+        i += 2;
+    }
+    return Some(out);
+}
+
+// Decode hex to text; `None` when the hex is malformed or the
+// decoded bytes are not valid UTF-8.
+pub fn hex_decode(text: &String) -> Option<String> {
+    match hex_decode_bytes(text) {
+        Some(bytes) => string_of_bytes(&bytes),
+        None => None,
+    }
+}

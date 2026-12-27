@@ -115,7 +115,11 @@ primary        = INT | FLOAT | STRING | FSTRING | CHAR | "true" | "false"
                | struct_literal
                | "if" expr block [ "else" block ]
                | "match" expr "{" { match_arm } "}"
-               | "unsafe" block ;
+               | "unsafe" block
+               | closure ;
+closure        = "|" [ closure_params ] "|" [ "->" type block | expr ] ;
+closure_params = closure_param { "," closure_param } [ "," ] ;
+closure_param  = [ "var" ] IDENT [ ":" type ] ;
 struct_literal = path "{" IDENT ":" expr { "," IDENT ":" expr } [ "," ] "}" ;
 ```
 
@@ -144,3 +148,16 @@ Notes:
   pattern bindings in scope and must be `bool`. A guarded arm never
   counts toward exhaustiveness, and its bindings must be copy types
   (`NX0227`).
+- A closure (v0.4) is `|x| expr`, `|x: i64| expr`, `|| expr`, or
+  with a block body `|x| { statements }`; an explicit return type
+  requires the block form (`|x| -> i64 { x }`). The expression body
+  is greedy (it extends as far right as possible), so parenthesize a
+  closure used as an operand: `(|x| x + 1)(2)`. A closure is only
+  recognized where an operand starts with `|`, so `a | b` is still
+  bitwise OR and `a || b` is still logical OR. The type of a closure
+  value is `fn(A) -> B`; `extern "C" fn(A) -> B` remains the thin C
+  function pointer type. Semantics (captures, inference, limits) are
+  in language-spec-v1.md section 5a.
+- Generic bounds (v0.4): `generic = IDENT [ ":" path { "+" path } ]`
+  where each bound path must be the builtin `Ord` or `Eq`; anything
+  else is `NX0229`. See language-spec-v1.md section 5b.

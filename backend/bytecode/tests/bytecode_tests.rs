@@ -1,6 +1,6 @@
 use nexa_bytecode::{
     compile_mir, verify, AggregateKind, BinOp, Constant, Function, Instruction, Module, TypeTag,
-    UnOp,
+    UnOp, VecOp,
 };
 use nexa_source::SourceFile;
 
@@ -101,6 +101,13 @@ fn instruction_encode_decode_roundtrip() {
         Instruction::Print(TypeTag::Str),
         Instruction::Panic,
         Instruction::Trap,
+        Instruction::MakeClosure {
+            func: 1,
+            captures: 2,
+        },
+        Instruction::FnToClosure,
+        Instruction::VectorOp(VecOp::Push, 2),
+        Instruction::VectorOp(VecOp::Swap, 3),
     ];
     let code = encode_all(&instructions);
     let mut offset = 0;
@@ -292,4 +299,47 @@ fn extern_is_unsupported_nx0601() {
     );
     let errors = compile_mir(pipeline.mir.as_ref().expect("mir"), &file).unwrap_err();
     assert!(errors.iter().any(|d| d.code == "NX0601"), "{errors:?}");
+}
+
+#[test]
+fn closure_and_vector_instructions_verify() {
+    // A closure program compiles to MakeClosure and verifies.
+    let module = compile(
+        "module main;
+         fn main() -> i32 {
+             let base = 10;
+             let add = |x: i64| x + base;
+             print(add(1));
+             return 0;
+         }",
+    );
+    verify(&module).expect("verify closure module");
+    let text = module.disassemble();
+    assert!(text.contains("MakeClosure"), "{text}");
+    assert!(text.contains("bytecode v4"), "{text}");
+
+    // Verifier rejects a closure naming a missing function and a
+    // vector operation with the wrong argument count.
+    let code = encode_all(&[
+        Instruction::MakeClosure {
+            func: 9,
+            captures: 0,
+        },
+        Instruction::Return,
+    ]);
+    let errors = verify(&module_with_code(code, 1)).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("closure function")),
+        "{errors:?}"
+    );
+    let code = encode_all(&[Instruction::VectorOp(VecOp::Push, 1), Instruction::Return]);
+    let errors = verify(&module_with_code(code, 1)).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("vector operation")),
+        "{errors:?}"
+    );
 }

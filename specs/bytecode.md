@@ -1,8 +1,9 @@
-# NEXA Bytecode Format and VM Semantics (v3)
+# NEXA Bytecode Format and VM Semantics (v4)
 
 Status: implemented in Milestone 7, extended in Milestone 8 (format v2:
-tasks, channels, resource contract) and Milestone 9 Stage 1 (format
-v3: intrinsics, vector aggregates) in `backend/bytecode` =
+tasks, channels, resource contract), Milestone 9 Stage 1 (format
+v3: intrinsics, vector aggregates) and v0.4 (format v4: closures,
+generic vector operations) in `backend/bytecode` =
 `nexa-bytecode`, `vm/engine` = `nexa-vm`, `runtime` = `nexa-runtime`. This document is the contract both crates and
 future tooling (`nexac`) build against.
 
@@ -13,7 +14,7 @@ All integers are little-endian. Strings are `u32` byte length + UTF-8.
 | Field | Encoding |
 |---|---|
 | Magic | `NXBC` (4 bytes) |
-| Version | `u16`, currently `3` |
+| Version | `u16`, currently `4` |
 | Flags | `u16`, currently `0` (reserved) |
 | Module name | string |
 | Constant pool | `u32` count, then entries (below) |
@@ -54,6 +55,7 @@ signedness and formatting match the source type exactly.
 | Builtins/traps | `Print` (value + newline, native-identical formatting incl. `%g` floats), `Panic` (message), `Trap` (unreachable) |
 | Runtime (v2) | `Spawn` (function index + argc; spawner yields), `Await`, `SleepMs` (virtual clock), `YieldNow`, `ChannelNew`, `ChannelBounded`, `ChannelSend`, `ChannelRecv`, `ChannelClose`, `ChannelClone`, `TaskCancel`, `TaskIsDone` |
 | Intrinsics (v3) | `Intrinsic(id u16, argc u8)` (opcode `0x2D`): reserved `__nexa_` standard-library intrinsics; `id` is the index into the registry in `compiler/semantic/src/intrinsics.rs` (append-only within a bytecode version). `MakeAggregate` also gains the vector aggregate kind. The VM implements strings, vectors, IO (host args/stdin, captured stderr), filesystem, math/time and blocking TCP (`std::net`) intrinsics. |
+| Closures/vectors (v4) | `MakeClosure { func u16, captures u16 }` (opcode `0x2E`): pop `captures` values, push a closure value for function-table entry `func` whose environment holds the captures; the lifted function takes the environment reference as its hidden first parameter, which `CallIndirect` prepends. `FnToClosure` (opcode `0x2F`): pop a plain function value, push it as a closure with no environment. `VectorOp(op u8, argc u8)` (opcode `0x30`): generic `Vector<T>` operation (`0` len, `1` push, `2` pop, `3` set, `4` swap) over the borrowed vector argument; the element type is erased. |
 
 Short-circuit `&&`/`||`, `match`, `?`, `for` and compound assignment
 are already control flow in MIR, so they need no dedicated opcodes.
@@ -71,6 +73,8 @@ Every module is verified before execution (`NX0603` on failure):
 - `Spawn` targets exist, are `task fn`s, and match the argument count;
 - `Intrinsic` ids exist in the registry and argument counts match the
   intrinsic signature;
+- `MakeClosure` function indices are in range; `VectorOp` argument
+  counts match the operation;
 - operand-stack depth is consistent at every control-flow join
   (abstract interpretation), never underflows, `Return` has exactly
   one value, control never falls off the end, and the declared
@@ -84,7 +88,10 @@ corrupt the host process.
 
 - Values: unit, bool, signed/unsigned integers (exact source width),
   `f32`/`f64`, char, string, aggregates (struct/enum/tuple/range),
-  arrays, references to local/field/element cells, function values.
+  arrays, references to local/field/element cells, function values,
+  and closure values (function index plus a shared environment cell
+  of capture cells, so captured-variable mutation persists across
+  calls; a coerced function item has no environment).
   Heap sharing is VM-internal; ownership was checked statically and
   Copy aggregates are deep-cloned, so forbidden aliasing is
   unobservable.
@@ -121,7 +128,8 @@ cover the shared, non-overflowing subset.
 Supported: everything MIR produces for scalars, strings, structs,
 enums/`Option`/`Result` (construction, discriminant, match, `?`),
 arrays and `for` over arrays/ranges/strings, references and methods,
-function values and indirect calls, casts, constants, recursion.
+function values, closures with captures and indirect calls, generic
+`Vector<T>` for every element type, casts, constants, recursion.
 
 Not supported yet, each a clear diagnostic, never silent:
 
@@ -132,6 +140,6 @@ Not supported yet, each a clear diagnostic, never silent:
   either backend since v0.2.0.)
 
 The native backend supports the complementary subset (FFI, pointers,
-callbacks, structs/arrays, enums/`Option`/`Result`) and rejects
-aggregate equality and `Vector<T>` element types other than
-`i64`/`String` with `NX0501`.
+callbacks, structs/arrays, enums/`Option`/`Result`, closures as fat
+`{ code, env }` values, generic `Vector<T>`) and rejects aggregate
+equality with `NX0501`.

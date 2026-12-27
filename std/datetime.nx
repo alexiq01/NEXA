@@ -1,0 +1,352 @@
+module datetime;
+
+// UTC date/time in pure NEXA: conversion between Unix timestamps
+// and civil calendar fields (proleptic Gregorian calendar),
+// ISO 8601 formatting/parsing, and `strftime`-style patterns.
+//
+// Everything here is UTC. There is no timezone database and no
+// leap-second handling: every day is exactly 86400 seconds, like
+// Unix time itself. `weekday` is 0 for Sunday through 6 for
+// Saturday. Conversions use the days-from-civil algorithm
+// (Howard Hinnant), exact for negative timestamps too.
+
+pub struct DateTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub millisecond: i64,
+    pub weekday: i64,
+}
+
+// Floor division/modulo for a positive divisor (NEXA `/` and `%`
+// truncate toward zero, which is wrong for pre-epoch timestamps).
+fn floor_div(value: i64, divisor: i64) -> i64 {
+    var quotient = value / divisor;
+    if value % divisor != 0 && value < 0 {
+        quotient -= 1;
+    }
+    return quotient;
+}
+
+fn floor_mod(value: i64, divisor: i64) -> i64 {
+    var rest = value % divisor;
+    if rest < 0 {
+        rest += divisor;
+    }
+    return rest;
+}
+
+pub fn is_leap_year(year: i64) -> bool {
+    return floor_mod(year, 4) == 0 && (floor_mod(year, 100) != 0 || floor_mod(year, 400) == 0);
+}
+
+// Days in `month` (1..12) of `year`, or 0 for a bad month.
+pub fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if is_leap_year(year) {
+            return 29;
+        }
+        return 28;
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30;
+    }
+    if month >= 1 && month <= 12 {
+        return 31;
+    }
+    return 0;
+}
+
+// Days since 1970-01-01 for a civil date. The date is not
+// validated; use `from_parts` for checked construction.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    var y = year;
+    if month <= 2 {
+        y -= 1;
+    }
+    let era = floor_div(y, 400);
+    let yoe = y - era * 400;
+    var mp = month - 3;
+    if month <= 2 {
+        mp = month + 9;
+    }
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+// Weekday (0 = Sunday) for a day count since 1970-01-01, which
+// was a Thursday.
+fn weekday_of_days(days: i64) -> i64 {
+    return floor_mod(days + 4, 7);
+}
+
+// The UTC date/time `milliseconds` after the Unix epoch
+// (negative values are before it).
+pub fn from_unix_ms(milliseconds: i64) -> DateTime {
+    let days = floor_div(milliseconds, 86400000);
+    var rest = milliseconds - days * 86400000;
+    let hour = rest / 3600000;
+    rest -= hour * 3600000;
+    let minute = rest / 60000;
+    rest -= minute * 60000;
+    let second = rest / 1000;
+    let millisecond = rest - second * 1000;
+
+    // Civil from days (Hinnant): shift the epoch to 0000-03-01 so
+    // leap days fall at era ends.
+    let shifted = days + 719468;
+    let era = floor_div(shifted, 146097);
+    let doe = shifted - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    var month = mp + 3;
+    if mp >= 10 {
+        month = mp - 9;
+    }
+    if month <= 2 {
+        year += 1;
+    }
+    return DateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: second, millisecond: millisecond, weekday: weekday_of_days(days) };
+}
+
+pub fn from_unix_seconds(seconds: i64) -> DateTime {
+    return from_unix_ms(seconds * 1000);
+}
+
+// Milliseconds since the Unix epoch for `value` (UTC). Fields are
+// taken as-is, so out-of-range fields roll over (month 13 is
+// January of the next year); `from_parts` validates instead.
+pub fn to_unix_ms(value: &DateTime) -> i64 {
+    let days = days_from_civil(value.year, value.month, value.day);
+    return (((days * 24 + value.hour) * 60 + value.minute) * 60 + value.second) * 1000 + value.millisecond;
+}
+
+pub fn to_unix_seconds(value: &DateTime) -> i64 {
+    return floor_div(to_unix_ms(value), 1000);
+}
+
+// Checked construction: `None` when any field is out of range
+// (month 1..12, day within the month, hour 0..23, minute/second
+// 0..59, millisecond 0..999). The weekday is computed.
+pub fn from_parts(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, millisecond: i64) -> Option<DateTime> {
+    if month < 1 || month > 12 {
+        return None;
+    }
+    if day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+        return None;
+    }
+    if second < 0 || second > 59 || millisecond < 0 || millisecond > 999 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    return Some(DateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: second, millisecond: millisecond, weekday: weekday_of_days(days) });
+}
+
+// Current wall-clock time as Unix epoch milliseconds (the same
+// clock as `std::time::now_ms`).
+pub fn now_unix_ms() -> i64 {
+    return __nexa_now_ms();
+}
+
+// Current UTC date/time.
+pub fn now_utc() -> DateTime {
+    return from_unix_ms(__nexa_now_ms());
+}
+
+// `value` shifted by `milliseconds` (either sign), renormalized.
+pub fn add_ms(value: &DateTime, milliseconds: i64) -> DateTime {
+    return from_unix_ms(to_unix_ms(value) + milliseconds);
+}
+
+pub fn add_days(value: &DateTime, days: i64) -> DateTime {
+    return add_ms(value, days * 86400000);
+}
+
+// Zero-pad a non-negative value to `width` digits. Values already
+// wider (or negative) print in full.
+fn padded(value: i64, width: i64) -> String {
+    var text = __nexa_int_to_string(value);
+    while __nexa_str_len(&text) < width {
+        text = __nexa_str_concat(&"0", &text);
+    }
+    return text;
+}
+
+fn year_text(year: i64) -> String {
+    if year >= 0 && year <= 9999 {
+        return padded(year, 4);
+    }
+    return __nexa_int_to_string(year);
+}
+
+// `2026-12-27T03:12:25.000Z` — ISO 8601 UTC with milliseconds.
+pub fn format_iso8601(value: &DateTime) -> String {
+    var out = year_text(value.year);
+    out = __nexa_str_concat(&out, &"-");
+    out = __nexa_str_concat(&out, &padded(value.month, 2));
+    out = __nexa_str_concat(&out, &"-");
+    out = __nexa_str_concat(&out, &padded(value.day, 2));
+    out = __nexa_str_concat(&out, &"T");
+    out = __nexa_str_concat(&out, &padded(value.hour, 2));
+    out = __nexa_str_concat(&out, &":");
+    out = __nexa_str_concat(&out, &padded(value.minute, 2));
+    out = __nexa_str_concat(&out, &":");
+    out = __nexa_str_concat(&out, &padded(value.second, 2));
+    out = __nexa_str_concat(&out, &".");
+    out = __nexa_str_concat(&out, &padded(value.millisecond, 3));
+    out = __nexa_str_concat(&out, &"Z");
+    return out;
+}
+
+// Format with a `strftime`-style pattern. Supported specifiers:
+// `%Y` year (zero-padded to 4), `%m` month, `%d` day, `%H` hour,
+// `%M` minute, `%S` second, `%f` milliseconds (3 digits), `%w`
+// weekday (0 = Sunday), `%%` a literal percent. An unknown
+// specifier is copied through unchanged, as is a trailing `%`.
+pub fn format(value: &DateTime, pattern: &String) -> String {
+    var out: String = "";
+    let count = __nexa_str_len(pattern);
+    var i: i64 = 0;
+    while i < count {
+        let cp = __nexa_str_char_at(pattern, i);
+        if cp != 37 || i + 1 >= count {
+            out = __nexa_str_concat(&out, &__nexa_str_substr(pattern, i, 1));
+            i += 1;
+        } else {
+            let spec = __nexa_str_char_at(pattern, i + 1);
+            var replacement: String = "";
+            var known = true;
+            if spec == 89 {
+                replacement = year_text(value.year);
+            } else if spec == 109 {
+                replacement = padded(value.month, 2);
+            } else if spec == 100 {
+                replacement = padded(value.day, 2);
+            } else if spec == 72 {
+                replacement = padded(value.hour, 2);
+            } else if spec == 77 {
+                replacement = padded(value.minute, 2);
+            } else if spec == 83 {
+                replacement = padded(value.second, 2);
+            } else if spec == 102 {
+                replacement = padded(value.millisecond, 3);
+            } else if spec == 119 {
+                replacement = __nexa_int_to_string(value.weekday);
+            } else if spec == 37 {
+                replacement = "%";
+            } else {
+                known = false;
+            }
+            if known {
+                out = __nexa_str_concat(&out, &replacement);
+            } else {
+                out = __nexa_str_concat(&out, &__nexa_str_substr(pattern, i, 2));
+            }
+            i += 2;
+        }
+    }
+    return out;
+}
+
+// Read exactly `width` decimal digits at char index `start`, or
+// -1 when any character is not a digit (or the string is short).
+fn digits_at(text: &String, start: i64, width: i64) -> i64 {
+    if start + width > __nexa_str_len(text) {
+        return -1;
+    }
+    var value: i64 = 0;
+    var i: i64 = 0;
+    while i < width {
+        let cp = __nexa_str_char_at(text, start + i);
+        if cp < 48 || cp > 57 {
+            return -1;
+        }
+        value = value * 10 + (cp - 48);
+        i += 1;
+    }
+    return value;
+}
+
+fn char_is(text: &String, index: i64, expected: i64) -> bool {
+    return index < __nexa_str_len(text) && __nexa_str_char_at(text, index) == expected;
+}
+
+// Parse ISO 8601 UTC text: `YYYY-MM-DD`, optionally followed by
+// `T` (or a space) and `HH:MM:SS`, an optional `.fff` fraction of
+// 1-3 digits, and an optional trailing `Z`. Fields are validated
+// (so `2023-02-29` is `None`); numeric timezone offsets are not
+// accepted. A date alone means midnight.
+pub fn parse_iso8601(text: &String) -> Option<DateTime> {
+    let count = __nexa_str_len(text);
+    if count < 10 {
+        return None;
+    }
+    let year = digits_at(text, 0, 4);
+    let month = digits_at(text, 5, 2);
+    let day = digits_at(text, 8, 2);
+    if year < 0 || month < 0 || day < 0 {
+        return None;
+    }
+    if !char_is(text, 4, 45) || !char_is(text, 7, 45) {
+        return None;
+    }
+    if count == 10 {
+        return from_parts(year, month, day, 0, 0, 0, 0);
+    }
+    if !char_is(text, 10, 84) && !char_is(text, 10, 32) {
+        return None;
+    }
+    if count < 19 {
+        return None;
+    }
+    let hour = digits_at(text, 11, 2);
+    let minute = digits_at(text, 14, 2);
+    let second = digits_at(text, 17, 2);
+    if hour < 0 || minute < 0 || second < 0 {
+        return None;
+    }
+    if !char_is(text, 13, 58) || !char_is(text, 16, 58) {
+        return None;
+    }
+    var index: i64 = 19;
+    var millisecond: i64 = 0;
+    if char_is(text, index, 46) {
+        index += 1;
+        var digits: i64 = 0;
+        var fraction: i64 = 0;
+        while index < count && digits < 3 {
+            let cp = __nexa_str_char_at(text, index);
+            if cp < 48 || cp > 57 {
+                break;
+            }
+            fraction = fraction * 10 + (cp - 48);
+            digits += 1;
+            index += 1;
+        }
+        if digits == 0 {
+            return None;
+        }
+        while digits < 3 {
+            fraction *= 10;
+            digits += 1;
+        }
+        millisecond = fraction;
+    }
+    if char_is(text, index, 90) {
+        index += 1;
+    }
+    if index != count {
+        return None;
+    }
+    return from_parts(year, month, day, hour, minute, second, millisecond);
+}

@@ -1,9 +1,11 @@
-// NEXA Studio example gallery.
-// Every program here uses only v0.2-safe syntax and was verified with
-// `nexac run` (nexac 0.2.0) before shipping. Browser-friendly: none of
-// them read stdin or command-line arguments, so they run as-is in the
-// WASM playground. The repo's interactive originals live in examples/
-// (calculator.nx and guessing_game.nx there read stdin/args).
+// NEXA Studio example gallery (Studio v0.4.0).
+// Every program here runs on the current WASM engine except the one
+// flagged `preview: true` (closures — v0.4 language preview, needs
+// the updated engine; the card and the code header both say so).
+// Browser-friendly: none of them read stdin or command-line
+// arguments, so they run as-is in the WASM playground. The repo's
+// interactive originals live in examples/ (calculator.nx and
+// guessing_game.nx there read stdin/args).
 export const EXAMPLES = [
   {
     id: "hello",
@@ -279,6 +281,133 @@ fn main() -> i32 {
     print(strings::join(&names, &", "));
     let maybe: Option<i64> = None;
     print(core::unwrap_or(maybe, 9));
+    return 0;
+}
+`,
+  },
+  {
+    id: "json",
+    file: "json.nx",
+    title: { en: "JSON (std::json)", ar: "JSON (std::json)" },
+    desc: {
+      en: "Validate, read members and encode JSON with std::json.",
+      ar: "فحص وقراءة وبناء JSON بواسطة std::json.",
+    },
+    code: `module main;
+
+// Standard library JSON: validate, read members, and encode.
+// std::json is pure NEXA and runs in the browser engine as-is.
+
+use std::collections;
+use std::core;
+use std::json;
+
+fn main() -> i32 {
+    let doc = "{\\"name\\": \\"Daj\\", \\"age\\": 30, \\"admin\\": true}";
+    print(json::is_valid(&doc));
+    print(core::unwrap_or_str(json::get_string(&doc, &"name"), "?"));
+    print(core::unwrap_or_i64(json::get_int(&doc, &"age"), -1));
+    match json::get_bool(&doc, &"admin") {
+        Some(value) => print(value),
+        None => print("missing"),
+    }
+
+    var keys = collections::new_str();
+    collections::push_str(&mut keys, "lang");
+    collections::push_str(&mut keys, "version");
+    var values = collections::new_str();
+    collections::push_str(&mut values, "NEXA");
+    collections::push_str(&mut values, "0.4.0");
+    print(json::encode_object_str(&keys, &values));
+
+    match json::parse_int_array(&"[1, 2, 3]") {
+        Some(numbers) => print(collections::sum_i64(&numbers)),
+        None => print("not an int array"),
+    }
+    match json::validate(&"{\\"broken\\": }") {
+        Ok(_) => print("valid"),
+        Err(message) => print(message),
+    }
+    return 0;
+}
+`,
+  },
+  {
+    id: "pipeline",
+    file: "pipeline.nx",
+    title: { en: "Channel pipeline", ar: "خط أنابيب القنوات" },
+    desc: {
+      en: "Producer → squaring stage → main, linked by two channels.",
+      ar: "منتج ← مرحلة تربيع ← الرئيسي، مربوطة بقناتين.",
+    },
+    code: `module main;
+
+// A two-stage pipeline: a producer task sends 1..=4, a stage task
+// squares each value, and main collects the results. Channels are
+// cloned to share the same queue with each task.
+
+task fn producer(ch: Channel<i64>) {
+    var i: i64 = 1;
+    while i <= 4 {
+        ch.send(i);
+        i += 1;
+    }
+    ch.close();
+}
+
+task fn squarer(input: Channel<i64>, output: Channel<i64>) {
+    var n: i64 = 0;
+    while n < 4 {
+        let value = input.recv();
+        output.send(value * value);
+        n += 1;
+    }
+    output.close();
+}
+
+fn main() -> i32 {
+    let raw: Channel<i64> = channel();
+    let squared: Channel<i64> = channel();
+    let p = spawn producer(raw.clone());
+    let s = spawn squarer(raw.clone(), squared.clone());
+    var total: i64 = 0;
+    var n: i64 = 0;
+    while n < 4 {
+        let value = squared.recv();
+        print(value);
+        total += value;
+        n += 1;
+    }
+    await p;
+    await s;
+    print(total);
+    return 0;
+}
+`,
+  },
+  {
+    id: "closures",
+    file: "closures.nx",
+    title: { en: "Closures", ar: "الدوال المغلقة" },
+    desc: {
+      en: "Anonymous functions |x| x + 1 with captures (v0.4).",
+      ar: "دوال مجهولة |x| x + 1 مع الالتقاط (v0.4).",
+    },
+    code: `module main;
+
+// Closures (v0.4): |x| x + 1, several parameters, and captures.
+
+fn main() -> i32 {
+    let inc = |x: i64| x + 1;
+    print(inc(41));
+
+    let add = |a: i64, b: i64| a + b;
+    print(add(20, 22));
+
+    let base: i64 = 100;
+    let plus_base = |x: i64| x + base;
+    print(plus_base(1));
+
     return 0;
 }
 `,

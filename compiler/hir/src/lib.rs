@@ -18,16 +18,23 @@
 //! - Method calls become ordinary calls to `Type::method` with the
 //!   receiver as the explicit first argument (borrow-adjusted to the
 //!   `self` parameter type where the receiver is a place).
+//! - Closures are lifted to synthetic `$closure$<span>` functions
+//!   whose hidden first parameter is `&mut (captures...)`; inside the
+//!   body a captured name is the place `(*$env).<index>`, so mutable
+//!   captures persist across calls and moving a non-`Copy` capture
+//!   out is the usual borrowed-content ownership error. The creation
+//!   site is [`ExprKind::Closure`] with the capture value expressions
+//!   in first-use order.
 //!
 //! HIR lowering is total: on a program with semantic errors it still
 //! produces a best-effort tree with `Ty::Unknown` where types are missing.
 //! The pipeline in `nexa-mir` only lowers programs that type-check.
 
 use nexa_parser::ast::{
-    AssignOp, BinaryOp, Block as AstBlock, Expr as AstExpr, ExprKind as AstExprKind, FnDecl,
-    GenericKind, InterpPart, ItemKind as AstItemKind, MatchBody, Path, Pattern as AstPattern,
-    PatternKind as AstPatternKind, Program as AstProgram, StmtKind as AstStmtKind, Type as AstType,
-    TypeKind as AstTypeKind, UnaryOp,
+    AssignOp, BinaryOp, Block as AstBlock, Closure as AstClosure, ClosureBody, Expr as AstExpr,
+    ExprKind as AstExprKind, FnDecl, GenericKind, InterpPart, ItemKind as AstItemKind, MatchBody,
+    Path, Pattern as AstPattern, PatternKind as AstPatternKind, Program as AstProgram,
+    StmtKind as AstStmtKind, Type as AstType, TypeKind as AstTypeKind, UnaryOp,
 };
 use nexa_semantic::{DefinitionInfo, FunctionInfo, SemanticResult, Ty, VariantInfo};
 use nexa_source::Span;
@@ -350,6 +357,13 @@ pub enum ExprKind {
         value: Box<Expr>,
         to: Ty,
     },
+    /// Closure creation: the lifted `$closure$<span>` function plus
+    /// the captured values (copy or move decided by MIR from each
+    /// capture type). The expression type is `fn(A) -> B`.
+    Closure {
+        function: String,
+        captures: Vec<Expr>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -396,6 +410,9 @@ pub fn lower(program: &AstProgram, semantic: &SemanticResult) -> Program {
         locals: Vec::new(),
         next_local: 0,
         current_return: Ty::Unit,
+        pending: Vec::new(),
+        current_generics: Vec::new(),
+        capture_scopes: Vec::new(),
     };
     let mut items = Vec::new();
     for item in &program.items {
@@ -460,6 +477,8 @@ pub fn lower(program: &AstProgram, semantic: &SemanticResult) -> Program {
             kind: lowerer.lower_item(&item.kind),
             span: item.span,
         });
+        // Lifted closure functions created while lowering this item.
+        items.append(&mut lowerer.pending);
     }
     Program {
         module: program.module.name.clone(),
@@ -474,12 +493,30 @@ struct Binding {
     ty: Ty,
 }
 
+/// A captured name inside a lifted closure body: field `index` of
+/// the environment tuple behind the `$env` parameter.
+#[derive(Clone)]
+struct CaptureBinding {
+    env_local: LocalId,
+    index: usize,
+    ty: Ty,
+    tuple_ty: Ty,
+}
+
 struct Lowerer<'a> {
     semantic: &'a SemanticResult,
     scopes: Vec<HashMap<String, Binding>>,
     locals: Vec<LocalDecl>,
     next_local: u32,
     current_return: Ty,
+    /// Lifted closure functions waiting to become top-level items.
+    pending: Vec<Item>,
+    /// Generic parameters of the function being lowered (inherited
+    /// by closures lifted out of it).
+    current_generics: Vec<String>,
+    /// Capture maps of the lifted closures being lowered, innermost
+    /// last. Locals shadow captures of the same name.
+    capture_scopes: Vec<HashMap<String, CaptureBinding>>,
 }
 
 impl Lowerer<'_> {
@@ -529,6 +566,42 @@ impl Lowerer<'_> {
             .iter()
             .rev()
             .find_map(|scope| scope.get(name).cloned())
+    }
+
+    fn lookup_capture(&self, name: &str) -> Option<CaptureBinding> {
+        self.capture_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+    }
+
+    /// The place `(*$env).<index>` for a captured name.
+    fn capture_place(capture: &CaptureBinding, span: Span) -> Place {
+        let env_ty = Ty::Reference {
+            mutable: true,
+            inner: Box::new(capture.tuple_ty.clone()),
+        };
+        Place {
+            kind: PlaceKind::Field {
+                base: Box::new(Place {
+                    kind: PlaceKind::Deref(Box::new(Expr {
+                        kind: ExprKind::PlaceRead(Place {
+                            kind: PlaceKind::Local(capture.env_local),
+                            ty: env_ty.clone(),
+                            span,
+                        }),
+                        ty: env_ty,
+                        span,
+                    })),
+                    ty: capture.tuple_ty.clone(),
+                    span,
+                }),
+                name: capture.index.to_string(),
+                index: capture.index,
+            },
+            ty: capture.ty.clone(),
+            span,
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -689,6 +762,8 @@ impl Lowerer<'_> {
             |i| i.ret.clone(),
         );
         let saved_return = std::mem::replace(&mut self.current_return, ret.clone());
+        let generics = info.map_or_else(|| generic_names(&decl.generics), |i| i.generics.clone());
+        let saved_generics = std::mem::replace(&mut self.current_generics, generics.clone());
         self.scopes.push(HashMap::new());
         let mut params = Vec::new();
         for (index, param) in decl.params.iter().enumerate() {
@@ -709,13 +784,14 @@ impl Lowerer<'_> {
         body.ty = ret.clone();
         self.scopes.pop();
         self.current_return = saved_return;
+        self.current_generics = saved_generics;
         let locals = std::mem::replace(&mut self.locals, saved_locals);
         self.next_local = saved_next;
         Function {
             name: decl.name.name.clone(),
             qualified_name: qualified_name.to_owned(),
             is_task: decl.is_task,
-            generics: info.map_or_else(|| generic_names(&decl.generics), |i| i.generics.clone()),
+            generics,
             params,
             ret,
             locals,
@@ -946,6 +1022,7 @@ impl Lowerer<'_> {
                 to: self.annotation_ty(target),
             },
             AstExprKind::Spawn(inner) => return self.lower_spawn(inner, ty, span),
+            AstExprKind::Closure(closure) => return self.lower_closure(closure, ty, span),
             AstExprKind::Await(inner) => ExprKind::Await(Box::new(self.lower_expr(inner))),
         };
         Expr { kind, ty, span }
@@ -961,6 +1038,13 @@ impl Lowerer<'_> {
                         ty: binding.ty,
                         span,
                     }),
+                    ty,
+                    span,
+                };
+            }
+            if let Some(capture) = self.lookup_capture(name) {
+                return Expr {
+                    kind: ExprKind::PlaceRead(Self::capture_place(&capture, span)),
                     ty,
                     span,
                 };
@@ -1109,7 +1193,9 @@ impl Lowerer<'_> {
     fn is_place_expr(&self, expr: &AstExpr) -> bool {
         match &expr.kind {
             AstExprKind::Path(path) => {
-                path.segments.len() == 1 && self.lookup(path.last()).is_some()
+                path.segments.len() == 1
+                    && (self.lookup(path.last()).is_some()
+                        || self.lookup_capture(path.last()).is_some())
             }
             AstExprKind::Field { base, .. } | AstExprKind::Index { base, .. } => {
                 self.is_place_expr(base)
@@ -1459,6 +1545,142 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Lift a closure literal to a synthetic function and return the
+    /// creation expression. Capture values are read from the current
+    /// locals (or from the enclosing closure's environment when this
+    /// closure is nested inside another closure body).
+    #[allow(clippy::too_many_lines)]
+    fn lower_closure(&mut self, closure: &AstClosure, ty: Ty, span: Span) -> Expr {
+        let info = self.semantic.closures.get(&(span.start, span.end)).cloned();
+        let (params, ret, captures) = match &info {
+            Some(info) => (info.params.clone(), info.ret.clone(), info.captures.clone()),
+            None => (
+                closure
+                    .params
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.name.name.clone(),
+                            p.ty.as_ref().map_or(Ty::Unknown, |t| self.annotation_ty(t)),
+                            p.mutable,
+                        )
+                    })
+                    .collect(),
+                Ty::Unknown,
+                Vec::new(),
+            ),
+        };
+        // Capture value expressions, resolved in the enclosing scope.
+        let capture_exprs: Vec<Expr> = captures
+            .iter()
+            .map(|capture| {
+                if let Some(binding) = self.lookup(&capture.name) {
+                    Expr {
+                        kind: ExprKind::PlaceRead(Place {
+                            kind: PlaceKind::Local(binding.id),
+                            ty: capture.ty.clone(),
+                            span,
+                        }),
+                        ty: capture.ty.clone(),
+                        span,
+                    }
+                } else if let Some(outer) = self.lookup_capture(&capture.name) {
+                    Expr {
+                        kind: ExprKind::PlaceRead(Self::capture_place(&outer, span)),
+                        ty: capture.ty.clone(),
+                        span,
+                    }
+                } else {
+                    Expr {
+                        kind: ExprKind::NamedValue(capture.name.clone()),
+                        ty: capture.ty.clone(),
+                        span,
+                    }
+                }
+            })
+            .collect();
+
+        let function_name = format!("$closure${}", span.start);
+        let tuple_ty = Ty::Tuple(captures.iter().map(|c| c.ty.clone()).collect());
+        let env_ty = Ty::Reference {
+            mutable: true,
+            inner: Box::new(tuple_ty.clone()),
+        };
+
+        // Lower the body as a fresh function: hidden `$env` parameter
+        // first, then the user parameters. Enclosing locals are not
+        // visible; captures resolve through the capture map.
+        let saved_locals = std::mem::take(&mut self.locals);
+        let saved_next = std::mem::replace(&mut self.next_local, 0);
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_return = std::mem::replace(&mut self.current_return, ret.clone());
+        let env_local = self.new_local("$env", env_ty, true, LocalKind::Param, span);
+        let mut param_ids = vec![env_local];
+        self.scopes.push(HashMap::new());
+        for (name, param_ty, mutable) in &params {
+            let id = self.new_local(name, param_ty.clone(), *mutable, LocalKind::Param, span);
+            self.bind(name, id, param_ty.clone());
+            param_ids.push(id);
+        }
+        let capture_map: HashMap<String, CaptureBinding> = captures
+            .iter()
+            .enumerate()
+            .map(|(index, capture)| {
+                (
+                    capture.name.clone(),
+                    CaptureBinding {
+                        env_local,
+                        index,
+                        ty: capture.ty.clone(),
+                        tuple_ty: tuple_ty.clone(),
+                    },
+                )
+            })
+            .collect();
+        self.capture_scopes.push(capture_map);
+        let mut body = match &closure.body {
+            ClosureBody::Expr(expr) => {
+                let tail = self.lower_expr(expr);
+                Block {
+                    statements: Vec::new(),
+                    ty: ret.clone(),
+                    tail: Some(Box::new(tail)),
+                    span: expr.span,
+                }
+            }
+            ClosureBody::Block(block) => self.lower_block(block),
+        };
+        body.ty = ret.clone();
+        self.capture_scopes.pop();
+        self.scopes = saved_scopes;
+        self.current_return = saved_return;
+        let locals = std::mem::replace(&mut self.locals, saved_locals);
+        self.next_local = saved_next;
+        self.pending.push(Item {
+            public: false,
+            kind: ItemKind::Function(Function {
+                name: function_name.clone(),
+                qualified_name: function_name.clone(),
+                is_task: false,
+                generics: self.current_generics.clone(),
+                params: param_ids,
+                ret,
+                locals,
+                body,
+                span,
+            }),
+            span,
+        });
+        Expr {
+            kind: ExprKind::Closure {
+                function: function_name,
+                captures: capture_exprs,
+            },
+            ty,
+            span,
+        }
+    }
+
     fn lower_spawn(&mut self, inner: &AstExpr, ty: Ty, span: Span) -> Expr {
         if let AstExprKind::Call { callee, args } = &inner.kind {
             if let AstExprKind::Path(path) = &callee.kind {
@@ -1581,7 +1803,7 @@ impl Lowerer<'_> {
         if let AstExprKind::Path(path) = &callee.kind {
             if path.segments.len() == 1 {
                 let name = path.last();
-                if self.lookup(name).is_none() {
+                if self.lookup(name).is_none() && self.lookup_capture(name).is_none() {
                     if (matches!(
                         name,
                         "print"
@@ -1591,7 +1813,8 @@ impl Lowerer<'_> {
                             | "yield_now"
                             | "channel"
                             | "channel_bounded"
-                    ) || nexa_semantic::intrinsics::lookup(name).is_some())
+                    ) || nexa_semantic::intrinsics::lookup(name).is_some()
+                        || nexa_semantic::intrinsics::generic_vec_op(name).is_some())
                         && !matches!(
                             self.semantic.definitions.get(name),
                             Some(DefinitionInfo::Function(_))
@@ -1629,6 +1852,23 @@ impl Lowerer<'_> {
                                     index,
                                 },
                                 fields: args.iter().map(|a| self.lower_expr(a)).collect(),
+                            },
+                            ty,
+                            span,
+                        };
+                    }
+                }
+                if let Some(capture) = self.lookup_capture(name) {
+                    if self.lookup(name).is_none() {
+                        let callee = Expr {
+                            kind: ExprKind::PlaceRead(Self::capture_place(&capture, span)),
+                            ty: capture.ty.clone(),
+                            span,
+                        };
+                        return Expr {
+                            kind: ExprKind::Call {
+                                callee: Callee::Indirect(Box::new(callee)),
+                                args: args.iter().map(|a| self.lower_expr(a)).collect(),
                             },
                             ty,
                             span,
@@ -1753,6 +1993,9 @@ impl Lowerer<'_> {
                         ty: binding.ty,
                         span,
                     };
+                }
+                if let Some(capture) = self.lookup_capture(path.last()) {
+                    return Self::capture_place(&capture, span);
                 }
                 let local =
                     self.new_local(path.last(), ty.clone(), false, LocalKind::Synthetic, span);
