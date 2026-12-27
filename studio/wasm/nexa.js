@@ -145,8 +145,27 @@ async function loadBytes(wasmUrl) {
   if (wasmUrl instanceof Uint8Array) return wasmUrl;
   if (wasmUrl instanceof ArrayBuffer) return new Uint8Array(wasmUrl);
   const response = await fetch(wasmUrl);
-  if (!response.ok) {
+  if (response.ok) return new Uint8Array(await response.arrayBuffer());
+  // Split deployment fallback: some static hosts/tooling cap single
+  // file uploads, so the module may ship as nexa.wasm.part0..N chunks
+  // listed in nexa.wasm.parts.json. Concatenate in order.
+  const manifestUrl = `${wasmUrl}.parts.json`;
+  const manifestResponse = await fetch(manifestUrl);
+  if (!manifestResponse.ok) {
     throw new Error(`failed to load NEXA WASM engine from ${wasmUrl}: HTTP ${response.status}`);
   }
-  return new Uint8Array(await response.arrayBuffer());
+  const parts = await manifestResponse.json();
+  const chunks = [];
+  let total = 0;
+  for (const part of parts) {
+    const partResponse = await fetch(new URL(part, new URL(manifestUrl, location.href)));
+    if (!partResponse.ok) throw new Error(`failed to load WASM part ${part}: HTTP ${partResponse.status}`);
+    const chunk = new Uint8Array(await partResponse.arrayBuffer());
+    chunks.push(chunk);
+    total += chunk.length;
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  return bytes;
 }

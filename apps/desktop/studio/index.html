@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>NEXA Studio</title>
+<meta name="description" content="Write and run NEXA code in your browser. NEXA Studio is the official web IDE for the NEXA programming language.">
+<meta name="theme-color" content="#0b1020">
+<link rel="icon" type="image/png" sizes="32x32" href="assets/icon-32.png">
+<link rel="icon" type="image/png" sizes="192x192" href="assets/icon-192.png">
+<link rel="apple-touch-icon" href="assets/icon-192.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-theme="dark">
+<div id="splash" aria-hidden="true">
+  <img src="assets/icon-192.png" alt="" width="96" height="96">
+  <div class="splash-title">NEXA <span>Studio</span></div>
+  <div class="splash-bar"><i></i></div>
+</div>
+
+<header id="topbar">
+  <button id="btn-sidebar" class="icon-btn" data-i18n-title="toggleSidebar" title="Toggle sidebar (Ctrl+B)" aria-label="Toggle sidebar">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+  </button>
+  <div class="brand">
+    <img src="assets/icon-64.png" alt="NEXA logo" width="30" height="30">
+    <div class="brand-text">NEXA <span>Studio</span></div>
+  </div>
+  <div class="topbar-spacer"></div>
+  <button id="btn-examples" class="ghost-btn">
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+    <span data-i18n="examples">Examples</span>
+  </button>
+  <button id="btn-settings" class="icon-btn" data-i18n-title="settings" title="Settings" aria-label="Settings">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+  </button>
+  <button id="btn-run" class="run-btn" disabled>
+    <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M6 4.5v15l13-7.5z"/></svg>
+    <span data-i18n="run">Run</span>
+    <kbd class="run-kbd">Ctrl+↵</kbd>
+  </button>
+</header>
+
+<div id="wasm-banner" class="hidden" role="alert">
+  <span id="wasm-banner-text"></span>
+  <button id="btn-wasm-retry" data-i18n="retry">Retry</button>
+</div>
+
+<main id="workbench">
+  <nav id="activitybar" aria-label="Activity bar">
+    <button class="activity-btn active" data-view="explorer" data-i18n-title="explorer" title="Explorer">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+    </button>
+    <button class="activity-btn" data-view="examples" data-i18n-title="examples" title="Examples">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+    </button>
+    <div class="activity-spacer"></div>
+    <a class="activity-btn" href="https://github.com/alexiq01/NEXA" target="_blank" rel="noopener" title="NEXA on GitHub">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 18l6-6-6-6M8 6l-6 6 6 6"/></svg>
+    </a>
+  </nav>
+
+  <aside id="sidebar">
+    <div id="view-explorer" class="side-view">
+      <div class="side-head">
+        <span data-i18n="explorer">Explorer</span>
+        <div class="side-actions">
+          <button id="btn-new-file" class="icon-btn small" data-i18n-title="newFile" title="New file">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+          <button id="btn-import" class="icon-btn small" data-i18n-title="importFile" title="Import .nx file">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3"/></svg>
+          </button>
+          <button id="btn-export" class="icon-btn small" data-i18n-title="exportFile" title="Download active file">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5M12 3v12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="project-label" data-i18n="project">PROJECT</div>
+      <ul id="file-list"></ul>
+      <div class="side-foot" data-i18n="autosaveNote">Files autosave in this browser (localStorage).</div>
+    </div>
+    <div id="view-examples" class="side-view hidden">
+      <div class="side-head"><span data-i18n="examples">Examples</span></div>
+      <div id="example-list"></div>
+    </div>
+  </aside>
+  <div id="sidebar-scrim" class="hidden"></div>
+
+  <section id="editor-area">
+    <div id="tabs" role="tablist"></div>
+    <div id="editor" dir="ltr"></div>
+    <div id="panel">
+      <div id="panel-head">
+        <button class="panel-tab active" data-panel="output" data-i18n="output">Output</button>
+        <button class="panel-tab" data-panel="problems"><span data-i18n="problems">Problems</span> <span id="problems-count" class="badge hidden">0</span></button>
+        <button class="panel-tab" data-panel="terminal" data-i18n="terminal">Terminal</button>
+        <div class="topbar-spacer"></div>
+        <button id="btn-clear-panel" class="icon-btn small" data-i18n-title="clear" title="Clear">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>
+        </button>
+        <button id="btn-toggle-panel" class="icon-btn small" data-i18n-title="togglePanel" title="Toggle panel (Ctrl+`)">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+      </div>
+      <div id="panel-body">
+        <div id="panel-output" class="panel-view" dir="ltr"></div>
+        <div id="panel-problems" class="panel-view hidden"></div>
+        <div id="panel-terminal" class="panel-view hidden" dir="ltr"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer id="statusbar">
+  <span id="status-wasm" class="status-item"><i class="dot loading"></i><span data-i18n="wasmLoading">Loading compiler…</span></span>
+  <span id="status-file" class="status-item hide-phone"></span>
+  <div class="topbar-spacer"></div>
+  <span id="status-saved" class="status-item"></span>
+  <span id="status-pos" class="status-item">Ln 1, Col 1</span>
+  <span class="status-item hide-phone">NEXA</span>
+  <span class="status-item hide-phone">UTF-8</span>
+</footer>
+
+<div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-card glass">
+    <div class="modal-head">
+      <h2 data-i18n="settings">Settings</h2>
+      <button class="icon-btn" data-close-modal aria-label="Close">✕</button>
+    </div>
+    <label class="setting-row">
+      <span data-i18n="theme">Theme</span>
+      <select id="set-theme">
+        <option value="dark" data-i18n="themeDark">Dark</option>
+        <option value="light" data-i18n="themeLight">Light</option>
+      </select>
+    </label>
+    <label class="setting-row">
+      <span data-i18n="fontSize">Editor font size</span>
+      <span class="range-wrap"><input id="set-font" type="range" min="11" max="22" step="1"><b id="set-font-val">14</b></span>
+    </label>
+    <label class="setting-row">
+      <span data-i18n="language">Interface language</span>
+      <select id="set-lang">
+        <option value="en">English</option>
+        <option value="ar">العربية (عراقي)</option>
+      </select>
+    </label>
+    <label class="setting-row">
+      <span data-i18n="wordWrap">Word wrap</span>
+      <input id="set-wrap" type="checkbox">
+    </label>
+    <label class="setting-row">
+      <span data-i18n="minimap">Minimap</span>
+      <input id="set-minimap" type="checkbox">
+    </label>
+    <p class="setting-note" data-i18n="settingsNote">Settings and files are stored only in this browser.</p>
+  </div>
+</div>
+
+<div id="examples-modal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-card glass wide">
+    <div class="modal-head">
+      <img src="assets/icon-64.png" alt="" width="26" height="26" class="modal-logo">
+      <h2 data-i18n="examples">Examples</h2>
+      <div class="topbar-spacer"></div>
+      <button class="icon-btn" data-close-modal aria-label="Close">✕</button>
+    </div>
+    <div id="example-grid"></div>
+  </div>
+</div>
+
+<div id="prompt-modal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-card glass narrow">
+    <div class="modal-head"><h2 id="prompt-title">File name</h2></div>
+    <input id="prompt-input" type="text" dir="ltr" autocomplete="off" spellcheck="false">
+    <p id="prompt-error" class="prompt-error hidden"></p>
+    <div class="modal-actions">
+      <button id="prompt-cancel" class="ghost-btn" data-i18n="cancel">Cancel</button>
+      <button id="prompt-ok" class="run-btn small">OK</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="hidden"></div>
+<input id="file-input" type="file" accept=".nx,text/plain" multiple class="hidden">
+
+<script src="monaco/vs/loader.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
