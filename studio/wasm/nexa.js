@@ -7,28 +7,40 @@
 //
 //   nexa_alloc(len) -> ptr          nexa_free(ptr, len)
 //   nexa_run(ptr, len) -> result    nexa_check(ptr, len) -> result
+//   nexa_run_project(ptr, len)      nexa_check_project(ptr, len)
 //   nexa_free_result(ptr)           nexa_last_panic() -> result | 0
 //
 // A result buffer is a little-endian u32 byte length followed by
 // UTF-8 JSON:
-//   { stdout, stderr, diagnostics: [{code, message, line, column,
-//     severity}], exitCode }
+//   { stdout, stderr, diagnostics: [{code, message, file, line,
+//     column, severity}], exitCode }
+// `file` attributes each diagnostic to a project file (or an
+// embedded stdlib file such as "std/strings.nx").
 //
 // Usage:
 //   import { loadNexa } from "./wasm/nexa.js";
 //   const nexa = await loadNexa("./wasm/nexa.wasm");
-//   const result = nexa.run(source);    // compile + execute
+//   const result = nexa.run(source);    // compile + execute one file
 //   const checked = nexa.check(source); // compile only, no execution
+//   const project = nexa.runProject(    // whole multi-file project:
+//     [{ name: "main.nx", content },    // entry may `use helper;`
+//      { name: "helper.nx", content }], // for sibling modules
+//     "main.nx");
+//   const projectChecked = nexa.checkProject(files, "main.nx");
 //
 // `loadNexa` also accepts raw bytes (Uint8Array / ArrayBuffer), which
 // is how the Node smoke test loads it from disk.
 //
 // Browser limits are honest errors, not fakes: filesystem and TCP
 // intrinsics fail with "not available in the browser", stdin is at
-// EOF, there are no program arguments, only the embedded std::
-// library can be imported, and an instruction limit bounds runaway
-// loops. Runs are synchronous: a long program blocks the calling
-// thread, so call from a Web Worker if the UI must stay responsive.
+// EOF, there are no program arguments, and an instruction limit
+// bounds runaway loops. The single-source run/check resolve only
+// the embedded std:: library; runProject/checkProject also resolve
+// sibling project modules (bundled in memory by the engine, since
+// the driver loads modules from disk and a browser has no disk).
+// There is no debugger/stepping: the VM runs to completion.
+// Runs are synchronous: a long program blocks the calling thread,
+// so call from a Web Worker if the UI must stay responsive.
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -66,8 +78,15 @@ export async function loadNexa(wasmUrl) {
 
   function callEngine(exportName, source) {
     const { memory, nexa_alloc, nexa_free } = instance.exports;
-    const fn = instance.exports[exportName] ?? instance.exports.nexa_run;
-    const sourceBytes = encoder.encode(source);
+    const fn = instance.exports[exportName];
+    if (typeof fn !== "function") {
+      return failure(
+        `the loaded NEXA WASM engine does not export ${exportName} ` +
+          "(rebuild it with studio/build-wasm.sh)",
+      );
+    }
+    const sourceBytes =
+      source instanceof Uint8Array ? source : encoder.encode(source);
     const ptr = nexa_alloc(sourceBytes.length);
     if (!ptr && sourceBytes.length > 0) {
       return failure("out of memory allocating the source buffer");
@@ -127,6 +146,14 @@ export async function loadNexa(wasmUrl) {
     check(source) {
       return callEngine("nexa_check", source);
     },
+    // files: [{ name, content }] (or a { name: content } map);
+    // entry: the entry file name, default "main.nx".
+    runProject(files, entry = "main.nx") {
+      return callEngine("nexa_run_project", encodeProjectFrame(files, entry));
+    },
+    checkProject(files, entry = "main.nx") {
+      return callEngine("nexa_check_project", encodeProjectFrame(files, entry));
+    },
   };
 }
 
@@ -135,10 +162,51 @@ function failure(message) {
     stdout: "",
     stderr: "",
     diagnostics: [
-      { code: "NX0604", message, line: 1, column: 1, severity: "error" },
+      {
+        code: "NX0604",
+        message,
+        file: "main.nx",
+        line: 1,
+        column: 1,
+        severity: "error",
+      },
     ],
     exitCode: 1,
   };
+}
+
+// Project frame for nexa_run_project / nexa_check_project:
+// little-endian u32 entry-name length + entry name, u32 file count,
+// then per file u32 name length + name, u32 source length + source.
+function encodeProjectFrame(files, entry) {
+  const list = Array.isArray(files)
+    ? files
+    : Object.entries(files ?? {}).map(([name, content]) => ({ name, content }));
+  const chunks = [];
+  let total = 0;
+  const pushText = (text) => {
+    const bytes = encoder.encode(String(text ?? ""));
+    const header = new Uint8Array(4);
+    new DataView(header.buffer).setUint32(0, bytes.length, true);
+    chunks.push(header, bytes);
+    total += 4 + bytes.length;
+  };
+  pushText(entry);
+  const count = new Uint8Array(4);
+  new DataView(count.buffer).setUint32(0, list.length, true);
+  chunks.push(count);
+  total += 4;
+  for (const file of list) {
+    pushText(file.name);
+    pushText(file.content);
+  }
+  const frame = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    frame.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return frame;
 }
 
 async function loadBytes(wasmUrl) {

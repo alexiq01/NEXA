@@ -42,7 +42,10 @@ Commands:
     test [dir]                   Run tests/*.nx (#[test] fns or main) on the VM
     fmt [--check] [files|dir]    Format .nx sources in place
     bench [--runs N] [file|dir]  Time VM runs (default 10, output suppressed)
+    debug [file|dir] [-- args]   Debug on the VM (stdin REPL: break/run/step)
     doc [-o out.md] [file|dir]   Markdown docs from /// comments + pub items
+    add <pkg>[@constraint]       Add a registry package (local index)
+          [--index path|file://]
     update [dir]                 Re-resolve dependencies, rewrite nexa.lock
     tree [dir]                   Print the dependency tree
     target                       List targets and their capabilities
@@ -51,9 +54,10 @@ Commands:
 
 A file argument is a .nx file; a directory argument is a project
 (nexa.toml + src/main.nx, or src/lib.nx for a library). With no
-argument, the current directory must be a project. Path
-dependencies in nexa.toml are resolved by NPMX and pinned in
-nexa.lock (see docs/npmx.md). Run `nexac <command> --help`.
+argument, the current directory must be a project. Path, git and
+registry (local index) dependencies in nexa.toml are resolved by
+NPMX and pinned in nexa.lock (see docs/npmx.md; debugger:
+docs/debugger.md). Run `nexac <command> --help`.
 The interactive command is `nexa` (REPL).
 
 Exit codes: 0 ok, 1 compile/runtime error, 2 usage error.
@@ -148,6 +152,24 @@ Generate Markdown from /// doc comments and pub item signatures.
 A project documents every .nx under src/. Default output is stdout.
 "
         }
+        "add" => {
+            "\
+Usage: nexac add <pkg>[@constraint] [--index <path|file://...>]
+
+Resolve <pkg> through the local registry index, clone it with the
+system git into the NPMX cache, verify its checksum against the
+index, pin it in nexa.toml as a git dependency (exact commit +
+checksum) and rewrite nexa.lock. The constraint is a version
+constraint (^1.2, >=1.2, <2, …); a bare full version (1.2.0)
+means exactly that version; with no constraint the highest listed
+version is added. The index comes from --index, else the
+NEXA_INDEX environment variable, else [registry] index in
+nexa.toml, else ./nexa-index.toml. There is no hosted registry:
+the index is a local TOML file listing each package version's git
+repository and checksum (see docs/npmx.md). Run in a project
+directory. On any failure nexa.toml is left unchanged.
+"
+        }
         "update" => {
             "\
 Usage: nexac update [dir]
@@ -165,6 +187,20 @@ Usage: nexac tree [dir]
 
 Print the resolved dependency tree with versions and source paths
 (default: current directory). Does not read or write nexa.lock.
+"
+        }
+        "debug" => {
+            "\
+Usage: nexac debug [file|dir] [-- args...]
+
+Run the program on the VM under the debugger. Pauses before the
+first instruction; commands on stdin: break <line> (or
+break <file>:<line>), run/continue, step (into calls), next (over
+calls), locals/inspect, print <var>, list, where, breakpoints,
+delete <line>, help, quit. Program output appears as it is
+produced, at pauses and at exit. Stdin belongs to the debugger,
+so the program's read_line sees EOF; arguments after -- go to the
+program. See docs/debugger.md for the protocol and limits.
 "
         }
         "target" => {
@@ -220,7 +256,7 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "init" | "check" | "build" | "run" | "compile" | "test" | "fmt" | "bench" | "doc"
-        | "update" | "tree" | "target" | "lsp" => {
+        | "add" | "update" | "tree" | "target" | "lsp" | "debug" => {
             if wants_help(rest) {
                 if let Some(help) = command_help(command) {
                     print!("{help}");
@@ -237,8 +273,10 @@ pub fn run(args: &[String]) -> i32 {
                 "fmt" => cmd_fmt(rest),
                 "bench" => cmd_bench(rest),
                 "doc" => cmd_doc(rest),
+                "add" => cmd_add(rest),
                 "update" => cmd_update(rest),
                 "tree" => cmd_tree(rest),
+                "debug" => cmd_debug(rest),
                 "lsp" => cmd_lsp(rest),
                 _ => cmd_target(rest),
             }
@@ -277,11 +315,12 @@ struct Opts {
     runs: Option<usize>,
     check: bool,
     path: Option<PathBuf>,
+    index: Option<String>,
     program_args: Vec<String>,
 }
 
 /// Parse options; `allowed` names the flags this command accepts
-/// ("target", "output", "emit", "runs", "check", "path").
+/// ("target", "output", "emit", "runs", "check", "path", "index").
 /// Errors are usage errors (exit 2 at the call site).
 fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
     let mut opts = Opts::default();
@@ -341,6 +380,9 @@ fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             "--check" if allowed.contains(&"check") => opts.check = true,
             "--path" if allowed.contains(&"path") => {
                 opts.path = Some(PathBuf::from(take_value("--path")?));
+            }
+            "--index" if allowed.contains(&"index") => {
+                opts.index = Some(take_value("--index")?);
             }
             _ if flag.starts_with('-') && flag != "-" => {
                 return Err(format!("unknown option `{flag}`"));
@@ -502,7 +544,8 @@ fn cmd_init(args: &[String]) -> i32 {
     }
     let manifest = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"{SUPPORTED_EDITION}\"\n\
-         \n# Path dependencies (see docs/npmx.md):\n\
+         \n# Dependencies (see docs/npmx.md): path, git, or registry via a\n\
+         # local index (`nexac add mathlib@^1.2 --index <index.toml>`):\n\
          # [dependencies]\n# mathlib = {{ path = \"../mathlib\", version = \"^1.2\" }}\n\
          # Native libraries for the native target:\n# [link]\n# libs = [\"m\"]\n"
     );
@@ -1113,6 +1156,446 @@ fn cmd_tree(args: &[String]) -> i32 {
     };
     print!("{}", resolution.render_tree());
     0
+}
+
+/// Parse `pkg[@constraint]` for `nexac add`: package name, the
+/// constraint as written, the parsed constraint, and the constraint
+/// text to pin in `nexa.toml`. A bare full version means exactly
+/// that version; anything else is a constraint as written.
+struct AddSpec {
+    name: String,
+    constraint_text: Option<String>,
+    constraint: Option<nexa_npmx::Constraint>,
+    written_constraint: Option<String>,
+}
+
+fn parse_add_spec(spec: &str) -> Result<AddSpec, String> {
+    let (name, constraint_text) = match spec.rsplit_once('@') {
+        Some((name, constraint)) if !name.is_empty() && !constraint.is_empty() => {
+            (name.to_owned(), Some(constraint.to_owned()))
+        }
+        _ => (spec.to_owned(), None),
+    };
+    if !valid_package_name(&name) {
+        return Err(format!(
+            "invalid package name `{name}` (letters, digits, '-' and '_', starting with a letter)"
+        ));
+    }
+    let (constraint, written) = match &constraint_text {
+        Some(text) if nexa_npmx::Version::parse(text).is_ok() => {
+            let constraint = nexa_npmx::Constraint::parse(&format!("={text}"))?;
+            (Some(constraint), Some(format!("={text}")))
+        }
+        Some(text) => {
+            let constraint = nexa_npmx::Constraint::parse(text)
+                .map_err(|message| format!("invalid version constraint `{text}`: {message}"))?;
+            (Some(constraint), Some(text.clone()))
+        }
+        None => (None, None),
+    };
+    Ok(AddSpec {
+        name,
+        constraint_text,
+        constraint,
+        written_constraint: written,
+    })
+}
+
+/// Locate and load the registry index and select the entry for
+/// `name`/`constraint`. Errors are reported and returned as an exit
+/// code.
+fn add_select_entry(
+    dir: &Path,
+    options: &nexa_npmx::ResolveOptions,
+    manifest_index: Option<&str>,
+    name: &str,
+    constraint: Option<&nexa_npmx::Constraint>,
+    constraint_text: Option<&str>,
+) -> Result<(nexa_npmx::Index, nexa_npmx::IndexEntry), i32> {
+    let Some(location) = nexa_npmx::registry::index_location(dir, manifest_index, options) else {
+        eprintln!(
+            "error[NX0905]: no registry index is configured; NPMX has no hosted \
+             registry — pass --index <path|file://...>, set NEXA_INDEX, add \
+             [registry] index = \"nexa-index.toml\" to nexa.toml, or place a \
+             nexa-index.toml in the project root (see docs/npmx.md)"
+        );
+        return Err(1);
+    };
+    let index =
+        nexa_npmx::registry::load_index(&location, dir).map_err(|error| package_error(&error))?;
+    let Some(entry) = index.select(name, constraint).cloned() else {
+        let available = index.versions_of(name);
+        if available.is_empty() {
+            eprintln!(
+                "error[NX0905]: package `{name}` is not listed in {}",
+                index.source
+            );
+        } else {
+            eprintln!(
+                "error[NX0905]: no version of `{name}` in {} matches \"{}\" (listed: {})",
+                index.source,
+                constraint_text.unwrap_or("*"),
+                available
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        return Err(1);
+    };
+    Ok((index, entry))
+}
+
+/// Clone the selected index entry into the cache and verify it:
+/// sources must hash to the index checksum and the package must
+/// declare the name/version the index claims. Errors are reported
+/// and returned as an exit code; `nexa.toml` is not touched.
+fn add_checkout_and_verify(
+    dir: &Path,
+    options: &nexa_npmx::ResolveOptions,
+    index: &nexa_npmx::Index,
+    name: &str,
+    entry: &nexa_npmx::IndexEntry,
+    clone_url: &str,
+) -> Result<nexa_npmx::registry::GitCheckout, i32> {
+    let cache = nexa_npmx::registry::cache_dir(dir, options);
+    let checkout =
+        nexa_npmx::registry::ensure_git_checkout(name, clone_url, entry.rev.as_deref(), &cache)
+            .map_err(|error| package_error(&error))?;
+    match nexa_npmx::lock::package_checksum(&checkout.dir) {
+        Ok(checksum) if checksum == entry.checksum => {}
+        Ok(checksum) => {
+            eprintln!(
+                "error[NX0911]: checksum mismatch for `{name}` {}: index {} records \
+                 {} but the checked-out sources hash to {checksum}; refusing to add",
+                entry.version, index.source, entry.checksum
+            );
+            return Err(1);
+        }
+        Err(error) => return Err(package_error(&error)),
+    }
+    match nexa_npmx::manifest::load_manifest(&checkout.dir) {
+        Ok(package_manifest)
+            if package_manifest.name.as_deref() == Some(name)
+                && package_manifest.version.as_deref()
+                    == Some(entry.version.to_string().as_str()) =>
+        {
+            Ok(checkout)
+        }
+        Ok(package_manifest) => {
+            eprintln!(
+                "error[NX0909]: registry index lists `{name}` {} but {} declares \
+                 name {:?} version {:?}; the index entry is stale or points at \
+                 the wrong revision",
+                entry.version, entry.git, package_manifest.name, package_manifest.version
+            );
+            Err(1)
+        }
+        Err(message) => {
+            eprintln!("error[NX0902]: {message}");
+            Err(1)
+        }
+    }
+}
+
+/// `nexac add <pkg>[@constraint] [--index <path|file://...>]`: resolve
+/// a package through the local registry index, clone + verify it,
+/// pin it in `nexa.toml` as a git dependency with exact commit and
+/// checksum, then resolve the whole project and rewrite `nexa.lock`.
+/// Any failure after the manifest edit rolls `nexa.toml` back.
+/// The constraint written to `nexa.toml` when the user gave none:
+/// caret on the highest non-zero version component.
+fn default_written_constraint(version: nexa_npmx::Version) -> String {
+    if version.major > 0 {
+        format!("^{}.{}", version.major, version.minor)
+    } else if version.minor > 0 {
+        format!("^0.{}", version.minor)
+    } else {
+        format!("^{version}")
+    }
+}
+
+fn cmd_add(args: &[String]) -> i32 {
+    let opts = match parse_opts(args, &["index"]) {
+        Ok(opts) => opts,
+        Err(message) => return usage_error("add", &message),
+    };
+    if opts.positional.len() != 1 {
+        return usage_error(
+            "add",
+            "expected exactly one package, e.g. `nexac add mathlib@^1.2`",
+        );
+    }
+    let AddSpec {
+        name,
+        constraint_text,
+        constraint,
+        written_constraint,
+    } = match parse_add_spec(&opts.positional[0]) {
+        Ok(parsed) => parsed,
+        Err(message) => return usage_error("add", &message),
+    };
+
+    let dir = cwd();
+    let manifest = match nexa_npmx::load_root_manifest(&dir) {
+        Ok(manifest) => manifest,
+        Err(error) => return package_error(&error),
+    };
+    let options = nexa_npmx::ResolveOptions {
+        cache_dir: None,
+        index: opts.index.clone(),
+    };
+    let (index, entry) = match add_select_entry(
+        &dir,
+        &options,
+        manifest.registry_index.as_deref(),
+        &name,
+        constraint.as_ref(),
+        constraint_text.as_deref(),
+    ) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Clone and verify before touching nexa.toml. A relative
+    // local-path git entry resolves against the index directory,
+    // and the resolved URL is what gets pinned in nexa.toml.
+    let clone_url = nexa_npmx::registry::resolve_local_git_url(
+        &entry.git,
+        if index.dir.as_os_str().is_empty() {
+            &dir
+        } else {
+            &index.dir
+        },
+    );
+    let checkout = match add_checkout_and_verify(&dir, &options, &index, &name, &entry, &clone_url)
+    {
+        Ok(checkout) => checkout,
+        Err(code) => return code,
+    };
+
+    let written_constraint =
+        written_constraint.unwrap_or_else(|| default_written_constraint(entry.version));
+    let entry_line = nexa_npmx::registry::render_git_dependency(
+        &name,
+        &clone_url,
+        &checkout.commit,
+        &written_constraint,
+        &entry.checksum,
+    );
+    let manifest_path = dir.join("nexa.toml");
+    let original = match std::fs::read_to_string(&manifest_path) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}", manifest_path.display());
+            return 1;
+        }
+    };
+    let (updated, replaced) = nexa_npmx::registry::upsert_dependency(&original, &name, &entry_line);
+    if let Err(e) = std::fs::write(&manifest_path, &updated) {
+        eprintln!("error: cannot write {}: {e}", manifest_path.display());
+        return 1;
+    }
+    // Resolve the whole project (transitive deps included) and
+    // re-lock; roll the manifest back on any failure.
+    let resolved = nexa_npmx::load_root_manifest(&dir)
+        .and_then(|manifest| nexa_npmx::resolve_with_manifest_options(&dir, &manifest, &options));
+    let resolution = match resolved {
+        Ok(resolution) => resolution,
+        Err(error) => {
+            let _ = std::fs::write(&manifest_path, &original);
+            return package_error(&error);
+        }
+    };
+    for warning in &resolution.warnings {
+        eprintln!("{warning}");
+    }
+    if let Err(error) = nexa_npmx::update_lock(&dir, &resolution) {
+        let _ = std::fs::write(&manifest_path, &original);
+        return package_error(&error);
+    }
+    println!(
+        "{} {name} {} (git+{}#{})",
+        if replaced { "updated" } else { "added" },
+        entry.version,
+        clone_url,
+        checkout.commit
+    );
+    println!("wrote {}", dir.join("nexa.lock").display());
+    0
+}
+
+// ---------------------------------------------------------------------
+// debug
+// ---------------------------------------------------------------------
+
+/// Per-bytecode-function debug info (names, source, local names)
+/// from MIR, whose bodies are in the same order as the bytecode
+/// functions and whose local slots match the VM's. Falls back to
+/// nameless info when MIR is unavailable or shapes disagree.
+fn debug_function_infos(
+    loaded: &LoadedProgram,
+    module: &nexa_bytecode::Module,
+    mir: Option<&nexa_mir::Program>,
+) -> Vec<crate::debug::FunctionInfo> {
+    let entry_source = loaded
+        .files
+        .first()
+        .map_or_else(String::new, |file| file.source.text().to_owned());
+    let file_for_span = |span_start: u32| {
+        loaded
+            .files
+            .iter()
+            .rev()
+            .find(|file| {
+                span_start >= file.base
+                    && u64::from(span_start)
+                        <= u64::from(file.base) + file.source.text().len() as u64
+            })
+            .or_else(|| loaded.files.first())
+    };
+    let basename = |display: &str| {
+        display
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(display)
+            .to_owned()
+    };
+    module
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(index, function)| {
+            let body = mir.and_then(|mir| mir.functions.get(index));
+            match body {
+                Some(body) if body.name == function.name => {
+                    let file = file_for_span(body.span.start);
+                    let locals = body
+                        .locals
+                        .iter()
+                        .map(|local| {
+                            let name = local.name.as_ref()?;
+                            if name.starts_with('$') {
+                                return None;
+                            }
+                            let line = file_for_span(local.span.start).map_or(1, |file| {
+                                file.source
+                                    .line_col(local.span.start.saturating_sub(file.base))
+                                    .0
+                            });
+                            Some((name.clone(), line, local.kind == nexa_mir::LocalKind::Param))
+                        })
+                        .collect();
+                    crate::debug::FunctionInfo {
+                        name: function.name.clone(),
+                        file: file.map_or_else(
+                            || "main.nx".to_owned(),
+                            |file| basename(&file.display_name),
+                        ),
+                        source: file.map_or_else(
+                            || entry_source.clone(),
+                            |file| file.source.text().to_owned(),
+                        ),
+                        decl_line: file.map_or(0, |file| {
+                            file.source
+                                .line_col(body.span.start.saturating_sub(file.base))
+                                .0
+                        }),
+                        locals,
+                    }
+                }
+                _ => crate::debug::FunctionInfo {
+                    name: function.name.clone(),
+                    file: "main.nx".to_owned(),
+                    source: entry_source.clone(),
+                    decl_line: 0,
+                    locals: Vec::new(),
+                },
+            }
+        })
+        .collect()
+}
+
+fn cmd_debug(args: &[String]) -> i32 {
+    let opts = match parse_opts(args, &[]) {
+        Ok(opts) => opts,
+        Err(message) => return usage_error("debug", &message),
+    };
+    let resolved = match resolve_positional("debug", &opts) {
+        Ok(resolved) => resolved,
+        Err(code) => return code,
+    };
+    if let Err(code) = reject_library(&resolved, "debug") {
+        return code;
+    }
+    let prepared = match prepare(&resolved) {
+        Ok(prepared) => prepared,
+        Err(code) => return code,
+    };
+    let loaded = load(&resolved, &prepared);
+    let check = nexa_driver::check(&loaded);
+    if check.has_errors() {
+        print_diagnostics(&loaded, &check.diagnostics);
+        return 1;
+    }
+    let module = match nexa_driver::compile_to_bytecode(&loaded) {
+        Ok(module) => module,
+        Err(diagnostics) => {
+            print_diagnostics(&loaded, &diagnostics);
+            return 1;
+        }
+    };
+    let infos = debug_function_infos(&loaded, &module, check.mir.as_ref());
+    let stdin = std::io::stdin();
+    let interactive = std::io::IsTerminal::is_terminal(&stdin);
+    let mut debugger =
+        crate::debug::Debugger::new(infos, stdin.lock(), std::io::stdout(), interactive);
+    let config = VmConfig {
+        args: opts.program_args.clone(),
+        // Stdin belongs to the debugger REPL; the program sees EOF.
+        stdin: Some(Vec::new()),
+        ..VmConfig::default()
+    };
+    let result = {
+        let mut hook = |location: &nexa_vm::DebugLocation,
+                        inspect: &dyn Fn() -> nexa_vm::DebugSnapshot| {
+            debugger.on_instruction(location, inspect)
+        };
+        nexa_vm::run_module_debug(&module, config, &mut hook)
+    };
+    let printed_stdout = debugger.printed_stdout();
+    let printed_stderr = debugger.printed_stderr();
+    let quit = debugger.quit();
+    drop(debugger);
+    let print_rest = |stdout: &str, stderr: &str| {
+        if stdout.len() > printed_stdout {
+            print!("{}", &stdout[printed_stdout..]);
+        }
+        if stderr.len() > printed_stderr {
+            eprint!("{}", &stderr[printed_stderr..]);
+        }
+        let _ = std::io::stdout().flush();
+    };
+    match result {
+        Ok(output) => {
+            print_rest(&output.stdout, &output.stderr);
+            output.exit_code
+        }
+        Err(VmError::Runtime(error)) if quit && error.code == "NX0605" => {
+            print_rest(&error.stdout, &error.stderr);
+            0
+        }
+        Err(VmError::Runtime(error)) => {
+            print_rest(&error.stdout, &error.stderr);
+            eprintln!("{error}");
+            1
+        }
+        Err(VmError::Diagnostics(diagnostics)) => {
+            print_diagnostics(&loaded, &diagnostics);
+            1
+        }
+    }
 }
 
 // ---------------------------------------------------------------------

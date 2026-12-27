@@ -37,9 +37,13 @@ deduplicated, cycles and version conflicts diagnosed):
 Check/build/run/compile/bench/test generate `nexa.lock` on first
 use and verify it exactly afterwards — changed dependency sources
 stop the command with `NX0906` until `nexac update` re-locks.
-Registry dependencies (`foo = "^1.0"`, no `path`) fail with
-`NX0905`: not available yet, use a path dependency. Full
-reference: [docs/npmx.md](npmx.md).
+Git dependencies (`foo = { git = "...", rev = "..." }`) are cloned
+with the system `git` into the NPMX cache, and registry
+dependencies (`foo = "^1.0"`) resolve through a local index file
+(`[registry] index`, `NEXA_INDEX`, or `nexac add --index`) — there
+is no hosted registry. With no index configured a registry
+dependency fails with `NX0905` explaining how to configure one.
+Full reference: [docs/npmx.md](npmx.md).
 
 Exit codes for every command: `0` success, `1` compile/runtime/IO
 error, `2` usage error (unknown command or flag, missing or invalid
@@ -151,9 +155,29 @@ traits in full; `impl` blocks list their method signatures). A
 project documents every `.nx` file under `src/`. Default output
 is stdout. Non-`pub` items are omitted.
 
+### `nexac add <pkg>[@constraint] [--index <path|file://...>]`
+
+Resolve a package through the local registry index, clone it with
+the system `git`, verify its checksum against the index, pin it in
+`nexa.toml` as a git dependency (exact commit + checksum) and
+rewrite `nexa.lock`. A bare full version (`mathlib@1.2.0`) means
+exactly that version; no constraint adds the highest listed
+version. Run in a project directory; on failure `nexa.toml` is
+left unchanged. See [docs/npmx.md](npmx.md).
+
+### `nexac debug [file|dir] [-- args...]`
+
+Run on the VM under the debugger: pauses before the first
+instruction, then on breakpoints (`break <line>` /
+`break <file>:<line>`), `step` (into calls) and `next` (over
+calls), with `locals`/`inspect`, `print <var>`, `list`, `where`
+and `quit` on stdin. Program output appears at pauses and exit;
+stdin belongs to the debugger, so the program's `read_line` sees
+EOF. Protocol and limits: [docs/debugger.md](debugger.md).
+
 ### `nexac update [dir]`
 
-Re-resolves the project's path dependencies and rewrites
+Re-resolves the project's dependencies and rewrites
 `nexa.lock`, printing each locked package. Run it after changing
 `[dependencies]` or a dependency's sources (builds stop with
 `NX0906` while the lock is stale). With no dependencies, an
@@ -161,9 +185,9 @@ existing `nexa.lock` is removed.
 
 ### `nexac tree [dir]`
 
-Prints the resolved dependency tree with versions and source
-paths (`(*)` marks a package already shown). Resolves but never
-reads or writes `nexa.lock`.
+Prints the resolved dependency tree with versions and sources
+(relative paths, or `git+<url>#<commit>`; `(*)` marks a package
+already shown). Resolves but never reads or writes `nexa.lock`.
 
 ### `nexac target`
 

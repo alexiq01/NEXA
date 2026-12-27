@@ -1,11 +1,13 @@
-// NEXA Studio example gallery (Studio v0.4.0).
-// Every program here runs on the current WASM engine except the one
-// flagged `preview: true` (closures — v0.4 language preview, needs
-// the updated engine; the card and the code header both say so).
+// NEXA Studio example gallery.
+// Every program here runs on the current WASM engine (the Node smoke
+// test, studio/tests/wasm-smoke.mjs, executes all of them).
 // Browser-friendly: none of them read stdin or command-line
 // arguments, so they run as-is in the WASM playground. The repo's
 // interactive originals live in examples/ (calculator.nx and
 // guessing_game.nx there read stdin/args).
+// An example with a `files` array is a multi-file project: opening
+// it adds every file to the project and Run executes the entry
+// (`file`) with its sibling modules resolved in the browser.
 export const EXAMPLES = [
   {
     id: "hello",
@@ -390,26 +392,193 @@ fn main() -> i32 {
     file: "closures.nx",
     title: { en: "Closures", ar: "الدوال المغلقة" },
     desc: {
-      en: "Anonymous functions |x| x + 1 with captures (v0.4).",
-      ar: "دوال مجهولة |x| x + 1 مع الالتقاط (v0.4).",
+      en: "Anonymous functions |x| x + 1, captures, map/fold/filter (v0.4).",
+      ar: "دوال مجهولة |x| x + 1 مع الالتقاط و map/fold/filter (v0.4).",
     },
     code: `module main;
 
-// Closures (v0.4): |x| x + 1, several parameters, and captures.
+// Closures (v0.4): |x| x + 1, captures, and higher-order functions.
+// Captures are by value; a captured var keeps its state between
+// calls, but the outer variable is unchanged.
+
+use std::collections;
+
+fn make_adder(n: i64) -> fn(i64) -> i64 {
+    return |x| x + n;
+}
 
 fn main() -> i32 {
     let inc = |x: i64| x + 1;
     print(inc(41));
 
-    let add = |a: i64, b: i64| a + b;
-    print(add(20, 22));
+    let add_five = make_adder(5);
+    print(add_five(37));
 
-    let base: i64 = 100;
-    let plus_base = |x: i64| x + base;
-    print(plus_base(1));
+    var count = 0;
+    let bump = || {
+        count += 1;
+        return count;
+    };
+    print(bump());
+    print(bump());
+    print(count);
+
+    var values: Vector<i64> = [3, 1, 4, 1, 5];
+    let doubled = collections::map(&values, |x| *x * 2);
+    print(collections::fold(&doubled, 0, |acc, x| acc + *x));
+    let evens = collections::filter_i64(&values, |x| x % 2 == 0);
+    print(collections::len(&evens));
 
     return 0;
 }
 `,
+  },
+  {
+    id: "traits",
+    file: "traits.nx",
+    title: { en: "Traits & impl", ar: "السمات والتنفيذ" },
+    desc: {
+      en: "One Area trait, implemented for Circle and Square.",
+      ar: "سمة Area وحدة، منفّذة للدائرة والمربع.",
+    },
+    code: `module main;
+
+// Traits: a shared behaviour contract, implemented per type.
+// Method calls dispatch on the receiver type: c.area(), s.area().
+
+trait Area {
+    fn area(self: &Self) -> f64;
+}
+
+struct Circle {
+    radius: f64,
+}
+
+struct Square {
+    side: f64,
+}
+
+impl Area for Circle {
+    fn area(self: &Self) -> f64 {
+        return 3.14159 * self.radius * self.radius;
+    }
+}
+
+impl Area for Square {
+    fn area(self: &Self) -> f64 {
+        return self.side * self.side;
+    }
+}
+
+fn main() -> i32 {
+    let c = Circle { radius: 1.0 };
+    let s = Square { side: 3.0 };
+    print(c.area());
+    print(s.area());
+    return 0;
+}
+`,
+  },
+  {
+    id: "crypto",
+    file: "crypto.nx",
+    title: { en: "Crypto, base64, datetime", ar: "تشفير و base64 وتاريخ" },
+    desc: {
+      en: "std::crypto SHA-256, std::base64 and std::datetime (v0.4).",
+      ar: "SHA-256 من std::crypto و base64 والتاريخ (v0.4).",
+    },
+    code: `module main;
+
+// Standard library v0.4 modules, all pure NEXA:
+// crypto (SHA-256), base64, datetime (UTC ISO-8601).
+
+use std::base64;
+use std::core;
+use std::crypto;
+use std::datetime;
+
+fn main() -> i32 {
+    // FIPS 180-4 test vector for "abc".
+    print(crypto::sha256(&"abc"));
+    print(base64::encode(&"NEXA Studio"));
+    print(core::unwrap_or_str(base64::decode(&"TkVYQQ=="), "?"));
+
+    let when = datetime::from_unix_seconds(1735689600);
+    print(datetime::format_iso8601(&when));
+    print(datetime::is_leap_year(2024));
+    return 0;
+}
+`,
+  },
+  {
+    id: "multifile",
+    file: "main.nx",
+    title: { en: "Multi-file project", ar: "مشروع متعدد الملفات" },
+    desc: {
+      en: "main.nx imports geometry.nx: pub struct, enum and functions.",
+      ar: "main.nx يستورد geometry.nx: بنية وتعداد ودوال pub.",
+    },
+    files: [
+      {
+        name: "main.nx",
+        content: `module main;
+
+// Multi-file project: this entry file imports the sibling module
+// in geometry.nx. Press Run — the whole project is sent to the
+// WASM engine and the import resolves in the browser.
+// Try breaking geometry.nx: the diagnostic names that file.
+
+use geometry;
+use geometry::area as rect_area;
+
+fn main() -> i32 {
+    let r = geometry::Rect { width: 6, height: 7 };
+    print(rect_area(&r));
+    print(geometry::describe(&r));
+    match geometry::classify(&r) {
+        geometry::Shape::Square => print("square"),
+        geometry::Shape::Rectangle => print("rectangle"),
+    }
+    return 0;
+}
+`,
+      },
+      {
+        name: "geometry.nx",
+        content: `module geometry;
+
+// Sibling module: only pub items are visible from main.nx.
+// This file can import std:: modules of its own, too.
+
+use std::strings;
+
+pub struct Rect {
+    pub width: i64,
+    pub height: i64,
+}
+
+pub enum Shape {
+    Square,
+    Rectangle,
+}
+
+pub fn area(r: &Rect) -> i64 {
+    return r.width * r.height;
+}
+
+pub fn classify(r: &Rect) -> Shape {
+    if r.width == r.height {
+        return Shape::Square;
+    }
+    return Shape::Rectangle;
+}
+
+pub fn describe(r: &Rect) -> String {
+    return "rect " + strings::to_string(r.width) + "x" +
+        strings::to_string(r.height) + " = " + strings::to_string(area(r));
+}
+`,
+      },
+    ],
   },
 ];

@@ -6,6 +6,46 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+### Added
+
+- Traits with static dispatch: `trait Area { fn area(self: &Self) -> f64; }`,
+  `impl Area for Circle { ... }`, generic bounds `fn show<T: Area>(x: &T)`
+  (combine with `+` and builtin `Ord`/`Eq`). Monomorphized, no vtable;
+  `dyn Trait` is `NX0104` pointing at bounds. Trait/impl errors are
+  `NX0230`, unsatisfied bounds `NX0229`. No default methods, associated
+  types/consts, supertraits, or generic traits yet.
+- Structured concurrency: `ch.try_recv()`, `ch.recv_timeout(ms)`,
+  `handle.await_timeout(ms)` (consumes the handle, cancels on timeout),
+  `std::concurrency` task groups (`group_new/add/len/cancel_all/join`)
+  and `select2` (honest polling). `async fn` is `NX0105` pointing at
+  `task fn` + `spawn`/`await`. Bytecode format is now v5; old `.nxbc`
+  files are rejected.
+- NPMX registry + git dependencies: local TOML index (no hosted
+  registry), `nexac add <pkg>[@constraint] [--index <path>]`, git deps
+  cloned via system git into a cache, SHA-256 checksum pins verified on
+  every resolution (`NX0909`-`NX0911`), lockfile records
+  `git+<url>#<exact commit>`. Path dependencies unchanged.
+- `nexac debug`: VM debugger REPL over stdin — breakpoints
+  (`break [file:]<line>`), `step`/`next`, `locals`/`print`, `list`,
+  `where`. VM-only, line granularity, no expression evaluation.
+- NEXA Studio 0.5.0: multi-file projects run in the browser
+  (`nexa_run_project` WASM ABI, diagnostics attributed to the right
+  file/line), multi-file + traits + crypto examples, terminal tab
+  completion/history. No debugger panel yet (needs a VM stepping API
+  exposed to WASM).
+
+### Fixed
+
+- Native `const String` globals no longer fail to link; const
+  evaluation matches the VM (concat, logic, comparisons, chains), and
+  cyclic consts are `NX0216`.
+- Aggregate equality (`==`/`!=` on structs/enums/`Option`/`Result`/
+  `Vector`/arrays/ranges, nested) now compiles natively with VM
+  semantics instead of `NX0501` (still `NX0501` for aggregates
+  containing closures/opaque types).
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

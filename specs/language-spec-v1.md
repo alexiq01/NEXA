@@ -69,7 +69,11 @@ const MAX: i64 = 1024;       // compile-time constant
 let inferred = 42;           // type inferred where unambiguous
 ```
 
-Assigning to a `let` or `const` binding is a compile error.
+Assigning to a `let` or `const` binding is a compile error. Const
+initializers are compile-time expressions (literals, other consts,
+arithmetic, string concatenation, comparisons) evaluated identically
+on both targets, including `const NAME: String = "...";` globals;
+cyclic const definitions are `NX0216`.
 
 ## 3. Types
 
@@ -196,7 +200,8 @@ arithmetic on a bare `T` is still rejected (there is no numeric
 bound yet). At each instantiation the concrete type must satisfy
 the bound, and a generic caller forwarding its own parameter must
 declare the bound itself; violations and unknown bound names are
-`NX0229`. User-defined trait bounds are not supported yet.
+`NX0229`. Bounds may also name user-defined traits (section 5c),
+combined freely with the builtin bounds: `fn show<T: Area + Eq>(...)`.
 Orderable types are the integers, floats, `char`, `String` and raw
 pointers; equatable types are everything except closures, channels,
 ranges and task handles (and aggregates containing closures).
@@ -219,16 +224,62 @@ Known limitations of this feature set:
 - Closure parameter inference is local: annotations or an expected
   `fn(A) -> B` type are required, and two closures cannot infer each
   other's parameter types.
-- Only the builtin `Ord`/`Eq` bounds exist; no arithmetic, `Clone`,
-  or user trait bounds, so generic code cannot add, clone, or
-  format a bare `T`.
-- Aggregate equality (`==` on structs/enums/vectors/tuples/arrays)
-  is supported on the VM but is `NX0501` on the native backend, so
-  e.g. `contains` with a struct element type does not run natively.
+- The builtin bounds are only `Ord`/`Eq`; there is no arithmetic or
+  `Clone` bound, so generic code cannot add or clone a bare `T`
+  unless a user trait provides the operation.
+- Aggregate equality (`==`/`!=` on structs, enums, `Option`,
+  `Result`, vectors and arrays) is structural on both targets
+  (v0.5): fields/elements compare recursively, strings by content,
+  floats exactly (NaN is unequal, `-0.0 == 0.0`), channels, task
+  handles and function values by identity, references by pointee.
+  Ordering comparisons on aggregates remain rejected. There is no
+  tuple literal syntax yet, so tuple equality is not reachable from
+  source.
 - A `Vector<T>` whose element type has no finite layout (a by-value
   recursive type) is `NX0501` natively.
 - Captured-variable mutation is visible only through the closure
   itself, never through the outer variable (capture by value).
+
+## 5c. Traits (v0.5)
+
+```nexa
+trait Area {
+    fn area(self: &Self) -> f64;
+}
+
+struct Circle { radius: f64 }
+
+impl Area for Circle {
+    fn area(self: &Self) -> f64 { return self.radius * self.radius; }
+}
+
+fn show<T: Area>(x: &T) -> f64 { return x.area(); }
+```
+
+A trait declares method signatures; every method takes a receiver
+(`self: Self`, `self: &Self` or `self: &mut Self`) and may use
+`Self` in other parameter/return positions. `impl Trait for Type`
+provides the methods; the compiler checks that every trait method
+is implemented exactly once with a matching signature (after
+`Self` substitution), that no extra methods are present, and that
+the trait is implemented at most once per type (`NX0230`).
+Implementations are supported for named types (including generic
+impls such as `impl<T> Describe for Box<T>`, and `Option`/`Result`/
+`Vector`/`Channel`), `String`, and the scalar types (`i64`, `f64`,
+`bool`, `char`, ...). Inherent `impl Type { ... }` blocks work as
+before; method names must be unique per type across inherent and
+trait impls, because there is no qualified-call disambiguation yet.
+
+Dispatch is **static**: a trait bound `T: Area` lets the generic
+body call `x.area()`, and monomorphization rewrites the call to the
+concrete impl at each instantiation, on both targets. There are no
+trait objects: `dyn Trait` is diagnosed (`NX0104`) with a pointer
+to generic bounds. Also not supported yet, each with a diagnostic:
+generic traits, default method bodies, associated types/constants,
+supertraits, and receiver-less trait methods. Calling a trait
+method on a type without an impl, or on a generic parameter
+without the bound, is `NX0212`; instantiating a bounded generic
+with a type that lacks the impl is `NX0229`.
 
 ## 6. Data types
 
@@ -361,6 +412,48 @@ drain; `recv` on a closed, empty channel is `NX0705`. If every remaining
 task is blocked and none is sleeping, the VM reports deadlock as
 `NX0704` instead of hanging; native threads block (a `timeout` contract
 bounds them).
+
+### Structured concurrency: timeouts, groups, select (v0.5)
+
+There is no `async fn` (writing one is `NX0105`, pointing here):
+`task fn` + `spawn` is the asynchronous unit, and the following
+primitives compose it without orphaning tasks. All timeouts are
+integer milliseconds; negative values behave as zero. On the VM
+they run on the virtual clock (a deadline advances time exactly
+like a sleeper, so timeouts are deterministic and never deadlock);
+natively they use real time.
+
+- `ch.try_recv() -> Option<T>` never blocks: `Some(v)` if a value
+  was queued, `None` if empty (including closed-and-empty; queued
+  values still drain after close). Taking a value wakes a sender
+  blocked on a bounded channel.
+- `ch.recv_timeout(ms) -> Option<T>` blocks up to `ms` for a value:
+  `Some(v)`, or `None` on timeout or closed-and-empty. It never
+  raises `NX0705`.
+- `handle.await_timeout(ms) -> Option<T>` consumes the handle like
+  `await` (calling it on a borrowed handle is `NX0217`):
+  `Some(result)` if the task finished in time, `None` on timeout.
+  On timeout the task is cancelled cooperatively and the handle is
+  gone — it cannot be retried. A panicked/cancelled task surfaces
+  as `NX0702`/`NX0703`, exactly like `await`.
+- `std::concurrency` task groups: `group_new()`, `group_add`,
+  `group_len`, `group_cancel_all` (returns how many tasks were
+  newly cancelled) and `group_join` (consumes the group, awaits in
+  spawn order, returns results in spawn order). Dropping a group
+  without joining detaches its tasks; it does not cancel them.
+- `std::concurrency::select2(&a, &b, timeout_ms)` waits on two
+  channels and returns `Select2::First(v)`, `Select2::Second(v)`
+  or `Select2::Timeout`. It is implemented by polling `try_recv`
+  (first channel first, 1 ms sleeps between rounds): if both are
+  ready at the same poll the first wins, and the native timeout is
+  approximate. A closed, empty channel never becomes ready.
+
+`Task<T>` is a writable type (e.g. `Vector<Task<i64>>`), matching
+the type `spawn` produces. Known limit: cancelling a native task
+longjmps past its destructors, so owned values held in its locals
+or arguments at cancellation time may leak; the VM has no such
+leak. This predates the timeout primitives and applies to
+`cancel()` as well.
 
 ## 11. Execution targets
 

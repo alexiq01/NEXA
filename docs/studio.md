@@ -27,9 +27,12 @@ not a JavaScript imitation.
 
 Filesystem and networking intrinsics return clear runtime errors in
 the browser ("filesystem is not available in the browser"); stdin is
-EOF; execution is capped (50M instructions); sibling-file modules
-are not resolved (embedded `std::` works). Long-running programs run
-synchronously on the page thread.
+EOF; execution is capped (50M instructions). Multi-file projects
+run via the `nexa_run_project` WASM ABI (sibling modules bundled,
+diagnostics attributed per file); NPMX package roots are not
+resolved in the browser (embedded `std::` works). There is no
+debugger panel yet. Long-running programs run synchronously on the
+page thread.
 
 ## Build & deploy
 

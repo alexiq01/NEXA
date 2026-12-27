@@ -16,6 +16,14 @@
 //!   `ptr..ptr+len`; returns a result buffer (below).
 //! * `nexa_check(ptr, len) -> ptr` — compile only (front-end +
 //!   bytecode), without executing; same result format, empty stdout.
+//! * `nexa_run_project(ptr, len) -> ptr` /
+//!   `nexa_check_project(ptr, len) -> ptr` — compile and run (or
+//!   check) a whole Studio project: a map of filename -> source with
+//!   an entry file that may `use` sibling modules. The input is a
+//!   binary frame of little-endian `u32` lengths: entry name, file
+//!   count, then per file name and source. See [`project`] for how
+//!   the project is bundled in memory (the driver itself only loads
+//!   sibling modules from disk, which does not exist in a browser).
 //! * `nexa_free_result(ptr)` — release a result buffer.
 //! * `nexa_last_panic() -> ptr` — result buffer holding the last panic
 //!   message as plain text, or null if none. With `panic = "abort"`
@@ -27,8 +35,11 @@
 //! that many bytes of UTF-8 JSON:
 //!
 //! ```json
-//! {"stdout":"...","stderr":"...","diagnostics":[{"code":"NX0001","message":"...","line":1,"column":1,"severity":"error"}],"exitCode":0}
+//! {"stdout":"...","stderr":"...","diagnostics":[{"code":"NX0001","message":"...","file":"main.nx","line":1,"column":1,"severity":"error"}],"exitCode":0}
 //! ```
+//!
+//! `file` attributes the diagnostic to a project file (or to an
+//! embedded stdlib file such as `std/strings.nx`).
 //!
 //! `exitCode` is the program's exit code on success and `1` when
 //! compilation or execution failed (details in `diagnostics`).
@@ -39,10 +50,14 @@
 //! Filesystem and TCP intrinsics return clear "not available in the
 //! browser" errors, `std::time::now_ms` reads the VM's deterministic
 //! virtual clock, stdin is empty (EOF), program arguments are empty,
-//! sibling-file modules cannot be loaded (only the embedded `std::`
-//! library), and execution is capped by an instruction limit so an
-//! infinite loop cannot hang the tab forever. See the `wasm32` cfgs
-//! in `vm/engine/src/lib.rs`.
+//! and execution is capped by an instruction limit so an infinite
+//! loop cannot hang the tab forever. See the `wasm32` cfgs in
+//! `vm/engine/src/lib.rs`. Sibling-file modules work through the
+//! project entry points above (bundled in memory by [`project`]);
+//! the single-source entry points still resolve only the embedded
+//! `std::` library. There is no debugger: the VM exposes no stepping
+//! API (`run_module` runs to completion), so Studio cannot honestly
+//! offer breakpoints or single-stepping yet.
 
 // Justification for allowing unsafe_code in this crate only: the whole
 // point of the crate is a raw-pointer FFI boundary (alloc/free/run
@@ -61,6 +76,10 @@ use nexa_driver::LoadedProgram;
 use nexa_source::{Diagnostic, Severity};
 use nexa_vm::{VmConfig, VmError};
 
+mod project;
+
+use project::ProjectFile;
+
 /// Instruction budget for one browser run. The VM default is
 /// 100,000,000; half of that still runs any reasonable Studio program
 /// while bounding how long an accidental infinite loop can block the
@@ -76,12 +95,13 @@ const MAX_CALL_DEPTH: usize = 1024;
 // ---------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct Diag {
-    code: String,
-    message: String,
-    line: u32,
-    column: u32,
-    severity: &'static str,
+pub(crate) struct Diag {
+    pub(crate) code: String,
+    pub(crate) message: String,
+    pub(crate) file: String,
+    pub(crate) line: u32,
+    pub(crate) column: u32,
+    pub(crate) severity: &'static str,
 }
 
 #[derive(Debug, Default)]
@@ -98,6 +118,7 @@ impl Outcome {
             diagnostics: vec![Diag {
                 code: code.to_owned(),
                 message,
+                file: "main.nx".to_owned(),
                 line: 1,
                 column: 1,
                 severity: "error",
@@ -136,6 +157,7 @@ fn map_diag(loaded: &LoadedProgram, diagnostic: &Diagnostic) -> Diag {
     Diag {
         code: diagnostic.code.to_owned(),
         message: diagnostic.message.clone(),
+        file: file.map_or_else(|| "main.nx".to_owned(), |file| file.display_name.clone()),
         line,
         column,
         severity: severity_name(diagnostic.severity),
@@ -146,6 +168,7 @@ fn push_unique(diagnostics: &mut Vec<Diag>, diag: Diag) {
     let duplicate = diagnostics.iter().any(|existing| {
         existing.code == diag.code
             && existing.message == diag.message
+            && existing.file == diag.file
             && existing.line == diag.line
             && existing.column == diag.column
     });
@@ -154,25 +177,112 @@ fn push_unique(diagnostics: &mut Vec<Diag>, diag: Diag) {
     }
 }
 
-/// Compile `source`, and run it on the VM when `run` is true.
+/// Compile a single source, and run it on the VM when `run` is true.
+fn execute(source: &str, run: bool) -> Outcome {
+    // Sibling modules would resolve against "."; there is no
+    // filesystem in the browser, so `use helper;` fails with the
+    // driver's NX0801 "unknown module" diagnostic while the embedded
+    // `std::` modules work normally. Multi-file projects go through
+    // `execute_project` instead.
+    let loaded = nexa_driver::load_program_str("main.nx", source, Path::new("."), &[]);
+    execute_loaded(
+        &loaded,
+        run,
+        &|loaded, diagnostic| map_diag(loaded, diagnostic),
+        &|function, line, column| {
+            (
+                std_file_from_function(function).unwrap_or_else(|| "main.nx".to_owned()),
+                line,
+                column,
+            )
+        },
+    )
+}
+
+/// Compile a whole Studio project (entry file plus sibling modules
+/// it imports), and run it on the VM when `run` is true.
+///
+/// The project is bundled into one merged source by [`project`]
+/// (the driver loads siblings from disk only, and a browser has no
+/// disk); diagnostics and runtime errors are mapped back to the
+/// project file they came from.
+fn execute_project(files: &[ProjectFile], entry: &str, run: bool) -> Outcome {
+    let bundled = match project::bundle(files, entry) {
+        Ok(bundled) => bundled,
+        Err(diagnostics) => {
+            return Outcome {
+                diagnostics,
+                exit_code: 1,
+                ..Outcome::default()
+            };
+        }
+    };
+    let merged_len = u32::try_from(bundled.merged.len()).unwrap_or(u32::MAX);
+    let loaded = nexa_driver::load_program_str(entry, &bundled.merged, Path::new("."), &[]);
+    execute_loaded(
+        &loaded,
+        run,
+        &|loaded, diagnostic| {
+            if diagnostic.span.start < merged_len {
+                let (file, line, column) = bundled.map_offset(diagnostic.span.start);
+                Diag {
+                    code: diagnostic.code.to_owned(),
+                    message: diagnostic.message.clone(),
+                    file,
+                    line,
+                    column,
+                    severity: severity_name(diagnostic.severity),
+                }
+            } else {
+                // Embedded stdlib file: the driver's own attribution.
+                map_diag(loaded, diagnostic)
+            }
+        },
+        &|function, line, column| {
+            // Runtime lines are merged-source coordinates, except
+            // inside stdlib functions, whose line/column are already
+            // file-local (the bytecode debug map resolves the file).
+            match std_file_from_function(function) {
+                Some(file) => (file, line, column),
+                None => bundled.map_line_col(line, column),
+            }
+        },
+    )
+}
+
+/// `std__strings__len` -> `std/strings.nx`, for runtime errors whose
+/// line/column are stdlib-file-local.
+fn std_file_from_function(function: &str) -> Option<String> {
+    let rest = function.strip_prefix("std__")?;
+    let (module, _) = rest.split_once("__")?;
+    nexa_driver::stdlib_module_names()
+        .contains(&module)
+        .then(|| format!("std/{module}.nx"))
+}
+
+/// Shared check/compile/run over a loaded program. `map` attributes
+/// compile diagnostics, `runtime_map` attributes a runtime error
+/// given its function name and line/column.
 ///
 /// The front-end runs twice on the success path (`check` for
 /// warnings, then `compile_to_bytecode` which re-checks internally):
 /// the driver API does not expose warnings from a successful bytecode
 /// compile, and Studio programs are small enough that this is cheap.
 /// If that ever matters, the fix belongs in the driver, not here.
-fn execute(source: &str, run: bool) -> Outcome {
-    // Sibling modules would resolve against "."; there is no
-    // filesystem in the browser, so `use helper;` fails with the
-    // driver's NX0806 "cannot read" diagnostic while the embedded
-    // `std::` modules work normally.
-    let loaded = nexa_driver::load_program_str("main.nx", source, Path::new("."), &[]);
+type DiagMap<'a> = dyn Fn(&LoadedProgram, &Diagnostic) -> Diag + 'a;
+type RuntimeMap<'a> = dyn Fn(&str, u32, u32) -> (String, u32, u32) + 'a;
 
-    let checked = nexa_driver::check(&loaded);
+fn execute_loaded(
+    loaded: &LoadedProgram,
+    run: bool,
+    map: &DiagMap<'_>,
+    runtime_map: &RuntimeMap<'_>,
+) -> Outcome {
+    let checked = nexa_driver::check(loaded);
     let mut diagnostics: Vec<Diag> = checked
         .diagnostics
         .iter()
-        .map(|diagnostic| map_diag(&loaded, diagnostic))
+        .map(|diagnostic| map(loaded, diagnostic))
         .collect();
     if checked.has_errors() {
         return Outcome {
@@ -182,11 +292,11 @@ fn execute(source: &str, run: bool) -> Outcome {
         };
     }
 
-    let module = match nexa_driver::compile_to_bytecode(&loaded) {
+    let module = match nexa_driver::compile_to_bytecode(loaded) {
         Ok(module) => module,
         Err(errors) => {
             for diagnostic in &errors {
-                push_unique(&mut diagnostics, map_diag(&loaded, diagnostic));
+                push_unique(&mut diagnostics, map(loaded, diagnostic));
             }
             return Outcome {
                 diagnostics,
@@ -219,11 +329,17 @@ fn execute(source: &str, run: bool) -> Outcome {
             exit_code: output.exit_code,
         },
         Err(VmError::Runtime(error)) => {
+            let (file, line, column) = runtime_map(
+                &error.function,
+                error.line.unwrap_or(1),
+                error.column.unwrap_or(1),
+            );
             diagnostics.push(Diag {
                 code: error.code.to_owned(),
                 message: error.message,
-                line: error.line.unwrap_or(1),
-                column: error.column.unwrap_or(1),
+                file,
+                line,
+                column,
                 severity: "error",
             });
             Outcome {
@@ -236,7 +352,7 @@ fn execute(source: &str, run: bool) -> Outcome {
         }
         Err(VmError::Diagnostics(errors)) => {
             for diagnostic in &errors {
-                push_unique(&mut diagnostics, map_diag(&loaded, diagnostic));
+                push_unique(&mut diagnostics, map(loaded, diagnostic));
             }
             Outcome {
                 diagnostics,
@@ -252,9 +368,9 @@ fn execute(source: &str, run: bool) -> Outcome {
 /// only supports `panic = "abort"`, so a panic traps to JavaScript
 /// instead; the hook below records the message first and the JS glue
 /// recovers it via `nexa_last_panic` before re-instantiating.
-fn execute_guarded(source: &str, run: bool) -> Outcome {
+fn execute_guarded(work: impl FnOnce() -> Outcome) -> Outcome {
     install_panic_hook();
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(source, run))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
         Ok(outcome) => outcome,
         Err(payload) => Outcome::failure(
             "NX0604",
@@ -345,6 +461,8 @@ fn outcome_json(outcome: &Outcome) -> String {
         escape_json_into(&mut json, &diag.code);
         json.push_str("\",\"message\":\"");
         escape_json_into(&mut json, &diag.message);
+        json.push_str("\",\"file\":\"");
+        escape_json_into(&mut json, &diag.file);
         // Writing to a String is infallible.
         let _ = write!(
             json,
@@ -420,7 +538,7 @@ fn run_at(ptr: *const u8, len: u32, run: bool) -> *mut u8 {
         // with the source bytes; len == 0 reads nothing.
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
         match std::str::from_utf8(bytes) {
-            Ok(source) => execute_guarded(source, run),
+            Ok(source) => execute_guarded(|| execute(source, run)),
             Err(_) => Outcome::failure("NX0001", "source is not valid UTF-8".to_owned()),
         }
     };
@@ -468,6 +586,92 @@ pub unsafe extern "C" fn nexa_run(ptr: *const u8, len: u32) -> *mut u8 {
 #[no_mangle]
 pub unsafe extern "C" fn nexa_check(ptr: *const u8, len: u32) -> *mut u8 {
     run_at(ptr, len, false)
+}
+
+/// Decode a project frame: little-endian `u32` entry-name length +
+/// entry name, `u32` file count, then per file `u32` name length +
+/// name and `u32` source length + source. All text is UTF-8.
+fn decode_project_frame(bytes: &[u8]) -> Result<(Vec<ProjectFile>, String), Outcome> {
+    fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+        if bytes.len() < len {
+            return None;
+        }
+        let (head, rest) = bytes.split_at(len);
+        *bytes = rest;
+        Some(head)
+    }
+    fn take_u32(bytes: &mut &[u8]) -> Option<u32> {
+        let head = take(bytes, 4)?;
+        Some(u32::from_le_bytes([head[0], head[1], head[2], head[3]]))
+    }
+    fn take_text(bytes: &mut &[u8]) -> Option<String> {
+        let len = take_u32(bytes)? as usize;
+        let head = take(bytes, len)?;
+        std::str::from_utf8(head).ok().map(str::to_owned)
+    }
+
+    let malformed = || {
+        Outcome::failure(
+            "NX0604",
+            "internal error: malformed project frame passed to the NEXA WASM engine".to_owned(),
+        )
+    };
+    let mut rest = bytes;
+    let entry = take_text(&mut rest).ok_or_else(malformed)?;
+    let count = take_u32(&mut rest).ok_or_else(malformed)?;
+    // Bound the allocation a corrupt frame can request.
+    if count > 4096 {
+        return Err(malformed());
+    }
+    let mut files = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let name = take_text(&mut rest).ok_or_else(malformed)?;
+        let source = take_text(&mut rest).ok_or_else(malformed)?;
+        files.push(ProjectFile { name, source });
+    }
+    if !rest.is_empty() {
+        return Err(malformed());
+    }
+    Ok((files, entry))
+}
+
+fn run_project_at(ptr: *const u8, len: u32, run: bool) -> *mut u8 {
+    let outcome = if ptr.is_null() && len > 0 {
+        Outcome::failure(
+            "NX0604",
+            "internal error: null project pointer passed to the NEXA WASM engine".to_owned(),
+        )
+    } else {
+        // SAFETY: same caller guarantee as run_at.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+        match decode_project_frame(bytes) {
+            Ok((files, entry)) => execute_guarded(|| execute_project(&files, &entry, run)),
+            Err(outcome) => outcome,
+        }
+    };
+    result_buffer(outcome_json(&outcome).as_bytes())
+}
+
+/// Compile and run a whole project (see [`decode_project_frame`] for
+/// the input frame and [`project`] for multi-file semantics).
+/// Returns a length-prefixed JSON result buffer, or null on
+/// allocation failure.
+///
+/// # Safety
+/// `ptr..ptr+len` must be readable for the duration of the call. The
+/// result must be released with [`nexa_free_result`], exactly once.
+#[no_mangle]
+pub unsafe extern "C" fn nexa_run_project(ptr: *const u8, len: u32) -> *mut u8 {
+    run_project_at(ptr, len, true)
+}
+
+/// Compile-only variant of [`nexa_run_project`].
+///
+/// # Safety
+/// Same contract as [`nexa_run_project`].
+#[no_mangle]
+pub unsafe extern "C" fn nexa_check_project(ptr: *const u8, len: u32) -> *mut u8 {
+    run_project_at(ptr, len, false)
 }
 
 /// Release a result buffer from [`nexa_run`], [`nexa_check`] or
@@ -568,5 +772,198 @@ mod tests {
         let json = outcome_json(&outcome);
         assert!(json.contains(r#""stdout":"a\"b\\c\nd\u0001é""#), "{json}");
         assert!(json.contains(r#""exitCode":0"#), "{json}");
+    }
+
+    fn project(files: &[(&str, &str)]) -> Vec<ProjectFile> {
+        files
+            .iter()
+            .map(|(name, source)| ProjectFile {
+                name: (*name).to_owned(),
+                source: (*source).to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn multi_file_project_runs() {
+        // The driver test-suite scenario: struct + impl, enum,
+        // private helper, module and item imports.
+        let files = project(&[
+            (
+                "main.nx",
+                "module main;\nuse helper;\nuse helper::reveal;\n\
+                 fn main() -> i32 {\n\
+                     let counter = helper::Counter { value: 21 };\n\
+                     print(counter.doubled());\n\
+                     print(reveal());\n\
+                     match helper::classify(-3) {\n\
+                         helper::Sign::Negative => print(\"neg\"),\n\
+                         helper::Sign::Zero => print(\"zero\"),\n\
+                         helper::Sign::Positive => print(\"pos\"),\n\
+                     }\n\
+                     return 0;\n}\n",
+            ),
+            (
+                "helper.nx",
+                "module helper;\n\
+                 pub struct Counter { pub value: i64 }\n\
+                 impl Counter { pub fn doubled(self: &Self) -> i64 { return self.value * 2; } }\n\
+                 pub enum Sign { Negative, Zero, Positive }\n\
+                 pub fn classify(value: i64) -> Sign {\n\
+                     if value < 0 { return Sign::Negative; }\n\
+                     if value == 0 { return Zero; }\n\
+                     return Positive;\n}\n\
+                 fn secret() -> i64 { return 99; }\n\
+                 pub fn reveal() -> i64 { return secret(); }\n",
+            ),
+        ]);
+        let outcome = execute_project(&files, "main.nx", true);
+        assert_eq!(outcome.exit_code, 0, "{:?}", outcome.diagnostics);
+        assert_eq!(outcome.stdout, "42\n99\nneg\n");
+    }
+
+    #[test]
+    fn project_diagnostics_name_the_file() {
+        let files = project(&[
+            (
+                "main.nx",
+                "module main;\nuse helper;\nfn main() -> i32 { print(helper::value()); return 0; }\n",
+            ),
+            (
+                "helper.nx",
+                "module helper;\n\npub fn value() -> i64 {\n    return missing_name;\n}\n",
+            ),
+        ]);
+        let outcome = execute_project(&files, "main.nx", true);
+        assert_eq!(outcome.exit_code, 1);
+        let diag = &outcome.diagnostics[0];
+        assert_eq!(diag.file, "helper.nx", "{:?}", outcome.diagnostics);
+        assert_eq!(diag.line, 4, "{diag:?}");
+    }
+
+    #[test]
+    fn project_private_and_unknown_module() {
+        let files = project(&[
+            (
+                "main.nx",
+                "module main;\nuse helper::secret;\nfn main() -> i32 { print(secret()); return 0; }\n",
+            ),
+            (
+                "helper.nx",
+                "module helper;\nfn secret() -> i64 { return 1; }\n",
+            ),
+        ]);
+        let outcome = execute_project(&files, "main.nx", true);
+        assert_eq!(
+            outcome.diagnostics[0].code, "NX0803",
+            "{:?}",
+            outcome.diagnostics
+        );
+        assert_eq!(outcome.diagnostics[0].file, "main.nx");
+
+        let files = project(&[(
+            "main.nx",
+            "module main;\nuse nope;\nfn main() -> i32 { return 0; }\n",
+        )]);
+        let outcome = execute_project(&files, "main.nx", true);
+        assert_eq!(
+            outcome.diagnostics[0].code, "NX0801",
+            "{:?}",
+            outcome.diagnostics
+        );
+    }
+
+    #[test]
+    fn project_std_imports_and_shadowing() {
+        // Both files import std::strings under the same alias, the
+        // sibling shadows its own item with a local, and an alias
+        // import renames an item.
+        let files = project(&[
+            (
+                "main.nx",
+                "module main;\nuse std::strings;\nuse helper::shout as yell;\n\
+                 fn main() -> i32 {\n\
+                     print(strings::trim(&\"  main  \"));\n\
+                     print(yell(&\"hi\"));\n\
+                     return 0;\n}\n",
+            ),
+            (
+                "helper.nx",
+                "module helper;\nuse std::strings;\n\
+                 pub fn shout(text: &String) -> String {\n\
+                     let shout = strings::to_upper(text);\n\
+                     return shout + \"!\";\n}\n",
+            ),
+        ]);
+        let outcome = execute_project(&files, "main.nx", true);
+        assert_eq!(outcome.exit_code, 0, "{:?}", outcome.diagnostics);
+        assert_eq!(outcome.stdout, "main\nHI!\n");
+    }
+
+    #[test]
+    fn project_import_cycle_and_runtime_attribution() {
+        let files = project(&[
+            (
+                "main.nx",
+                "module main;\nuse a;\nfn main() -> i32 { print(a::value()); return 0; }\n",
+            ),
+            (
+                "a.nx",
+                "module a;\nuse b;\npub fn value() -> i64 { return b::value() + 1; }\n",
+            ),
+            (
+                "b.nx",
+                "module b;\nuse a;\npub fn value() -> i64 { return 41; }\n\
+                 pub fn via_a() -> i64 { return a::value(); }\n",
+            ),
+        ]);
+        let outcome = execute_project(&files, "main.nx", true);
+        assert_eq!(outcome.exit_code, 0, "{:?}", outcome.diagnostics);
+        assert_eq!(outcome.stdout, "42\n");
+
+        let files = project(&[
+            (
+                "main.nx",
+                "module main;\nuse helper;\nfn main() -> i32 { print(helper::boom()); return 0; }\n",
+            ),
+            (
+                "helper.nx",
+                "module helper;\n\npub fn boom() -> i64 {\n    let zero: i64 = 0;\n    return 1 / zero;\n}\n",
+            ),
+        ]);
+        let outcome = execute_project(&files, "main.nx", true);
+        assert_eq!(outcome.exit_code, 1);
+        let diag = outcome.diagnostics.last().expect("runtime diagnostic");
+        assert_eq!(diag.file, "helper.nx", "{:?}", outcome.diagnostics);
+        assert_eq!(diag.line, 5, "{diag:?}");
+    }
+
+    #[test]
+    fn project_frame_round_trip_and_rejects_garbage() {
+        fn frame(entry: &str, files: &[(&str, &str)]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let push_text = |out: &mut Vec<u8>, text: &str| {
+                out.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+                out.extend_from_slice(text.as_bytes());
+            };
+            push_text(&mut out, entry);
+            out.extend_from_slice(&u32::try_from(files.len()).unwrap().to_le_bytes());
+            for (name, source) in files {
+                push_text(&mut out, name);
+                push_text(&mut out, source);
+            }
+            out
+        }
+        let bytes = frame(
+            "main.nx",
+            &[("main.nx", "module main;"), ("a.nx", "module a;")],
+        );
+        let (files, entry) = decode_project_frame(&bytes).expect("valid frame");
+        assert_eq!(entry, "main.nx");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1].name, "a.nx");
+        assert!(decode_project_frame(&bytes[..bytes.len() - 1]).is_err());
+        assert!(decode_project_frame(&[]).is_err());
+        assert!(decode_project_frame(&[0xff; 64]).is_err());
     }
 }

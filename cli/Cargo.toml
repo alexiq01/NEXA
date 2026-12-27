@@ -22,6 +22,8 @@ nexa-driver = { path = "../compiler/driver" }
 nexa-npmx = { path = "../package-manager" }
 nexa-llvm = { path = "../backend/llvm" }
 nexa-vm = { path = "../vm/engine" }
+nexa-bytecode = { path = "../backend/bytecode" }
+nexa-mir = { path = "../compiler/mir" }
 
 [lints]
 workspace = true

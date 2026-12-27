@@ -578,9 +578,10 @@ fn unsupported_backend_construct_is_nx0501() {
     if !have("clang") {
         return;
     }
-    // Aggregate equality is not supported natively yet (generics are
-    // monomorphized since v0.2.0): it must be a clear NX0501
-    // diagnostic, never a silent miscompile.
+    // Plain aggregate equality is structural natively since v0.5,
+    // but an aggregate containing a closure still has no native
+    // equality: it must be a clear NX0501 diagnostic, never a
+    // silent miscompile.
     let dir = temp_dir("unsupported");
     let exe = dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
     let options = CompileOptions {
@@ -588,6 +589,9 @@ fn unsupported_backend_construct_is_nx0501() {
         ..Default::default()
     };
     let source = "module main; struct P { x: i64 } fn main() -> i32 { let a = P { x: 1 }; let b = P { x: 1 }; print(a == b); return 0; }";
+    let file = SourceFile::new("main.nx", source);
+    compile_source(&file, &options).expect("aggregate equality compiles natively");
+    let source = "module main; struct Holder { f: fn(i64) -> i64 } fn inc(x: i64) -> i64 { return x + 1; } fn main() -> i32 { let a = Holder { f: inc }; let b = Holder { f: inc }; print(a == b); return 0; }";
     let file = SourceFile::new("main.nx", source);
     match compile_source(&file, &options) {
         Err(CompileError::Diagnostics(ds)) => {

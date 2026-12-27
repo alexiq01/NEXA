@@ -1,11 +1,16 @@
 // NEXA Studio — web IDE for the NEXA programming language.
 // Static, no build step. Monaco editor from CDN; the compiler runs in
 // WebAssembly via ./wasm/nexa.js (contract: loadNexa(wasmUrl) ->
-// { run(source) -> { stdout, diagnostics, exitCode } }).
-// Projects live in localStorage; nothing leaves the browser.
+// { run, check, runProject, checkProject }, each returning
+// { stdout, stderr, diagnostics: [{code, message, file, line,
+// column, severity}], exitCode }).
+// Projects live in localStorage; nothing leaves the browser. Run
+// sends the whole project to the engine, so sibling-module imports
+// (`use helper;`) resolve in the browser and diagnostics are
+// attributed to the file they came from.
 import { EXAMPLES } from "./examples.js";
 
-const STUDIO_VERSION = "0.4.0";
+const STUDIO_VERSION = "0.5.0";
 const MONACO_VERSION = "0.52.2";
 const MONACO_BASE = `https://cdn.jsdelivr.net/npm/monaco-editor@${MONACO_VERSION}/min/vs`;
 const LS_PROJECT = "nexa-studio:project:v1";
@@ -18,7 +23,7 @@ const I18N = {
     output: "Output", problems: "Problems", terminal: "Terminal", clear: "Clear",
     toggleSidebar: "Toggle sidebar (Ctrl+B)", togglePanel: "Toggle panel (Ctrl+`)",
     newFile: "New file", importFile: "Import .nx file", exportFile: "Download active file",
-    project: "PROJECT", autosaveNote: "Files autosave in this browser (localStorage). Run executes the active file — or main.nx if the active file has no fn main.",
+    project: "PROJECT", autosaveNote: "Files autosave in this browser (localStorage). Run sends the whole project to the engine — sibling imports (use helper;) resolve here. Entry is the active file, or main.nx if it has no fn main.",
     theme: "Theme", themeDark: "Dark", themeLight: "Light",
     fontSize: "Editor font size", language: "Interface language",
     wordWrap: "Word wrap", minimap: "Minimap",
@@ -36,7 +41,7 @@ const I18N = {
     lastFile: "You cannot delete the last file.",
     imported: "Imported", exported: "Downloaded",
     exampleOpened: "Example opened as",
-    noProblems: "No problems. Press Run to compile the active file.",
+    noProblems: "No problems. Press Run to compile the project.",
     outputEmpty: "Press Run (Ctrl+Enter) and the program output will appear here.",
     terminalReady: "NEXA Studio ready.",
     running: "Running", exitCode: "exit code", inMs: "in",
@@ -62,7 +67,7 @@ const I18N = {
     output: "الناتج", problems: "المشاكل", terminal: "الطرفية", clear: "مسح",
     toggleSidebar: "إظهار/إخفاء القائمة (Ctrl+B)", togglePanel: "إظهار/إخفاء اللوحة (Ctrl+`)",
     newFile: "ملف جديد", importFile: "استيراد ملف .nx", exportFile: "تنزيل الملف الحالي",
-    project: "المشروع", autosaveNote: "الملفات تنحفظ تلقائياً بهذا المتصفح. التشغيل ينفّذ الملف الحالي — أو main.nx إذا الملف الحالي ما بيه fn main.",
+    project: "المشروع", autosaveNote: "الملفات تنحفظ تلقائياً بهذا المتصفح. التشغيل يدز المشروع كله للمحرك — استيراد ملفات المشروع (use helper;) يشتغل هنا. نقطة البداية الملف الحالي، أو main.nx إذا ما بيه fn main.",
     theme: "المظهر", themeDark: "داكن", themeLight: "فاتح",
     fontSize: "حجم خط المحرر", language: "لغة الواجهة",
     wordWrap: "التفاف الأسطر", minimap: "الخريطة المصغّرة",
@@ -80,7 +85,7 @@ const I18N = {
     lastFile: "ما تكدر تحذف آخر ملف.",
     imported: "تم الاستيراد", exported: "تم التنزيل",
     exampleOpened: "انفتح المثال باسم",
-    noProblems: "ماكو مشاكل. اضغط تشغيل حتى تترجم الملف الحالي.",
+    noProblems: "ماكو مشاكل. اضغط تشغيل حتى تترجم المشروع.",
     outputEmpty: "اضغط تشغيل (Ctrl+Enter) وناتج البرنامج يطلع هنا.",
     terminalReady: "NEXA Studio جاهز.",
     running: "دا يشتغل", exitCode: "رمز الخروج", inMs: "خلال",
@@ -124,7 +129,7 @@ let nexa = null;            // WASM compiler handle
 let wasmState = "loading";  // loading | ready | error
 let running = false;
 let diagnostics = [];       // last run diagnostics
-let diagFile = null;        // file the diagnostics belong to
+let diagFile = null;        // entry file of the last run (diagnostics carry their own `file`)
 let dirty = false;
 let saveTimer = null;
 
@@ -305,6 +310,7 @@ async function renameFile(oldName) {
   project.openTabs = project.openTabs.map((n) => (n === oldName ? name : n));
   if (project.active === oldName) project.active = name;
   if (diagFile === oldName) diagFile = name;
+  for (const d of diagnostics) if (d.file === oldName) d.file = name;
   editorApi && editorApi.renameFile(oldName, f);
   renderFiles(); renderTabs(); renderStatusFile(); persistProjectSoon();
   logLine(`renamed <b>${esc(oldName)}</b> → <b>${esc(name)}</b>`);
@@ -316,7 +322,10 @@ async function deleteFile(name) {
   project.files = project.files.filter((f) => f.name !== name);
   project.openTabs = project.openTabs.filter((n) => n !== name);
   editorApi && editorApi.disposeFile(name);
-  if (diagFile === name) { diagnostics = []; diagFile = null; renderProblems(); }
+  if (diagnostics.some((d) => d.file === name)) {
+    diagnostics = diagnostics.filter((d) => d.file !== name);
+    renderProblems();
+  }
   if (project.active === name) {
     project.active = project.openTabs[0] || project.files[0].name;
     if (!project.openTabs.includes(project.active)) project.openTabs.push(project.active);
@@ -349,14 +358,32 @@ async function importFiles(fileList) {
   if (last) { openFile(last); toast(`${t("imported")} ${last}`); }
 }
 function openExample(example) {
-  const existing = fileByName(example.file);
-  if (existing && existing.content === example.code) {
-    openFile(example.file);
+  if (Array.isArray(example.files) && example.files.length) {
+    // Multi-file project example: add every file (reusing identical
+    // ones already in the project), then open the entry file.
+    let entryName = null;
+    for (const file of example.files) {
+      const existing = fileByName(file.name);
+      if (existing && existing.content === file.content) {
+        if (file.name === example.file) entryName = file.name;
+        continue;
+      }
+      const name = uniqueName(file.name);
+      project.files.push({ name, content: file.content });
+      if (file.name === example.file) entryName = name;
+    }
+    openFile(entryName || example.file);
+    toast(`${t("exampleOpened")} ${entryName || example.file} (+${example.files.length - 1})`);
   } else {
-    const name = uniqueName(example.file);
-    project.files.push({ name, content: example.code });
-    openFile(name);
-    toast(`${t("exampleOpened")} ${name}`);
+    const existing = fileByName(example.file);
+    if (existing && existing.content === example.code) {
+      openFile(example.file);
+    } else {
+      const name = uniqueName(example.file);
+      project.files.push({ name, content: example.code });
+      openFile(name);
+      toast(`${t("exampleOpened")} ${name}`);
+    }
   }
   els["examples-modal"].classList.add("hidden");
   switchSideView("explorer");
@@ -406,7 +433,7 @@ function exampleCardHTML(ex) {
       <h3>${esc(ex.title[lang] || ex.title.en)}</h3>
       <p>${esc(ex.desc[lang] || ex.desc.en)}</p>
       ${ex.preview ? `<span class="ex-badge">${esc(t("previewBadge"))}</span>` : ""}
-      <span class="ex-file">${esc(ex.file)}</span>
+      <span class="ex-file">${esc(ex.file)}${Array.isArray(ex.files) && ex.files.length > 1 ? ` +${ex.files.length - 1}` : ""}</span>
     </button>`;
 }
 function renderExamples() {
@@ -475,12 +502,13 @@ function renderProblems() {
     <button class="problem-row" data-diag="${i}">
       <span class="p-code">${esc(d.code || "error")}</span>
       <span class="p-msg">${esc(d.message || "")}</span>
-      <span class="p-loc">${esc(diagFile || "")}:${d.line || 1}:${d.column || 1}</span>
+      <span class="p-loc">${esc(d.file || diagFile || "")}:${d.line || 1}:${d.column || 1}</span>
     </button>`).join("");
   els["panel-problems"].querySelectorAll("[data-diag]").forEach((row) => {
     row.addEventListener("click", () => {
       const d = diagnostics[Number(row.dataset.diag)];
-      if (diagFile && fileByName(diagFile) && diagFile !== project.active) openFile(diagFile, false);
+      const file = d.file || diagFile;
+      if (file && fileByName(file) && file !== project.active) openFile(file, false);
       editorApi && editorApi.reveal(d.line || 1, d.column || 1);
     });
   });
@@ -785,11 +813,12 @@ function createMonacoEditor(monaco) {
 }
 function applyMarkers(monaco, models) {
   for (const [name, model] of models) {
-    if (name !== diagFile || !diagnostics.length) {
+    const own = diagnostics.filter((d) => (d.file || diagFile) === name);
+    if (!own.length) {
       monaco.editor.setModelMarkers(model, "nexa", []);
       continue;
     }
-    monaco.editor.setModelMarkers(model, "nexa", diagnostics.map((d) => ({
+    monaco.editor.setModelMarkers(model, "nexa", own.map((d) => ({
       severity: d.severity === "warning" ? monaco.MarkerSeverity.Warning : monaco.MarkerSeverity.Error,
       message: `${d.code || "error"}: ${d.message || ""}`,
       startLineNumber: Math.max(1, d.line || 1),
@@ -914,7 +943,7 @@ async function loadCompiler() {
     nexa = await mod.loadNexa("./wasm/nexa.wasm");
     if (!nexa || typeof nexa.run !== "function") throw new Error("loadNexa did not return { run }");
     setWasmState("ready");
-    logLine("compiler loaded: <b>wasm/nexa.wasm</b>");
+    logLine(`compiler loaded: <b>wasm/nexa.wasm</b>${typeof nexa.runProject === "function" ? " (multi-file projects)" : " (single-file)"}`);
   } catch (err) {
     nexa = null;
     setWasmState("error", err && err.message ? err.message : String(err));
@@ -923,13 +952,16 @@ async function loadCompiler() {
 }
 
 /* ------------------------------------------------------------------- run */
-// The current WASM ABI (wasm/nexa.js) is single-source: run(source) /
-// check(source), no project/file map and no formatter. Multi-file
-// sibling imports therefore cannot resolve in the browser yet. We
-// detect them and say so plainly (Arabic + English) instead of
-// letting a bare NX0801 be the only explanation. If a future engine
-// glue exposes runProject(files, entryName) / format(source), the
-// guarded paths below pick them up with no other change.
+// Run/check send the WHOLE project to the engine
+// (runProject(files, entryName) / checkProject), so sibling-module
+// imports resolve in the browser and diagnostics come back
+// attributed to their file. If an older engine glue without
+// runProject is loaded, we fall back to single-source run(source)
+// and say so plainly (Arabic + English) when the entry imports
+// sibling files, instead of letting a bare NX0801 be the only
+// explanation. There is still no formatter in the WASM ABI and no
+// debugger (the VM exposes no stepping API), so fmt points at the
+// nexac CLI honestly.
 function detectProjectImports(content) {
   // Strip comments and string literals so mentions inside them do
   // not count as imports.
@@ -1005,7 +1037,7 @@ async function runProgram(requestedName) {
   const started = performance.now();
   let result;
   try {
-    result = canRunProject && imports.length
+    result = canRunProject
       ? await nexa.runProject(project.files.map((f) => ({ name: f.name, content: f.content })), target.name)
       : await nexa.run(target.content);
   } catch (err) {
@@ -1020,7 +1052,7 @@ async function runProgram(requestedName) {
     out.innerHTML += `<div class="diag-line">${esc(result.stderr.replace(/\n$/, ""))}</div>`;
   }
   for (const d of diagnostics) {
-    out.innerHTML += `<div class="diag-line">${esc(target.name)}:${d.line || 1}:${d.column || 1} ${esc(d.code || "error")}: ${esc(d.message || "")}</div>`;
+    out.innerHTML += `<div class="diag-line">${esc(d.file || target.name)}:${d.line || 1}:${d.column || 1} ${esc(d.code || "error")}: ${esc(d.message || "")}</div>`;
   }
   const code = typeof result.exitCode === "number" ? result.exitCode : (diagnostics.length ? 1 : 0);
   const okCls = code === 0 && !diagnostics.length ? "ok" : "bad";
@@ -1048,14 +1080,16 @@ async function checkProgram(requestedName) {
   if (!target) { termPrint(`${esc(t("termNoFile"))} ${esc(requestedName || "")}`, "term-err"); return; }
   persistProject();
   const imports = detectProjectImports(target.content);
-  if (imports.length && typeof nexa.runProject !== "function") {
+  if (imports.length && typeof nexa.checkProject !== "function") {
     termPrint(multiFileNoticeHTML(imports, target.name));
   }
   let result;
   try {
-    result = typeof nexa.check === "function"
-      ? await nexa.check(target.content)
-      : await nexa.run(target.content);
+    result = typeof nexa.checkProject === "function"
+      ? await nexa.checkProject(project.files.map((f) => ({ name: f.name, content: f.content })), target.name)
+      : typeof nexa.check === "function"
+        ? await nexa.check(target.content)
+        : await nexa.run(target.content);
   } catch (err) {
     termPrint(esc(String(err && err.message || err)), "term-err");
     return;
@@ -1069,7 +1103,7 @@ async function checkProgram(requestedName) {
   } else {
     termPrint(`${esc(target.name)}: ${esc(t("checkFailed"))} ${diagnostics.length} ${esc(t("diagnostics"))}`, "term-err");
     for (const d of diagnostics) {
-      termPrint(`${esc(target.name)}:${d.line || 1}:${d.column || 1} ${esc(d.code || "error")}: ${esc(d.message || "")}`, "term-err");
+      termPrint(`${esc(d.file || target.name)}:${d.line || 1}:${d.column || 1} ${esc(d.code || "error")}: ${esc(d.message || "")}`, "term-err");
     }
   }
   logLine(`checked <b>${esc(target.name)}</b> → ${diagnostics.length} diagnostic(s)`);
@@ -1108,24 +1142,30 @@ let termHistoryIdx = -1;
 function termHelp() {
   const rows = lang === "ar" ? [
     ["help", "عرض هاي القائمة"],
-    ["run [file]", "تشغيل الملف الحالي (أو ملف محدد)"],
-    ["check [file]", "فحص الترجمة بدون تشغيل"],
+    ["run [file]", "تشغيل المشروع كله (نقطة البداية: الملف الحالي أو محدد)"],
+    ["check [file]", "فحص ترجمة المشروع بدون تشغيل"],
     ["fmt [file]", "تنسيق الكود (إذا المحرك يدعمه)"],
     ["ls", "قائمة ملفات المشروع"],
     ["cat <file>", "عرض محتوى ملف"],
     ["open <file>", "فتح ملف بالمحرر"],
+    ["examples", "قائمة الأمثلة"],
+    ["history", "أوامر الطرفية السابقة"],
     ["version", "إصدار NEXA Studio والمحرك"],
     ["clear", "مسح الطرفية"],
+    ["Tab", "إكمال الأمر أو اسم الملف"],
   ] : [
     ["help", "show this list"],
-    ["run [file]", "run the active file (or a named file)"],
-    ["check [file]", "compile-check without running"],
+    ["run [file]", "run the whole project (entry: active or named file)"],
+    ["check [file]", "compile-check the project without running"],
     ["fmt [file]", "format code (if the engine supports it)"],
     ["ls", "list project files"],
     ["cat <file>", "print a file's content"],
     ["open <file>", "open a file in the editor"],
+    ["examples", "list the example gallery"],
+    ["history", "previous terminal commands"],
     ["version", "NEXA Studio + engine version"],
     ["clear", "clear the terminal"],
+    ["Tab", "complete a command or file name"],
   ];
   for (const [cmd, desc] of rows) {
     termPrint(`  <b>${esc(cmd.padEnd(14))}</b>${esc(desc)}`);
@@ -1191,14 +1231,51 @@ async function execTerminal(raw) {
     case "echo":
       termPrint(esc(args.join(" ")));
       break;
+    case "history":
+      termHistory.forEach((entry, index) => {
+        termPrint(`  ${index + 1}  ${esc(entry)}`);
+      });
+      break;
+    case "examples":
+      for (const ex of EXAMPLES) {
+        const files = Array.isArray(ex.files) && ex.files.length > 1
+          ? ` (+${ex.files.length - 1} files)` : "";
+        termPrint(`  <b>${esc(ex.id)}</b>  ${esc(ex.title[lang] || ex.title.en)} <span class="term-dim">${esc(ex.file)}${files}</span>`);
+      }
+      break;
     default:
       termPrint(`${esc(cmdRaw)}: ${esc(t("termUnknown"))}`, "term-err");
+  }
+}
+const TERM_COMMANDS = ["help", "run", "check", "fmt", "format", "ls", "cat",
+  "open", "echo", "examples", "history", "version", "clear"];
+function completeTerminal(input) {
+  const value = input.value;
+  const parts = value.split(/\s+/);
+  const word = parts[parts.length - 1] || "";
+  const candidates = (parts.length <= 1
+    ? TERM_COMMANDS
+    : project.files.map((f) => f.name)
+  ).filter((candidate) => candidate.startsWith(word));
+  if (!candidates.length) return;
+  let prefix = candidates[0];
+  for (const candidate of candidates.slice(1)) {
+    while (!candidate.startsWith(prefix)) prefix = prefix.slice(0, -1);
+  }
+  if (prefix.length > word.length) {
+    parts[parts.length - 1] = prefix;
+    input.value = parts.join(" ") + (candidates.length === 1 ? " " : "");
+  } else if (candidates.length > 1) {
+    termPrint(candidates.map((candidate) => esc(candidate)).join("  "), "term-dim");
   }
 }
 function bindTerminal() {
   const input = els["terminal-input"];
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
+    if (e.key === "Tab") {
+      e.preventDefault();
+      completeTerminal(input);
+    } else if (e.key === "Enter") {
       const value = input.value;
       input.value = "";
       execTerminal(value);

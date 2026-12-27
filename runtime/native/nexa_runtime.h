@@ -48,6 +48,9 @@ void *nexa_task_spawn(void *(*trampoline)(void *), void *args,
  * Returns a pointer to the result slot; the caller loads the
  * result, then calls nexa_task_await_finish with the handle. */
 void *nexa_task_await(void *task);
+/* Like nexa_task_await, but returns NULL on timeout after cancelling
+ * the task and releasing the handle (handle must not be reused). */
+void *nexa_task_await_timeout(void *task, int64_t timeout_ms);
 void nexa_task_await_finish(void *task);
 /* Drop a handle without awaiting (detach or join, drop result). */
 void nexa_task_release(void *task);
@@ -68,6 +71,10 @@ void nexa_panic(const char *message);
 void *nexa_channel_new(int64_t elem_size, int64_t capacity);
 int nexa_channel_send(void *channel, const void *value);
 int nexa_channel_recv(void *channel, void *out);
+/* Non-blocking / timed receive: 1 with a value in `out`, 0 when
+ * empty, closed-and-empty, or (timed) the timeout elapsed. */
+int nexa_channel_try_recv(void *channel, void *out);
+int nexa_channel_recv_timeout(void *channel, void *out, int64_t timeout_ms);
 void nexa_channel_close(void *channel);
 void *nexa_channel_clone(void *channel);
 /* Drop one reference; the last drops queued elements with

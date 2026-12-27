@@ -14,6 +14,19 @@ module concurrency;
 //   ch.close();
 //   let shared = ch.clone(); // same queue, explicitly shared
 //
+// Structured-concurrency timeouts (v0.5) return `Option` instead of
+// blocking forever:
+//
+//   ch.try_recv()          // Some(v) if queued, else None; never blocks
+//   ch.recv_timeout(100)   // Some(v), or None on timeout / closed-empty
+//   handle.await_timeout(100)
+//       // Some(result), or None on timeout. Consumes the handle
+//       // like `await`; on timeout the task is cancelled, so no
+//       // orphaned task is left running.
+//
+// There is no `async fn`: `task fn` + `spawn` is the async unit, and
+// the helpers below (task groups, two-channel select) compose it.
+//
 // `sleep_ms` lives in std::time. See the language specification,
 // section 10, for scheduling and cancellation semantics.
 
@@ -21,4 +34,112 @@ module concurrency;
 // checkpoint).
 pub fn yield_now() {
     __nexa_yield_now();
+}
+
+// ------------------------------------------------------------------
+// Task groups: structured concurrency over a set of spawned tasks.
+//
+//   var group = concurrency::group_new();
+//   concurrency::group_add(&mut group, spawn worker(1));
+//   concurrency::group_add(&mut group, spawn worker(2));
+//   let results = concurrency::group_join(group); // spawn order
+//
+// `group_join` consumes the group and awaits every task in spawn
+// order, returning the results in spawn order (a panicking task
+// surfaces at its join point, like `await`). `group_cancel_all`
+// requests cancellation of every unfinished task and returns how
+// many were newly cancelled; join afterwards to observe NX0703, or
+// drop the group to detach. Dropping a group without joining drops
+// the handles (tasks detach and run to completion or cancellation);
+// it does not cancel them — call `group_cancel_all` first for
+// structured cancellation.
+pub struct TaskGroup<T> {
+    handles: Vector<Task<T>>
+}
+
+pub fn group_new<T>() -> TaskGroup<T> {
+    var handles: Vector<Task<T>> = [];
+    return TaskGroup { handles: handles };
+}
+
+pub fn group_add<T>(group: &mut TaskGroup<T>, handle: Task<T>) {
+    __nexa_vec_push(&mut group.handles, handle);
+}
+
+pub fn group_len<T>(group: &TaskGroup<T>) -> i64 {
+    return __nexa_vec_len(&group.handles);
+}
+
+pub fn group_cancel_all<T>(group: &TaskGroup<T>) -> i64 {
+    var cancelled: i64 = 0;
+    var i: i64 = 0;
+    let count = __nexa_vec_len(&group.handles);
+    while i < count {
+        if group.handles[i].cancel() {
+            cancelled += 1;
+        }
+        i += 1;
+    }
+    return cancelled;
+}
+
+pub fn group_join<T>(group: TaskGroup<T>) -> Vector<T> {
+    var handles = group.handles;
+    var results: Vector<T> = [];
+    // Pop from the end (the only way to move a handle out), await
+    // in reverse spawn order, then reverse the results back into
+    // spawn order.
+    while __nexa_vec_len(&handles) > 0 {
+        let handle = __nexa_vec_pop(&mut handles);
+        __nexa_vec_push(&mut results, await handle);
+    }
+    var left: i64 = 0;
+    var right: i64 = __nexa_vec_len(&results) - 1;
+    while left < right {
+        __nexa_vec_swap(&mut results, left, right);
+        left += 1;
+        right -= 1;
+    }
+    return results;
+}
+
+// ------------------------------------------------------------------
+// Two-channel select with timeout.
+//
+//   match concurrency::select2(&a, &b, 1000) {
+//       concurrency::Select2::First(v) => ...,
+//       concurrency::Select2::Second(v) => ...,
+//       concurrency::Select2::Timeout => ...,
+//   }
+//
+// Implemented by polling `try_recv` on the first channel, then the
+// second, sleeping 1 ms between rounds. If both channels have a
+// value ready at the same poll, the first channel wins. The timeout
+// is approximate on the native target (real time) and exact on the
+// VM (virtual clock). A closed, empty channel simply never becomes
+// ready; select returns `Timeout` unless the other channel delivers.
+pub enum Select2<A, B> {
+    First(A),
+    Second(B),
+    Timeout
+}
+
+pub fn select2<A, B>(first: &Channel<A>, second: &Channel<B>, timeout_ms: i64) -> Select2<A, B> {
+    var waited: i64 = 0;
+    while true {
+        match first.try_recv() {
+            Some(value) => { return Select2::First(value); }
+            None => {}
+        }
+        match second.try_recv() {
+            Some(value) => { return Select2::Second(value); }
+            None => {}
+        }
+        if waited >= timeout_ms {
+            return Select2::Timeout;
+        }
+        __nexa_sleep_ms(1);
+        waited += 1;
+    }
+    return Select2::Timeout;
 }

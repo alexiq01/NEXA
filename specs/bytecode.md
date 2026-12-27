@@ -1,9 +1,10 @@
-# NEXA Bytecode Format and VM Semantics (v4)
+# NEXA Bytecode Format and VM Semantics (v5)
 
 Status: implemented in Milestone 7, extended in Milestone 8 (format v2:
 tasks, channels, resource contract), Milestone 9 Stage 1 (format
-v3: intrinsics, vector aggregates) and v0.4 (format v4: closures,
-generic vector operations) in `backend/bytecode` =
+v3: intrinsics, vector aggregates), v0.4 (format v4: closures,
+generic vector operations) and v0.5 (format v5: structured-
+concurrency timeout instructions) in `backend/bytecode` =
 `nexa-bytecode`, `vm/engine` = `nexa-vm`, `runtime` = `nexa-runtime`. This document is the contract both crates and
 future tooling (`nexac`) build against.
 
@@ -14,7 +15,7 @@ All integers are little-endian. Strings are `u32` byte length + UTF-8.
 | Field | Encoding |
 |---|---|
 | Magic | `NXBC` (4 bytes) |
-| Version | `u16`, currently `4` |
+| Version | `u16`, currently `5` |
 | Flags | `u16`, currently `0` (reserved) |
 | Module name | string |
 | Constant pool | `u32` count, then entries (below) |
@@ -56,6 +57,7 @@ signedness and formatting match the source type exactly.
 | Runtime (v2) | `Spawn` (function index + argc; spawner yields), `Await`, `SleepMs` (virtual clock), `YieldNow`, `ChannelNew`, `ChannelBounded`, `ChannelSend`, `ChannelRecv`, `ChannelClose`, `ChannelClone`, `TaskCancel`, `TaskIsDone` |
 | Intrinsics (v3) | `Intrinsic(id u16, argc u8)` (opcode `0x2D`): reserved `__nexa_` standard-library intrinsics; `id` is the index into the registry in `compiler/semantic/src/intrinsics.rs` (append-only within a bytecode version). `MakeAggregate` also gains the vector aggregate kind. The VM implements strings, vectors, IO (host args/stdin, captured stderr), filesystem, math/time and blocking TCP (`std::net`) intrinsics. |
 | Closures/vectors (v4) | `MakeClosure { func u16, captures u16 }` (opcode `0x2E`): pop `captures` values, push a closure value for function-table entry `func` whose environment holds the captures; the lifted function takes the environment reference as its hidden first parameter, which `CallIndirect` prepends. `FnToClosure` (opcode `0x2F`): pop a plain function value, push it as a closure with no environment. `VectorOp(op u8, argc u8)` (opcode `0x30`): generic `Vector<T>` operation (`0` len, `1` push, `2` pop, `3` set, `4` swap) over the borrowed vector argument; the element type is erased. |
+| Timeouts (v5) | `ChannelTryRecv` (opcode `0x31`): pop channel reference, push `Option` value without blocking (`None` when empty or closed-and-empty). `ChannelRecvTimeout` (opcode `0x32`): pop timeout ms, pop channel reference, suspend until a value arrives or the deadline passes, push `Option` value (`None` on timeout/closed-and-empty, never `NX0705`). `TaskAwaitTimeout` (opcode `0x33`): pop timeout ms, pop owned task handle, suspend until the task finishes or the deadline passes, push `Option` result; on timeout the task is cancelled and the handle consumed, panic/cancellation surface as `NX0702`/`NX0703`. Deadlines run on the VM virtual clock and advance it like sleepers, so a pending timeout is never a deadlock (`NX0704`). Old v4 files are rejected by the strict version check; recompile from source. |
 
 Short-circuit `&&`/`||`, `match`, `?`, `for` and compound assignment
 are already control flow in MIR, so they need no dedicated opcodes.

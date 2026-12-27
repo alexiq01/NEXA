@@ -410,6 +410,53 @@ fn main() -> i32 {
   عربية تختارها أول ما تفتح الموقع.
 
 
+## جديد بـ0.5.0: الـTraits
+
+الـtrait يعرّف سلوكاً مشتركاً، وكل نوع ينفّذه بـ`impl`، والدوال
+العامة تطلب الـtrait كقيد `T: Area`. الإرسال ثابت وقت الترجمة
+(بدون vtable، ولا يوجد `dyn Trait` بعد):
+
+```nexa
+module main;
+
+trait Area {
+    fn area(self: &Self) -> i64;
+}
+
+struct Square { side: i64 }
+
+impl Area for Square {
+    fn area(self: &Self) -> i64 { return self.side * self.side; }
+}
+
+fn show<T: Area>(shape: &T) -> i64 {
+    return shape.area();
+}
+
+fn main() -> i32 {
+    let s = Square { side: 7 };
+    print(show(&s));
+    return 0;
+}
+```
+
+يطبع `49` على الهدفين. القيود تجتمع بـ`+` مثل `T: Area + Named`.
+
+## جديد بـ0.5.0: أدوات وتزامن
+
+- تزامن منظّم: `ch.try_recv()` و`ch.recv_timeout(ms)` و
+  `handle.await_timeout(ms)` (يلغي المهمة عند انتهاء المهلة)،
+  ومجموعات مهام و`select2` بمكتبة `std::concurrency`. لا يوجد
+  `async fn` — استعمل `task fn` ويا `spawn`/`await`.
+- `nexac add <pkg>` — يضيف حزمة من فهرس NPMX محلي أو git،
+  ويا تثبيت checksum بالـlockfile. ما أكو registry مستضاف بعد.
+- `nexac debug` — مصحّح على الـVM: نقاط توقف و`step`/`next`
+  وفحص المتغيرات من التيرمنال.
+- NEXA Studio 0.5.0 — مشاريع متعددة الملفات تشتغل بالمتصفح،
+  والأخطاء تنسب للملف والسطر الصحيحين.
+- مساواة الـstructs والـenums والـvectors صارت تشتغل على الهدف
+  native مثل الـVM بالضبط، و`const String` انصلح ربطها.
+
 ## وين تكمل؟
 
 - المكتبة القياسية كاملة: [stdlib.md](stdlib.md)

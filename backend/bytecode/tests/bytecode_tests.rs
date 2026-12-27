@@ -108,6 +108,10 @@ fn instruction_encode_decode_roundtrip() {
         Instruction::FnToClosure,
         Instruction::VectorOp(VecOp::Push, 2),
         Instruction::VectorOp(VecOp::Swap, 3),
+        // Format v5 structured-concurrency timeouts.
+        Instruction::ChannelTryRecv,
+        Instruction::ChannelRecvTimeout,
+        Instruction::TaskAwaitTimeout,
     ];
     let code = encode_all(&instructions);
     let mut offset = 0;
@@ -316,7 +320,7 @@ fn closure_and_vector_instructions_verify() {
     verify(&module).expect("verify closure module");
     let text = module.disassemble();
     assert!(text.contains("MakeClosure"), "{text}");
-    assert!(text.contains("bytecode v4"), "{text}");
+    assert!(text.contains("bytecode v5"), "{text}");
 
     // Verifier rejects a closure naming a missing function and a
     // vector operation with the wrong argument count.

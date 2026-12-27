@@ -2,7 +2,9 @@
 //! (Milestones 7–9; format v2 adds task/channel instructions, a
 //! per-function `is_task` flag and the module resource contract;
 //! format v3 adds the `Intrinsic` instruction backing the standard
-//! library and a `Vector` aggregate kind).
+//! library and a `Vector` aggregate kind; format v4 adds closures;
+//! format v5 adds the structured-concurrency timeout instructions
+//! `ChannelTryRecv`, `ChannelRecvTimeout` and `TaskAwaitTimeout`).
 //!
 //! Layout choice: the format and the MIR-to-bytecode compiler live in
 //! `backend/bytecode` (next to `backend/llvm`, the other backend), and
@@ -30,7 +32,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 pub const MAGIC: &[u8; 4] = b"NXBC";
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 
 /// Operand type tag carried by arithmetic/print/cast instructions so the
 /// VM applies the exact width, signedness and formatting of the source
@@ -432,6 +434,21 @@ pub enum Instruction {
     /// Generic `Vector<T>` operation; pops `argc` values (borrowed
     /// vector first), pushes the result (unit for push/set/swap).
     VectorOp(VecOp, u8),
+    /// Pop channel reference, push `Option` value without blocking:
+    /// `Some(v)` if a value was queued, `None` if empty (including
+    /// closed-and-empty). Format v5.
+    ChannelTryRecv,
+    /// Pop timeout ms, pop channel reference, suspend until a value
+    /// is available or the timeout elapses, push `Option` value
+    /// (`None` on timeout or closed-and-empty; never `NX0705`).
+    /// Format v5.
+    ChannelRecvTimeout,
+    /// Pop timeout ms, pop owned task handle, suspend until the
+    /// task finishes or the timeout elapses, push `Option` result.
+    /// On timeout the task is cancelled and the handle consumed.
+    /// Panic/cancellation surface as `NX0702`/`NX0703`, like `Await`.
+    /// Format v5.
+    TaskAwaitTimeout,
 }
 
 impl Instruction {
@@ -471,12 +488,15 @@ impl Instruction {
             | Self::ChannelClone
             | Self::TaskCancel
             | Self::TaskIsDone
+            | Self::ChannelTryRecv
             | Self::FnToClosure => (1, 1),
             Self::IndexRef
             | Self::IndexValue
             | Self::IterElement
             | Self::Binary(..)
-            | Self::ChannelSend => (2, 1),
+            | Self::ChannelSend
+            | Self::ChannelRecvTimeout
+            | Self::TaskAwaitTimeout => (2, 1),
             Self::StoreRef => (2, 0),
             Self::Jump(_) | Self::Trap => (0, 0),
             Self::Call(_, argc)
@@ -600,6 +620,9 @@ impl Instruction {
                 out.push(op.encode());
                 out.push(argc);
             }
+            Self::ChannelTryRecv => out.push(0x31),
+            Self::ChannelRecvTimeout => out.push(0x32),
+            Self::TaskAwaitTimeout => out.push(0x33),
         }
     }
 
@@ -684,6 +707,9 @@ impl Instruction {
                     .ok_or_else(|| bad(offset, "invalid vector operation"))?,
                 reader.u8()?,
             ),
+            0x31 => Self::ChannelTryRecv,
+            0x32 => Self::ChannelRecvTimeout,
+            0x33 => Self::TaskAwaitTimeout,
             other => return Err(bad(offset, &format!("unknown opcode 0x{other:02X}"))),
         };
         Ok((instr, reader.pos - offset))

@@ -29,18 +29,32 @@
 //! - **`[link] libs`** native libraries from the root project and
 //!   every dependency, collected for the native linker.
 //!
-//! What does not exist yet, and says so instead of faking it:
-//! registry dependencies (`foo = "^1.2"` with no `path`) fail with
-//! `NX0905`; there are no workspaces, no git dependencies, no
-//! dev-dependencies and no version solver (path dependencies pin
-//! exactly one version per name by construction).
+//! - **Git dependencies**: `mathlib = { git = "…", rev = "v1.2.0",
+//!   version = "^1.2", checksum = "sha256:…" }`, cloned with the
+//!   system `git` into the NPMX cache (see [`registry`]).
+//! - **Registry dependencies** (`mathlib = "^1.2"`) resolved
+//!   through a *local index file* (`[registry] index`, `NEXA_INDEX`
+//!   or `nexac add --index`) listing each package version's git
+//!   repository and checksum. There is no hosted registry; the
+//!   index is a file you control, and `nexac add` pins the chosen
+//!   package into `nexa.toml` as a git dependency with exact commit
+//!   and checksum.
+//!
+//! What does not exist yet, and says so instead of faking it: a
+//! hosted registry or network-fetched index (`NX0909`), workspaces,
+//! dev-dependencies and a general version solver (one version per
+//! package name per project, by construction; the index picks the
+//! highest version matching one constraint).
 //!
 //! Diagnostics use the `NX09xx` range: `NX0901` dependency not
 //! found, `NX0902` invalid manifest, `NX0903` version conflict or
 //! unsatisfied constraint, `NX0904` dependency cycle, `NX0905`
-//! registry dependency unsupported, `NX0906` lockfile out of date /
-//! integrity mismatch, `NX0907` invalid version or constraint,
-//! `NX0908` invalid lockfile.
+//! registry dependency with no index / not in the index, `NX0906`
+//! lockfile out of date / integrity mismatch, `NX0907` invalid
+//! version or constraint, `NX0908` invalid lockfile, `NX0909`
+//! invalid/unreadable registry index, `NX0910` git clone/checkout
+//! failure, `NX0911` checksum mismatch against an index/manifest
+//! pin.
 //!
 //! Zero external dependencies, like the rest of the workspace:
 //! the TOML-subset parser, semver and SHA-256 are implemented here.
@@ -49,6 +63,7 @@
 
 pub mod lock;
 pub mod manifest;
+pub mod registry;
 pub mod semver;
 pub mod sha256;
 
@@ -58,6 +73,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub use lock::{ensure_lock, update_lock, LockOutcome, LockedPackage, Lockfile};
 pub use manifest::{Dependency, Manifest};
+pub use registry::{Index, IndexEntry, ResolveOptions};
 pub use semver::{Constraint, Version};
 
 /// A package-manager failure with a stable `NX09xx` code.
@@ -105,8 +121,13 @@ pub struct ResolvedPackage {
     /// fallback layout) — the driver module-root directory.
     pub src_dir: PathBuf,
     /// Package directory relative to the root project,
-    /// `/`-separated (as recorded in `nexa.lock`).
+    /// `/`-separated (as recorded in `nexa.lock`). For git and
+    /// registry dependencies this is `git+<url>#<commit>` instead,
+    /// pinning the exact commit that was resolved.
     pub source: String,
+    /// Git origin for git/registry dependencies, `None` for path
+    /// dependencies.
+    pub git: Option<GitSource>,
     /// Names of this package's own dependencies, in manifest order.
     pub dependencies: Vec<String>,
     /// `[link] libs` declared by this package.
@@ -116,6 +137,14 @@ pub struct ResolvedPackage {
     /// Every requirement that pulled this package in:
     /// `(requiring package, constraint as written)`.
     pub requirements: Vec<(String, String)>,
+}
+
+/// Where a git/registry dependency was cloned from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitSource {
+    pub url: String,
+    /// Exact commit checked out in the cache.
+    pub commit: String,
 }
 
 /// The result of resolving a project's dependencies.
@@ -206,8 +235,20 @@ impl Resolution {
 /// missing dependencies, version conflicts, cycles, registry
 /// dependencies and invalid versions/constraints.
 pub fn resolve_project(root_dir: &Path) -> Result<Resolution, PackageError> {
+    resolve_with_options(root_dir, &ResolveOptions::default())
+}
+
+/// Like [`resolve_project`], with explicit cache/index options
+/// (tests and `nexac add --index` use this).
+///
+/// # Errors
+/// See [`resolve_project`].
+pub fn resolve_with_options(
+    root_dir: &Path,
+    options: &ResolveOptions,
+) -> Result<Resolution, PackageError> {
     let manifest = load_root_manifest(root_dir)?;
-    resolve_with_manifest(root_dir, &manifest)
+    resolve_with_manifest_options(root_dir, &manifest, options)
 }
 
 /// Load the root project's manifest, with `NX09xx` errors.
@@ -238,6 +279,18 @@ pub fn resolve_with_manifest(
     root_dir: &Path,
     root_manifest: &Manifest,
 ) -> Result<Resolution, PackageError> {
+    resolve_with_manifest_options(root_dir, root_manifest, &ResolveOptions::default())
+}
+
+/// Like [`resolve_with_manifest`], with explicit cache/index options.
+///
+/// # Errors
+/// See [`resolve_project`].
+pub fn resolve_with_manifest_options(
+    root_dir: &Path,
+    root_manifest: &Manifest,
+    options: &ResolveOptions,
+) -> Result<Resolution, PackageError> {
     let root_dir = canonical(root_dir)?;
     let fallback = root_dir
         .file_name()
@@ -261,6 +314,10 @@ pub fn resolve_with_manifest(
         root_name: root_name.clone(),
         packages: HashMap::new(),
         warnings: Vec::new(),
+        options: options.clone(),
+        manifest_index: root_manifest.registry_index.clone(),
+        index: None,
+        index_tried: false,
     };
     if let Some(warning) = manifest::edition_warning(root_manifest) {
         resolver.warnings.push(warning);
@@ -317,6 +374,23 @@ struct Resolver {
     root_name: String,
     packages: HashMap<String, ResolvedPackage>,
     warnings: Vec<String>,
+    options: ResolveOptions,
+    manifest_index: Option<String>,
+    index: Option<Index>,
+    index_tried: bool,
+}
+
+/// Where one dependency entry points, before its manifest is read.
+struct Located {
+    dir: PathBuf,
+    /// Lockfile `source` override (`git+<url>#<commit>`); `None`
+    /// means the relative path from the root project.
+    source: Option<String>,
+    git: Option<GitSource>,
+    /// Checksum pin from the manifest or index entry, if any.
+    expected_checksum: Option<String>,
+    /// Version the index entry claims, for registry dependencies.
+    expected_version: Option<Version>,
 }
 
 impl Resolver {
@@ -344,44 +418,8 @@ impl Resolver {
             })?),
             None => None,
         };
-        let Some(path) = &dependency.path else {
-            return Err(PackageError::new(
-                "NX0905",
-                format!(
-                    "dependency `{}` of `{requirer}` is a registry dependency ({}), \
-                     but registry dependencies are not available yet; use a path dependency: \
-                     {} = {{ path = \"../{}\", version = \"{}\" }}",
-                    dependency.name,
-                    dependency
-                        .version
-                        .as_deref()
-                        .map_or_else(|| "no version".to_owned(), |v| format!("version \"{v}\"")),
-                    dependency.name,
-                    dependency.name,
-                    dependency.version.as_deref().unwrap_or("*"),
-                ),
-            ));
-        };
-        if path.trim().is_empty() {
-            return Err(PackageError::new(
-                "NX0902",
-                format!(
-                    "dependency `{}` of `{requirer}` has an empty `path`",
-                    dependency.name
-                ),
-            ));
-        }
-        let dir = requirer_dir.join(path);
-        let dir = canonical(&dir).map_err(|_| {
-            PackageError::new(
-                "NX0901",
-                format!(
-                    "dependency `{}` of `{requirer}` not found at {} (path \"{path}\")",
-                    dependency.name,
-                    dir.display()
-                ),
-            )
-        })?;
+        let located = self.locate(dependency, requirer, requirer_dir, constraint.as_ref())?;
+        let dir = located.dir.clone();
         // A dependency with the root project's name: pointing back
         // at the root is a cycle; pointing elsewhere is a name
         // conflict (two packages, one module name).
@@ -413,11 +451,186 @@ impl Resolver {
                 format!("dependency cycle: {}", chain.join(" -> ")),
             ));
         }
-        if self.visit_repeat(dependency, requirer, &dir, constraint.as_ref())? {
+        if self.visit_repeat(dependency, requirer, &located, constraint.as_ref())? {
             return Ok(());
         }
 
-        self.visit_new(dependency, requirer, &dir, constraint.as_ref(), stack)
+        self.visit_new(dependency, requirer, &located, constraint.as_ref(), stack)
+    }
+
+    /// Find the package directory for one dependency entry:
+    /// a path on disk, a git checkout in the cache, or a registry
+    /// package selected from the local index and then cloned.
+    fn locate(
+        &mut self,
+        dependency: &Dependency,
+        requirer: &str,
+        requirer_dir: &Path,
+        constraint: Option<&Constraint>,
+    ) -> Result<Located, PackageError> {
+        if let Some(checksum) = &dependency.checksum {
+            if !registry::valid_checksum(checksum) {
+                return Err(PackageError::new(
+                    "NX0902",
+                    format!(
+                        "dependency `{}` of `{requirer}` has an invalid `checksum`                          (expected `sha256:` plus 64 lowercase hex digits)",
+                        dependency.name
+                    ),
+                ));
+            }
+        }
+        if let Some(path) = &dependency.path {
+            if path.trim().is_empty() {
+                return Err(PackageError::new(
+                    "NX0902",
+                    format!(
+                        "dependency `{}` of `{requirer}` has an empty `path`",
+                        dependency.name
+                    ),
+                ));
+            }
+            let dir = requirer_dir.join(path);
+            let dir = canonical(&dir).map_err(|_| {
+                PackageError::new(
+                    "NX0901",
+                    format!(
+                        "dependency `{}` of `{requirer}` not found at {} (path \"{path}\")",
+                        dependency.name,
+                        dir.display()
+                    ),
+                )
+            })?;
+            return Ok(Located {
+                dir,
+                source: None,
+                git: None,
+                expected_checksum: None,
+                expected_version: None,
+            });
+        }
+        if let Some(url) = &dependency.git {
+            let cache = registry::cache_dir(&self.root_dir, &self.options);
+            let clone_url = registry::resolve_local_git_url(url, requirer_dir);
+            let checkout = registry::ensure_git_checkout(
+                &dependency.name,
+                &clone_url,
+                dependency.rev.as_deref(),
+                &cache,
+            )?;
+            return Ok(Located {
+                dir: canonical(&checkout.dir)?,
+                source: Some(format!("git+{url}#{}", checkout.commit)),
+                git: Some(GitSource {
+                    url: url.clone(),
+                    commit: checkout.commit,
+                }),
+                expected_checksum: dependency.checksum.clone(),
+                expected_version: None,
+            });
+        }
+        // Registry dependency: version only, resolved via the index.
+        let (entry, index_dir) = self.select_from_index(dependency, requirer, constraint)?;
+        let expected_checksum = match &dependency.checksum {
+            Some(pin) if *pin != entry.checksum => {
+                return Err(PackageError::new(
+                    "NX0911",
+                    format!(
+                        "dependency `{}` of `{requirer}` pins checksum {pin} but the                          registry index entry for {} {} records {}; refusing to resolve",
+                        dependency.name, entry.name, entry.version, entry.checksum
+                    ),
+                ));
+            }
+            _ => Some(entry.checksum.clone()),
+        };
+        let cache = registry::cache_dir(&self.root_dir, &self.options);
+        let clone_url = registry::resolve_local_git_url(&entry.git, &index_dir);
+        let checkout = registry::ensure_git_checkout(
+            &dependency.name,
+            &clone_url,
+            entry.rev.as_deref(),
+            &cache,
+        )?;
+        Ok(Located {
+            dir: canonical(&checkout.dir)?,
+            source: Some(format!("git+{}#{}", entry.git, checkout.commit)),
+            git: Some(GitSource {
+                url: entry.git.clone(),
+                commit: checkout.commit,
+            }),
+            expected_checksum,
+            expected_version: Some(entry.version),
+        })
+    }
+
+    /// Load the registry index (once) and select the entry for a
+    /// registry dependency.
+    fn select_from_index(
+        &mut self,
+        dependency: &Dependency,
+        requirer: &str,
+        constraint: Option<&Constraint>,
+    ) -> Result<(IndexEntry, PathBuf), PackageError> {
+        if !self.index_tried {
+            self.index_tried = true;
+            if let Some(location) = registry::index_location(
+                &self.root_dir,
+                self.manifest_index.as_deref(),
+                &self.options,
+            ) {
+                self.index = Some(registry::load_index(&location, &self.root_dir)?);
+            }
+        }
+        let Some(index) = &self.index else {
+            return Err(PackageError::new(
+                "NX0905",
+                format!(
+                    "dependency `{}` of `{requirer}` is a registry dependency ({}), \
+                     but no registry index is configured; NPMX has no hosted registry — \
+                     point it at a local index file with [registry] index = \"nexa-index.toml\" \
+                     in nexa.toml (or the NEXA_INDEX environment variable), \
+                     or use a path or git dependency",
+                    dependency.name,
+                    dependency
+                        .version
+                        .as_deref()
+                        .map_or_else(|| "no version".to_owned(), |v| format!("version \"{v}\"")),
+                ),
+            ));
+        };
+        let index_dir = if index.dir.as_os_str().is_empty() {
+            self.root_dir.clone()
+        } else {
+            index.dir.clone()
+        };
+        index
+            .select(&dependency.name, constraint)
+            .cloned()
+            .map(|entry| (entry, index_dir))
+            .ok_or_else(|| {
+                let available = index.versions_of(&dependency.name);
+                let detail = if available.is_empty() {
+                    format!("`{}` is not listed in {}", dependency.name, index.source)
+                } else {
+                    format!(
+                        "no version of `{}` in {} matches \"{}\" (listed: {})",
+                        dependency.name,
+                        index.source,
+                        dependency.version.as_deref().unwrap_or("*"),
+                        available
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                PackageError::new(
+                    "NX0905",
+                    format!(
+                        "registry dependency `{}` of `{requirer}` cannot be resolved: {detail}",
+                        dependency.name
+                    ),
+                )
+            })
     }
 
     /// Diamond / repeat visit: `Ok(true)` when the package was
@@ -427,15 +640,16 @@ impl Resolver {
         &mut self,
         dependency: &Dependency,
         requirer: &str,
-        dir: &Path,
+        located: &Located,
         constraint: Option<&Constraint>,
     ) -> Result<bool, PackageError> {
+        let dir = &located.dir;
         // Already resolved: it must be the same package directory
         // and satisfy this requirement too.
         let Some(existing) = self.packages.get_mut(&dependency.name) else {
             return Ok(false);
         };
-        if existing.dir != dir {
+        if existing.dir != *dir {
             let mut requirements: Vec<String> = existing
                 .requirements
                 .iter()
@@ -461,6 +675,18 @@ impl Resolver {
             ));
         }
         check_constraint(&dependency.name, requirer, constraint, existing.version)?;
+        if let Some(pin) = &located.expected_checksum {
+            if *pin != existing.checksum {
+                return Err(PackageError::new(
+                    "NX0911",
+                    format!(
+                        "checksum mismatch for dependency `{}` required by `{requirer}`: \
+                         pinned {pin} but the resolved sources hash to {}; refusing to use them",
+                        dependency.name, existing.checksum
+                    ),
+                ));
+            }
+        }
         existing.requirements.push((
             requirer.to_owned(),
             dependency.version.clone().unwrap_or_else(|| "*".to_owned()),
@@ -475,11 +701,11 @@ impl Resolver {
         &mut self,
         dependency: &Dependency,
         requirer: &str,
-        dir: &Path,
+        located: &Located,
         constraint: Option<&Constraint>,
         stack: &mut Vec<String>,
     ) -> Result<(), PackageError> {
-        let dir = dir.to_path_buf();
+        let dir = located.dir.clone();
         let manifest = load_dependency_manifest(&dependency.name, requirer, &dir)?;
         let declared_name = manifest.name.clone().ok_or_else(|| {
             PackageError::new(
@@ -522,6 +748,7 @@ impl Resolver {
             )
         })?;
         check_constraint(&dependency.name, requirer, constraint, version)?;
+        verify_expected_version(dependency, located, version)?;
         let src_dir = package_src_dir(&dependency.name, &dir)?;
         validate_link_libs(&manifest.link_libs, &dependency.name)?;
         if let Some(warning) = manifest::edition_warning(&manifest) {
@@ -532,6 +759,7 @@ impl Resolver {
             ));
         }
         let checksum = lock::package_checksum(&dir)?;
+        verify_expected_checksum(dependency, requirer, located, &checksum)?;
         let dependencies: Vec<String> = manifest
             .dependencies
             .iter()
@@ -545,7 +773,11 @@ impl Resolver {
                 version,
                 dir: dir.clone(),
                 src_dir,
-                source: relative_source(&self.root_dir, &dir),
+                source: located
+                    .source
+                    .clone()
+                    .unwrap_or_else(|| relative_source(&self.root_dir, &dir)),
+                git: located.git.clone(),
                 dependencies,
                 link_libs: manifest.link_libs.clone(),
                 checksum,
@@ -563,6 +795,54 @@ impl Resolver {
         stack.pop();
         result
     }
+}
+
+/// Registry dependencies: the checked-out package must declare the
+/// version the index entry claims.
+fn verify_expected_version(
+    dependency: &Dependency,
+    located: &Located,
+    version: Version,
+) -> Result<(), PackageError> {
+    if let Some(expected) = located.expected_version {
+        if expected != version {
+            return Err(PackageError::new(
+                "NX0909",
+                format!(
+                    "registry index lists `{}` {expected} but the checked-out \
+                     package declares version {version}; the index entry is stale \
+                     or points at the wrong revision",
+                    dependency.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Git/registry dependencies: the checked-out sources must hash to
+/// the checksum pinned in the manifest or index entry.
+fn verify_expected_checksum(
+    dependency: &Dependency,
+    requirer: &str,
+    located: &Located,
+    checksum: &str,
+) -> Result<(), PackageError> {
+    if let Some(pin) = &located.expected_checksum {
+        if pin != checksum {
+            return Err(PackageError::new(
+                "NX0911",
+                format!(
+                    "checksum mismatch for dependency `{}` required by `{requirer}`: \
+                     pinned {pin} but the checked-out sources hash to {checksum}; \
+                     refusing to use them (the repository or index entry may have \
+                     been tampered with, or the pin is stale)",
+                    dependency.name
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_constraint(

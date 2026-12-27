@@ -461,6 +461,23 @@ impl Parser {
         let start = self.current().span.start;
         let attributes = self.parse_attributes()?;
         let public = self.eat(&TokenKind::Pub);
+        // `async fn` is not part of the language: concurrency is
+        // `task fn` + `spawn`/`await` (plus `await_timeout` and
+        // channel timeouts). Say so instead of a bare parse error.
+        if matches!(self.kind(), TokenKind::Ident(name) if name == "async") {
+            let span = self.current().span;
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "NX0105",
+                    "`async fn` is not supported in NEXA".to_owned(),
+                    span,
+                )
+                .with_help(
+                    "declare a `task fn`, start it with `spawn`, and collect it with `await` or `handle.await_timeout(ms)`",
+                ),
+            );
+            return Err(());
+        }
         let kind = match self.kind() {
             TokenKind::Fn | TokenKind::Task => ItemKind::Fn(self.parse_fn_decl()?),
             TokenKind::Struct => ItemKind::Struct(self.parse_struct_decl()?),
@@ -977,6 +994,27 @@ impl Parser {
     }
 
     fn parse_named_type(&mut self) -> PResult<TypeKind> {
+        // `dyn Trait` trait objects are not supported: traits are
+        // static bounds (`fn show<T: Area>(x: &T)`), dispatched by
+        // monomorphization with no vtable. Diagnose the intent
+        // instead of failing on the trait name that follows.
+        if matches!(self.kind(), TokenKind::Ident(name) if name == "dyn") {
+            let span = self.current().span;
+            self.advance();
+            // Consume the trait path so recovery stays in sync.
+            let _ = self.parse_path();
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "NX0104",
+                    "`dyn Trait` trait objects are not supported in NEXA".to_owned(),
+                    span,
+                )
+                .with_help(
+                    "use a generic trait bound instead, e.g. `fn show<T: Area>(x: &T)`; dispatch is static",
+                ),
+            );
+            return Err(());
+        }
         let path = self.parse_path()?;
         if path.segments.len() == 1 && path.last() == "Unit" && !self.at(&TokenKind::Lt) {
             return Ok(TypeKind::Unit);

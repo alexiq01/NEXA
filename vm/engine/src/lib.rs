@@ -181,6 +181,67 @@ impl std::fmt::Display for VmError {
 
 impl std::error::Error for VmError {}
 
+/// Debugger hook types (additive; used by `nexac debug` in the CLI
+/// crate). The hook runs before every instruction when a module is
+/// executed through [`run_module_debug`]; ordinary runs through
+/// [`run_module`] pay nothing for it. The location is deliberately
+/// cheap to build (no allocation): locals and captured output are
+/// only materialized when the hook calls the inspector closure,
+/// which a debugger does when it actually pauses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DebugLocation {
+    /// Scheduler task index (0 is the main task).
+    pub task: usize,
+    /// Call-frame depth of the current task (1 = inside `main`).
+    pub depth: usize,
+    /// Index into `Module::functions` of the frame about to execute.
+    pub function_index: usize,
+    /// Source line of the next instruction, from the line table.
+    /// The line table carries no file identity, so in multi-module
+    /// programs lines are per-file numbers (see docs/debugger.md).
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+}
+
+/// One call frame in a [`DebugSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugFrame {
+    pub function_index: usize,
+    pub function: String,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    /// Local slot values, formatted for display, in slot order
+    /// (slot 0 is the return place; names live in MIR, not bytecode,
+    /// so callers map slots to names themselves).
+    pub locals: Vec<String>,
+}
+
+/// Full debugger view of the current task, built on demand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugSnapshot {
+    pub task: usize,
+    /// Frames of the current task, outermost first.
+    pub frames: Vec<DebugFrame>,
+    /// Program stdout captured so far.
+    pub stdout: String,
+    /// Program stderr captured so far.
+    pub stderr: String,
+}
+
+/// What the VM should do after a debug-hook call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebugAction {
+    Continue,
+    /// Stop execution now; `run_module_debug` returns a runtime
+    /// error with code `NX0605` ("execution aborted by debugger"),
+    /// carrying the output captured so far.
+    Abort,
+}
+
+/// Debugger hook: called before every instruction with the next
+/// location and an inspector that snapshots frames/locals/output.
+pub type DebugHook<'a> = dyn FnMut(&DebugLocation, &dyn Fn() -> DebugSnapshot) -> DebugAction + 'a;
+
 /// Compile a `.nx` source file to a bytecode module for the VM target.
 ///
 /// # Errors
@@ -217,6 +278,30 @@ pub fn compile_source_to_bytecode(file: &SourceFile) -> Result<Module, Vec<Diagn
 /// # Errors
 /// Verification diagnostics (`NX0603`) or a runtime error (`NX0604`).
 pub fn run_module(module: &Module, config: VmConfig) -> Result<RunOutput, VmError> {
+    run_module_inner(module, config, None)
+}
+
+/// Verify and run a bytecode module with a debugger hook invoked
+/// before every instruction (see [`DebugHook`]). Semantics are
+/// otherwise identical to [`run_module`], including the task
+/// scheduler: the hook observes whichever task is running.
+///
+/// # Errors
+/// Verification diagnostics (`NX0603`), a runtime error (`NX0604`),
+/// or `NX0605` when the hook returns [`DebugAction::Abort`].
+pub fn run_module_debug<'a>(
+    module: &'a Module,
+    config: VmConfig,
+    hook: &mut DebugHook<'a>,
+) -> Result<RunOutput, VmError> {
+    run_module_inner(module, config, Some(hook))
+}
+
+fn run_module_inner<'a>(
+    module: &'a Module,
+    config: VmConfig,
+    debug_hook: Option<&mut DebugHook<'a>>,
+) -> Result<RunOutput, VmError> {
     verify(module).map_err(VmError::Diagnostics)?;
     let entry = module.entry.ok_or_else(|| {
         VmError::Diagnostics(vec![Diagnostic::error(
@@ -246,6 +331,7 @@ pub fn run_module(module: &Module, config: VmConfig) -> Result<RunOutput, VmErro
         heap_bytes: 0,
         next_channel_id: 1,
         accounted_consts: HashSet::new(),
+        debug_hook,
     };
     let frame = vm
         .make_frame(entry as usize, Vec::new())
@@ -255,6 +341,7 @@ pub fn run_module(module: &Module, config: VmConfig) -> Result<RunOutput, VmErro
         state: TaskState::Ready,
         cancel_requested: false,
         resume_push: None,
+        pending_deadline: None,
         name: module.functions[entry as usize].name.clone(),
     });
     vm.ready.push_back(0);
@@ -551,6 +638,10 @@ enum BlockReason {
     Recv(u64),
     Send(u64),
     Sleep(u64),
+    /// `recv_timeout`: channel id and virtual-clock deadline (ms).
+    RecvTimeout(u64, u64),
+    /// `await_timeout`: task id and virtual-clock deadline (ms).
+    AwaitTimeout(usize, u64),
 }
 
 enum TaskState {
@@ -568,6 +659,10 @@ struct Task {
     /// Value pushed onto the operand stack when the task resumes
     /// (sleep/yield completion).
     resume_push: Option<Value>,
+    /// Deadline of the timeout instruction this task is blocked in
+    /// (`recv_timeout`/`await_timeout`), remembered across wakeups
+    /// so re-executing the instruction does not restart the clock.
+    pending_deadline: Option<u64>,
     name: String,
 }
 
@@ -578,7 +673,7 @@ enum SliceOutcome {
     MainDone(i32),
 }
 
-struct Vm<'a> {
+struct Vm<'a, 'h> {
     module: &'a Module,
     config: VmConfig,
     output: String,
@@ -597,15 +692,47 @@ struct Vm<'a> {
     heap_bytes: u64,
     next_channel_id: u64,
     accounted_consts: HashSet<u32>,
+    debug_hook: Option<&'h mut DebugHook<'a>>,
 }
 
-impl Vm<'_> {
+impl Vm<'_, '_> {
     fn frames(&self) -> &[Frame] {
         &self.tasks[self.current].frames
     }
 
     fn frames_mut(&mut self) -> &mut Vec<Frame> {
         &mut self.tasks[self.current].frames
+    }
+
+    /// Snapshot for the debugger hook (see [`DebugSnapshot`]).
+    fn debug_snapshot(&self) -> DebugSnapshot {
+        let frames = self
+            .frames()
+            .iter()
+            .map(|frame| {
+                let func = &self.module.functions[frame.function];
+                let (line, column) = func
+                    .line_at(u32::try_from(frame.pc).unwrap_or(u32::MAX))
+                    .map_or((None, None), |(l, c)| (Some(l), Some(c)));
+                DebugFrame {
+                    function_index: frame.function,
+                    function: func.name.clone(),
+                    line,
+                    column,
+                    locals: frame
+                        .locals
+                        .iter()
+                        .map(|local| format_value(&local.borrow(), 0))
+                        .collect(),
+                }
+            })
+            .collect();
+        DebugSnapshot {
+            task: self.current,
+            frames,
+            stdout: self.output.clone(),
+            stderr: self.stderr.clone(),
+        }
     }
 
     fn error(&self, message: impl Into<String>) -> RuntimeError {
@@ -688,6 +815,41 @@ impl Vm<'_> {
             .ok_or_else(|| self.error("operand stack underflow"))
     }
 
+    /// The top two operand-stack values as (second, top), without
+    /// popping: timeout instructions peek both operands so a blocked
+    /// task can re-execute unchanged when woken.
+    fn peek_pair(&self) -> Result<(Value, Value), RuntimeError> {
+        let frame = self
+            .frames()
+            .last()
+            .ok_or_else(|| self.error("no call frame"))?;
+        let top = frame
+            .stack
+            .last()
+            .cloned()
+            .ok_or_else(|| self.error("operand stack underflow"))?;
+        let second = frame
+            .stack
+            .get(frame.stack.len().wrapping_sub(2))
+            .cloned()
+            .ok_or_else(|| self.error("operand stack underflow"))?;
+        Ok((second, top))
+    }
+
+    /// Deadline for a timeout instruction: the remembered one when
+    /// re-executing after a wakeup, otherwise `now + ms` (stored so
+    /// later wakeups do not restart the timeout).
+    fn pending_deadline(&mut self, ms_value: &Value, what: &str) -> Result<u64, RuntimeError> {
+        if let Some(deadline) = self.tasks[self.current].pending_deadline {
+            return Ok(deadline);
+        }
+        let ms =
+            timeout_ms(ms_value).ok_or_else(|| self.error(format!("{what} expects an integer")))?;
+        let deadline = self.virtual_now_ms.saturating_add(ms);
+        self.tasks[self.current].pending_deadline = Some(deadline);
+        Ok(deadline)
+    }
+
     fn push(&mut self, value: Value) {
         if let Some(frame) = self.frames_mut().last_mut() {
             frame.stack.push(value);
@@ -744,7 +906,10 @@ impl Vm<'_> {
     fn finish_task(&mut self, index: usize, state: TaskState) {
         self.tasks[index].state = state;
         self.tasks[index].frames.clear();
-        self.wake_where(|reason| reason == BlockReason::Await(index));
+        self.wake_where(|reason| {
+            reason == BlockReason::Await(index)
+                || matches!(reason, BlockReason::AwaitTimeout(id, _) if id == index)
+        });
     }
 
     /// Scheduler loop: FIFO ready queue, cooperative suspension at
@@ -758,7 +923,11 @@ impl Vm<'_> {
                     .tasks
                     .iter()
                     .filter_map(|task| match task.state {
-                        TaskState::Blocked(BlockReason::Sleep(wake)) => Some(wake),
+                        TaskState::Blocked(
+                            BlockReason::Sleep(wake)
+                            | BlockReason::RecvTimeout(_, wake)
+                            | BlockReason::AwaitTimeout(_, wake),
+                        ) => Some(wake),
                         _ => None,
                     })
                     .min();
@@ -767,9 +936,15 @@ impl Vm<'_> {
                         self.virtual_now_ms = self.virtual_now_ms.max(wake);
                         self.check_timeout()?;
                         let now = self.virtual_now_ms;
-                        self.wake_where(
-                            |reason| matches!(reason, BlockReason::Sleep(at) if at <= now),
-                        );
+                        self.wake_where(|reason| {
+                            matches!(
+                                reason,
+                                BlockReason::Sleep(at)
+                                    | BlockReason::RecvTimeout(_, at)
+                                    | BlockReason::AwaitTimeout(_, at)
+                                    if at <= now
+                            )
+                        });
                     }
                 } else {
                     {
@@ -786,6 +961,12 @@ impl Vm<'_> {
                                         BlockReason::Recv(_) => "channel recv".to_owned(),
                                         BlockReason::Send(_) => "channel send (full)".to_owned(),
                                         BlockReason::Sleep(_) => "sleep".to_owned(),
+                                        BlockReason::RecvTimeout(..) => {
+                                            "channel recv_timeout".to_owned()
+                                        }
+                                        BlockReason::AwaitTimeout(id, _) => {
+                                            format!("await_timeout of task {id}")
+                                        }
                                     }
                                 )),
                                 _ => None,
@@ -864,6 +1045,27 @@ impl Vm<'_> {
                     .ok_or_else(|| self.error("no call frame"))?;
                 (frame.function, frame.pc)
             };
+            if self.debug_hook.is_some() {
+                let (line, column) = self.module.functions[function_index]
+                    .line_at(u32::try_from(pc).unwrap_or(u32::MAX))
+                    .map_or((None, None), |(l, c)| (Some(l), Some(c)));
+                let location = DebugLocation {
+                    task: self.current,
+                    depth: self.frames().len(),
+                    function_index,
+                    line,
+                    column,
+                };
+                // Take the hook out so the inspector can borrow the
+                // VM immutably while the hook runs.
+                if let Some(hook) = self.debug_hook.take() {
+                    let action = hook(&location, &|| self.debug_snapshot());
+                    self.debug_hook = Some(hook);
+                    if action == DebugAction::Abort {
+                        return Err(self.error_code("NX0605", "execution aborted by debugger"));
+                    }
+                }
+            }
             let code = &self.module.functions[function_index].code;
             let (instr, len) = Instruction::decode(code, pc)
                 .map_err(|diag| self.error(format!("invalid instruction: {}", diag.message)))?;
@@ -1117,6 +1319,7 @@ impl Vm<'_> {
                         state: TaskState::Ready,
                         cancel_requested: false,
                         resume_push: None,
+                        pending_deadline: None,
                         name,
                     });
                     self.ready.push_back(id);
@@ -1243,7 +1446,10 @@ impl Vm<'_> {
                         self.pop()?;
                         channel.borrow_mut().queue.push_back(value);
                         self.push(Value::Bool(true));
-                        self.wake_where(|reason| reason == BlockReason::Recv(channel_id));
+                        self.wake_where(|reason| {
+                            reason == BlockReason::Recv(channel_id)
+                                || matches!(reason, BlockReason::RecvTimeout(id, _) if id == channel_id)
+                        });
                     }
                 }
                 Instruction::ChannelRecv => {
@@ -1286,6 +1492,7 @@ impl Vm<'_> {
                     self.wake_where(|reason| {
                         reason == BlockReason::Recv(channel_id)
                             || reason == BlockReason::Send(channel_id)
+                            || matches!(reason, BlockReason::RecvTimeout(id, _) if id == channel_id)
                     });
                 }
                 Instruction::ChannelClone => {
@@ -1319,6 +1526,105 @@ impl Vm<'_> {
                         TaskState::Done(_) | TaskState::Panicked(_) | TaskState::Cancelled
                     );
                     self.push(Value::Bool(done));
+                }
+                Instruction::ChannelTryRecv => {
+                    let channel_value = self.pop()?;
+                    let channel = self.channel_of(&channel_value)?;
+                    let (channel_id, next) = {
+                        let mut state = channel.borrow_mut();
+                        (state.id, state.queue.pop_front())
+                    };
+                    match next {
+                        Some(value) => {
+                            self.push(make_some(value));
+                            self.wake_where(|reason| reason == BlockReason::Send(channel_id));
+                        }
+                        None => self.push(make_none()),
+                    }
+                }
+                Instruction::ChannelRecvTimeout => {
+                    // Stack: [..., channel_ref, timeout_ms]; peek
+                    // both so a blocked recv re-executes unchanged.
+                    // The deadline is remembered on the task so
+                    // wakeups do not restart the timeout.
+                    let (channel_value, ms_value) = self.peek_pair()?;
+                    let channel = self.channel_of(&channel_value)?;
+                    let deadline = self.pending_deadline(&ms_value, "recv_timeout")?;
+                    let (channel_id, closed, next) = {
+                        let mut state = channel.borrow_mut();
+                        (state.id, state.closed, state.queue.pop_front())
+                    };
+                    if let Some(value) = next {
+                        self.tasks[self.current].pending_deadline = None;
+                        self.pop()?;
+                        self.pop()?;
+                        self.push(make_some(value));
+                        self.wake_where(|reason| reason == BlockReason::Send(channel_id));
+                    } else if closed || self.virtual_now_ms >= deadline {
+                        self.tasks[self.current].pending_deadline = None;
+                        self.pop()?;
+                        self.pop()?;
+                        self.push(make_none());
+                    } else {
+                        if let Some(frame) = self.frames_mut().last_mut() {
+                            frame.pc = pc;
+                        }
+                        self.tasks[self.current].state =
+                            TaskState::Blocked(BlockReason::RecvTimeout(channel_id, deadline));
+                        return Ok(SliceOutcome::Suspended);
+                    }
+                }
+                Instruction::TaskAwaitTimeout => {
+                    // Stack: [..., handle, timeout_ms]. On timeout
+                    // the task is cancelled and the handle consumed
+                    // (structured concurrency: no orphaned task).
+                    let (handle, ms_value) = self.peek_pair()?;
+                    let id = self.task_id_of(&handle)?;
+                    let deadline = self.pending_deadline(&ms_value, "await_timeout")?;
+                    match &self.tasks[id].state {
+                        TaskState::Done(value) => {
+                            let value = value.clone();
+                            self.tasks[self.current].pending_deadline = None;
+                            self.pop()?;
+                            self.pop()?;
+                            self.push(make_some(value));
+                        }
+                        TaskState::Panicked(err) => {
+                            let (code, message) = (err.code, err.message.clone());
+                            let name = self.tasks[id].name.clone();
+                            return Err(self.error_code(
+                                "NX0702",
+                                format!("task {id} (`{name}`) panicked: [{code}] {message}"),
+                            ));
+                        }
+                        TaskState::Cancelled => {
+                            let name = self.tasks[id].name.clone();
+                            return Err(self.error_code(
+                                "NX0703",
+                                format!("task {id} (`{name}`) was cancelled"),
+                            ));
+                        }
+                        TaskState::Ready | TaskState::Blocked(_) => {
+                            if self.virtual_now_ms >= deadline {
+                                self.tasks[self.current].pending_deadline = None;
+                                self.tasks[id].cancel_requested = true;
+                                if matches!(self.tasks[id].state, TaskState::Blocked(_)) {
+                                    self.tasks[id].state = TaskState::Ready;
+                                    self.ready.push_back(id);
+                                }
+                                self.pop()?;
+                                self.pop()?;
+                                self.push(make_none());
+                            } else {
+                                if let Some(frame) = self.frames_mut().last_mut() {
+                                    frame.pc = pc;
+                                }
+                                self.tasks[self.current].state =
+                                    TaskState::Blocked(BlockReason::AwaitTimeout(id, deadline));
+                                return Ok(SliceOutcome::Suspended);
+                            }
+                        }
+                    }
                 }
                 Instruction::Intrinsic(id, arg_count) => {
                     let args = self.pop_args(arg_count)?;
@@ -1870,6 +2176,16 @@ fn make_variant(name: &str, variant: i32, fields: Vec<Value>) -> Value {
     })))
 }
 
+/// Timeout argument in milliseconds; negative values behave as
+/// zero, matching `sleep_ms`.
+fn timeout_ms(value: &Value) -> Option<u64> {
+    match value {
+        Value::Int(v) => Some(u64::try_from((*v).max(0)).unwrap_or(0)),
+        Value::UInt(v) => Some(u64::try_from(*v).unwrap_or(u64::MAX)),
+        _ => None,
+    }
+}
+
 fn make_some(value: Value) -> Value {
     make_variant("Option", 0, vec![value])
 }
@@ -1890,7 +2206,7 @@ fn make_string(value: &str) -> Value {
     Value::Str(Rc::from(value))
 }
 
-impl Vm<'_> {
+impl Vm<'_, '_> {
     fn intrinsic_str(&self, value: &Value) -> Result<String, RuntimeError> {
         match self.deref_value(value)? {
             Value::Str(text) => Ok(text.to_string()),

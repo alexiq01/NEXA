@@ -50,6 +50,13 @@ variant        = IDENT [ "(" type { "," type } ")" ]
                | IDENT "{" fields "}" ;
 
 trait_decl     = "trait" IDENT [ generics ] "{" { fn_signature } "}" ;
+                 (* generics on a trait parse but are NX0230; trait
+                    methods must take self: Self / &Self / &mut Self.
+                    A generic bound path may name a user trait
+                    (static dispatch) as well as Ord/Eq. There is
+                    no `dyn Trait` type and no `async fn`: both are
+                    diagnosed with pointers to trait bounds and
+                    task fn + spawn/await_timeout respectively. *)
 fn_signature   = "fn" IDENT "(" [ params ] ")" [ "->" type ] ";" ;
 impl_decl      = "impl" [ generics ] [ path "for" ] type "{" { fn_decl } "}" ;
 

@@ -76,7 +76,7 @@ ABI classification lands.
 
 ## Status
 
-NEXA **v0.4.0** (2026-12-27) is the current release; v0.1.0
+NEXA **v0.5.0** (2026-12-27) is the current release; v0.1.0
 (2026-12-26) was the first, with all ten milestones below
 implemented and tested, and v0.2.0 (2026-12-27) added native
 memory freeing, generics monomorphization and the Windows runtime
@@ -89,11 +89,11 @@ same error type), stored inclusive ranges that iterate correctly
 `std::http` client (HTTP/1.0, no TLS), and
 `strings::parse_float`/`bool_to_string`/`char_to_string`/
 `uint_to_string`. See `CHANGELOG.md` and
-[docs/release-notes-v0.3.0.md](docs/release-notes-v0.3.0.md). v0.4.0 adds closures with captures (`|x| x + 1`), generic `Vector<T>` with `T: Ord`/`T: Eq` bounds, `nexac lsp` + a VS Code extension (`editors/vscode/`), `std::crypto`/`std::base64`/`std::datetime`, and Studio 0.4.0 (terminal, find/replace, Arabic UI choice). See [docs/release-notes-v0.4.0.md](docs/release-notes-v0.4.0.md).
+[docs/release-notes-v0.3.0.md](docs/release-notes-v0.3.0.md). v0.4.0 adds closures with captures (`|x| x + 1`), generic `Vector<T>` with `T: Ord`/`T: Eq` bounds, `nexac lsp` + a VS Code extension (`editors/vscode/`), `std::crypto`/`std::base64`/`std::datetime`, and Studio 0.4.0 (terminal, find/replace, Arabic UI choice). See [docs/release-notes-v0.4.0.md](docs/release-notes-v0.4.0.md). v0.5.0 adds traits with static dispatch (`trait`/`impl Trait for Type`/`T: Area` bounds, no `dyn`), structured concurrency (`try_recv`/`recv_timeout`/`await_timeout`, task groups, `select2`), NPMX git/registry dependencies with `nexac add`, a VM debugger (`nexac debug`), native aggregate equality and `const String` fixes, and multi-file Studio projects in the browser. See [docs/release-notes-v0.5.0.md](docs/release-notes-v0.5.0.md).
 It is still a young language, and nothing is advertised before it
 works and is tested.
 
-### Known limitations (v0.4.0)
+### Known limitations (v0.5.0)
 
 - Native memory is freed at scope exit/drop (strings, vectors,
   nested aggregates, queued channel elements, un-awaited task
@@ -114,18 +114,19 @@ works and is tested.
   both targets; infinite-layout element types are `NX0501`
   natively. No generic owned `get<T>`/borrowed `filter` (would
   duplicate move-type ownership); use indexing or `filter_owned`.
-  Bounds are builtin `Ord`/`Eq` only (no arithmetic/user traits).
+  User traits work as static generic bounds; no `dyn Trait`,
+  default methods, associated types, supertraits, or arithmetic
+  bounds yet.
 - Embedded NUL bytes truncate native string operations (the VM is
   exact).
-- Aggregate equality (`==` on structs/enums/`Option`/`Result`/
-  `Vector`/tuples/arrays, owned or through a reference) is
-  `NX0501` on the native target; the VM deep-compares aggregates.
-  String/reference equality is content-based on both targets.
+- Aggregate equality is structural on both targets; aggregates
+  containing closures or opaque types are still `NX0501` natively.
 - `cpu` resource contracts are declared-only (validated, not
   pinned/enforced); `timeout` and `memory` are enforced.
-- NPMX resolves path dependencies only; there is no public
-  registry yet, and registry dependencies fail with a clear
-  diagnostic.
+- NPMX resolves path, git, and local-index registry dependencies
+  (`nexac add`); there is no hosted public registry, the index is a
+  local TOML file, and one version per package name is resolved
+  (no version solver).
 - The VM target refuses native FFI (`NX0401`) by design. Native
   cancellation is cooperative and native deadlock is not detected
   (a `timeout` contract is the hard bound).

@@ -40,7 +40,9 @@
 //!   closure used where an `extern "C"` function pointer is expected,
 //!   closure equality/casts, or a closure returning a reference
 //! - `NX0229` unknown or unsatisfied generic bound (`Ord`/`Eq` are the
-//!   builtin bounds)
+//!   builtin bounds; user traits are bounds too, `T: MyTrait`)
+//! - `NX0230` trait definition/implementation error (missing, extra or
+//!   mismatched impl method, duplicate impl, unsupported trait shape)
 //! - `NX0401` unsupported foreign ABI (only `extern "C"`)
 //! - `NX0402` type is not FFI-safe in a foreign signature / `repr(C)` struct
 //! - `NX0403` invalid FFI ownership annotation
@@ -65,8 +67,14 @@
 //! - Generic inference is local (from argument types at a call site);
 //!   there is no whole-program inference. The builtin bounds `Ord`
 //!   and `Eq` are checked (operators on `T: Ord`/`T: Eq`, and every
-//!   instantiation); user trait bounds are not supported yet and are
-//!   diagnosed (`NX0229`) instead of being silently ignored.
+//!   instantiation). User-defined traits are static bounds
+//!   (`fn show<T: Area>(x: &T)`): method calls on `T` resolve through
+//!   the bound, every instantiation must have an `impl Area for Type`,
+//!   and monomorphization rewrites the call to the concrete
+//!   `Type::method`. There are no trait objects (`dyn Trait` is a
+//!   parse diagnostic), no default methods, no associated types and
+//!   no generic traits; impls are validated against the trait
+//!   (`NX0230`).
 //! - Closures (`|x| expr`, `|x| { stmts }`) capture by value: `Copy`
 //!   captures are copied, other captures are moved into the closure
 //!   environment, and reference captures capture the reference. A
@@ -296,20 +304,24 @@ pub fn check_source(file: &SourceFile) -> SemanticResult {
 // Symbol table
 // ---------------------------------------------------------------------------
 
-/// A builtin generic bound. `Ord` allows `< <= > >=` (and equality);
-/// `Eq` allows `== !=`. These are the only bounds; anything else in
-/// bound position is `NX0229`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A generic bound: the builtin `Ord` (ordering comparisons and
+/// equality) and `Eq` (equality), or a user-defined trait
+/// (`T: Area`), satisfied by an `impl Area for Type` and dispatched
+/// statically through monomorphization. Anything else in bound
+/// position is `NX0229`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Bound {
     Ord,
     Eq,
+    Trait(String),
 }
 
 impl Bound {
-    fn name(self) -> &'static str {
+    fn name(&self) -> &str {
         match self {
             Self::Ord => "Ord",
             Self::Eq => "Eq",
+            Self::Trait(name) => name,
         }
     }
 }
@@ -321,7 +333,7 @@ struct FnSig {
     ret: Ty,
     is_task: bool,
     generics: Vec<String>,
-    /// Builtin bounds per generic parameter (`Ord`/`Eq`).
+    /// Bounds per generic parameter (`Ord`/`Eq`/user traits).
     bounds: Vec<(String, Vec<Bound>)>,
     span: Span,
     is_extern: bool,
@@ -482,6 +494,9 @@ struct Analyzer {
     symbols: HashMap<String, Symbol>,
     /// Inherent + trait methods by type name.
     methods: HashMap<String, Vec<FnSig>>,
+    /// Trait implementations: (trait name, self type, impl generic
+    /// parameter names, span). Consulted for trait-bound satisfaction.
+    trait_impls: Vec<(String, Ty, Vec<String>, Span)>,
     scopes: Vec<HashMap<String, Binding>>,
     generic_params: Vec<String>,
     generic_bounds: Vec<(String, Vec<Bound>)>,
@@ -741,8 +756,11 @@ impl Analyzer {
     fn collect(&mut self, program: &Program) {
         for item in &program.items {
             self.register_item_name(item);
-            // Builtin bounds are validated once, here, so unknown
-            // bounds are diagnosed instead of silently ignored.
+        }
+        // Bounds are validated once, here, after every item name is
+        // registered (a trait may be declared after its use), so
+        // unknown bounds are diagnosed instead of silently ignored.
+        for item in &program.items {
             match &item.kind {
                 ItemKind::Fn(decl) => self.validate_bounds(&decl.generics),
                 ItemKind::Struct(decl) => self.validate_bounds(&decl.generics),
@@ -758,7 +776,9 @@ impl Analyzer {
             }
         }
 
-        // Phase B: resolve signatures and fields.
+        // Phase B: resolve signatures and fields. Impls come last so
+        // trait definitions are complete when an impl is validated
+        // against its trait, wherever the impl appears in the file.
         for item in &program.items {
             match &item.kind {
                 ItemKind::Fn(decl) => {
@@ -778,9 +798,13 @@ impl Analyzer {
                         *slot = ty;
                     }
                 }
-                ItemKind::Impl(decl) => self.collect_impl(decl),
                 ItemKind::ExternBlock(block) => self.collect_extern(item, block),
-                ItemKind::Use(_) | ItemKind::Resource(_) => {}
+                ItemKind::Impl(_) | ItemKind::Use(_) | ItemKind::Resource(_) => {}
+            }
+        }
+        for item in &program.items {
+            if let ItemKind::Impl(decl) = &item.kind {
+                self.collect_impl(decl);
             }
         }
         self.validate_repr_c_structs();
@@ -1310,12 +1334,22 @@ impl Analyzer {
     }
 
     fn fill_trait(&mut self, decl: &TraitDecl) {
+        if !generic_names(&decl.generics).is_empty() {
+            self.error_help(
+                "NX0230",
+                format!(
+                    "generic traits are not supported yet (`trait {}<...>` )",
+                    decl.name.name
+                ),
+                decl.name.span,
+                "declare a non-generic trait; generic parameters belong on the implementing type or the bounded function",
+            );
+        }
         let saved_self = self.self_type.replace(Ty::Named {
             name: decl.name.name.clone(),
             args: Vec::new(),
         });
-        let trait_bounds = parse_bounds(&decl.generics);
-        let mut methods = self.with_generics(&decl.generics, |a| {
+        let methods = self.with_generics(&decl.generics, |a| {
             decl.methods
                 .iter()
                 .map(|m| {
@@ -1335,11 +1369,57 @@ impl Analyzer {
                 })
                 .collect::<Vec<_>>()
         });
-        for method in &mut methods {
-            method.bounds.clone_from(&trait_bounds);
-            method.generics = generic_names(&decl.generics);
-        }
         self.self_type = saved_self;
+        let mut seen: Vec<String> = Vec::new();
+        for method in &methods {
+            if seen.contains(&method.name) {
+                self.error(
+                    "NX0203",
+                    format!(
+                        "duplicate method `{}` in trait `{}`",
+                        method.name, decl.name.name
+                    ),
+                    method.span,
+                );
+            }
+            seen.push(method.name.clone());
+            // Trait methods dispatch on a receiver: the first
+            // parameter must be `self: Self`, `self: &Self` or
+            // `self: &mut Self`. Associated functions without a
+            // receiver have no dispatch syntax yet.
+            let self_ok = method.params.first().is_some_and(|(name, ty, _)| {
+                name == "self"
+                    && match ty {
+                        Ty::Named { name, args } => name == &decl.name.name && args.is_empty(),
+                        Ty::Reference { inner, .. } => matches!(
+                            &**inner,
+                            Ty::Named { name, args }
+                                if name == &decl.name.name && args.is_empty()
+                        ),
+                        _ => false,
+                    }
+            });
+            if !self_ok {
+                self.error_help(
+                    "NX0230",
+                    format!(
+                        "trait method `{}` must take `self: &Self` (or `self: Self` / `self: &mut Self`) as its first parameter",
+                        method.name
+                    ),
+                    method.span,
+                    "trait methods dispatch on a receiver value; associated functions are not supported yet",
+                );
+            }
+        }
+        // Keep the first of any duplicate so later checks see one
+        // signature per name.
+        let mut deduped: Vec<FnSig> = Vec::new();
+        for method in methods {
+            if !deduped.iter().any(|m| m.name == method.name) {
+                deduped.push(method);
+            }
+        }
+        let methods = deduped;
         if let Some(Symbol::Trait { methods: slot, .. }) = self.symbols.get_mut(&decl.name.name) {
             *slot = methods;
         }
@@ -1347,11 +1427,16 @@ impl Analyzer {
 
     fn collect_impl(&mut self, decl: &ImplDecl) {
         let self_ty = self.with_generics(&decl.generics, |a| a.resolve_type(&decl.self_type));
-        let type_name = match &self_ty {
-            Ty::Named { name, .. } => Some(name.clone()),
-            Ty::Str => Some("String".to_owned()),
-            _ => None,
-        };
+        let type_name = impl_type_name(&self_ty);
+        if type_name.is_none() && !self_ty.contains_unknown() {
+            self.error_help(
+                "NX0230",
+                format!("cannot implement methods for {self_ty}"),
+                decl.self_type.span,
+                "impls are supported for named types (struct/enum/Option/Result/Vector/Channel), String and scalar types (integers, floats, bool, char)",
+            );
+        }
+        let trait_name = decl.trait_path.as_ref().map(|path| path.last().to_owned());
         if let Some(trait_path) = &decl.trait_path {
             match self.symbols.get(trait_path.last()) {
                 Some(Symbol::Trait { .. } | Symbol::Import { .. }) => {}
@@ -1367,24 +1452,139 @@ impl Analyzer {
                 ),
                 None => {}
             }
+            // Record the impl for bound satisfaction even when its
+            // methods have errors, so one bad impl does not cascade
+            // into unsatisfied-bound errors at every call site.
+            let name = trait_path.last().to_owned();
+            if self
+                .trait_impls
+                .iter()
+                .any(|(t, ty, _, _)| t == &name && ty == &self_ty)
+            {
+                self.error_help(
+                    "NX0230",
+                    format!("duplicate implementation of trait `{name}` for {self_ty}"),
+                    trait_path.span,
+                    "each trait may be implemented only once for a type",
+                );
+            } else {
+                self.trait_impls.push((
+                    name,
+                    self_ty.clone(),
+                    generic_names(&decl.generics),
+                    trait_path.span,
+                ));
+            }
         }
-        let saved_self = self.self_type.replace(self_ty);
+        let saved_self = self.self_type.replace(self_ty.clone());
+        let mut sigs: Vec<FnSig> = Vec::new();
         for method in &decl.methods {
             let sig = self.fn_sig_with(method, &decl.generics);
             if let Some(name) = &type_name {
                 let entry = self.methods.entry(name.clone()).or_default();
                 if entry.iter().any(|m| m.name == sig.name) {
-                    self.error(
+                    self.error_help(
                         "NX0203",
                         format!("duplicate method `{}` on `{name}`", sig.name),
                         sig.span,
+                        "method names must be unique per type across inherent and trait impls; there is no qualified-call disambiguation yet",
                     );
                 } else {
-                    entry.push(sig);
+                    entry.push(sig.clone());
+                }
+            }
+            sigs.push(sig);
+        }
+        self.self_type = saved_self;
+        if let Some(trait_name) = &trait_name {
+            self.validate_trait_impl(trait_name, &self_ty, decl, &sigs);
+        }
+    }
+
+    /// Check an `impl Trait for Type` against the trait definition:
+    /// every trait method implemented exactly once, no extra
+    /// methods, and signatures matching after `Self` substitution.
+    fn validate_trait_impl(
+        &mut self,
+        trait_name: &str,
+        self_ty: &Ty,
+        decl: &ImplDecl,
+        sigs: &[FnSig],
+    ) {
+        let Some(Symbol::Trait { methods, .. }) = self.symbols.get(trait_name).cloned() else {
+            return;
+        };
+        let mut substitutions: HashMap<String, Ty> = HashMap::new();
+        substitutions.insert(trait_name.to_owned(), self_ty.clone());
+        for trait_method in &methods {
+            match sigs.iter().find(|sig| sig.name == trait_method.name) {
+                None => {
+                    self.error_help(
+                        "NX0230",
+                        format!(
+                            "missing method `{}` in implementation of trait `{trait_name}` for {self_ty}",
+                            trait_method.name
+                        ),
+                        decl.self_type.span,
+                        format!(
+                            "add `fn {}(...)` to the impl block; trait methods have no default bodies yet",
+                            trait_method.name
+                        ),
+                    );
+                }
+                Some(sig) => {
+                    let expected_params: Vec<Ty> = trait_method
+                        .params
+                        .iter()
+                        .map(|(_, ty, _)| ty.substitute(&substitutions))
+                        .collect();
+                    let got_params: Vec<Ty> =
+                        sig.params.iter().map(|(_, ty, _)| ty.clone()).collect();
+                    let expected_ret = trait_method.ret.substitute(&substitutions);
+                    let own_generics = sig
+                        .generics
+                        .iter()
+                        .filter(|g| !generic_names(&decl.generics).contains(g))
+                        .count();
+                    if got_params != expected_params || sig.ret != expected_ret || own_generics > 0
+                    {
+                        self.error_help(
+                            "NX0230",
+                            format!(
+                                "method `{}` does not match trait `{trait_name}`: expected ({}) -> {expected_ret}, found ({}) -> {}",
+                                trait_method.name,
+                                expected_params
+                                    .iter()
+                                    .map(Ty::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                got_params
+                                    .iter()
+                                    .map(Ty::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                sig.ret
+                            ),
+                            sig.span,
+                            "the impl signature must match the trait signature with Self replaced by the implementing type",
+                        );
+                    }
                 }
             }
         }
-        self.self_type = saved_self;
+        for sig in sigs {
+            if !methods.iter().any(|m| m.name == sig.name) {
+                self.error_help(
+                    "NX0230",
+                    format!(
+                        "method `{}` is not declared in trait `{trait_name}`",
+                        sig.name
+                    ),
+                    sig.span,
+                    "remove it from the trait impl, or move it to an inherent impl block",
+                );
+            }
+        }
     }
 
     // -- type resolution ---------------------------------------------------
@@ -1464,6 +1664,14 @@ impl Analyzer {
                     name: name.to_owned(),
                     args: pad_args(resolved_args, 2),
                 };
+            }
+            "Task" => {
+                // Writable handle type, e.g. `Vector<Task<i64>>` in
+                // a task group; `spawn` produces the same type.
+                self.check_generic_arity(name, 1, resolved_args.len(), span);
+                return Ty::TaskHandle(Box::new(
+                    resolved_args.into_iter().next().unwrap_or(Ty::Unknown),
+                ));
             }
             "Range" | "RangeInclusive" => {
                 self.check_generic_arity(name, 1, resolved_args.len(), span);
@@ -1579,8 +1787,43 @@ fn generic_names(generics: &[nexa_parser::ast::GenericParam]) -> Vec<String> {
         .collect()
 }
 
-/// Builtin bounds declared on generic parameters, ignoring unknown
-/// bound names (diagnosed once by `validate_bounds`).
+/// A trait method signature with `Self` (stored as the trait name)
+/// replaced by the receiver type, for checking a bounded generic
+/// method call.
+fn substitute_self(sig: &FnSig, trait_name: &str, receiver_ty: &Ty) -> FnSig {
+    let mut substitutions: HashMap<String, Ty> = HashMap::new();
+    substitutions.insert(trait_name.to_owned(), receiver_ty.clone());
+    let mut out = sig.clone();
+    out.params = sig
+        .params
+        .iter()
+        .map(|(name, ty, mutable)| (name.clone(), ty.substitute(&substitutions), *mutable))
+        .collect();
+    out.ret = sig.ret.substitute(&substitutions);
+    out.generics = Vec::new();
+    out.bounds = Vec::new();
+    out
+}
+
+/// Method-table key for an impl/receiver type: the named type, or
+/// the scalar type name for `String`/integers/floats/`bool`/`char`
+/// (so `impl Area for i64` and `value.area()` agree). `None` for
+/// types that cannot have impls (tuples, arrays, references, ...).
+fn impl_type_name(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Named { name, .. } => Some(name.clone()),
+        Ty::Str => Some("String".to_owned()),
+        Ty::Int(int) => Some(int.name().to_owned()),
+        Ty::Float(float) => Some(float.name().to_owned()),
+        Ty::Bool => Some("bool".to_owned()),
+        Ty::Char => Some("char".to_owned()),
+        _ => None,
+    }
+}
+
+/// Bounds declared on generic parameters: `Ord`/`Eq` are builtin,
+/// every other name is a user trait bound (validated once by
+/// `validate_bounds`).
 fn parse_bounds(generics: &[nexa_parser::ast::GenericParam]) -> Vec<(String, Vec<Bound>)> {
     generics
         .iter()
@@ -1589,10 +1832,10 @@ fn parse_bounds(generics: &[nexa_parser::ast::GenericParam]) -> Vec<(String, Vec
                 name.name.clone(),
                 bounds
                     .iter()
-                    .filter_map(|b| match b.last() {
-                        "Ord" => Some(Bound::Ord),
-                        "Eq" => Some(Bound::Eq),
-                        _ => None,
+                    .map(|b| match b.last() {
+                        "Ord" => Bound::Ord,
+                        "Eq" => Bound::Eq,
+                        trait_name => Bound::Trait(trait_name.to_owned()),
                     })
                     .collect(),
             )),
@@ -1679,6 +1922,7 @@ fn split_numeric_suffix(raw: &str) -> (&str, Option<&str>) {
 
 impl Analyzer {
     fn check_items(&mut self, program: &Program) {
+        self.check_const_cycles(program);
         for item in &program.items {
             match &item.kind {
                 ItemKind::Fn(decl) => {
@@ -1701,6 +1945,101 @@ impl Analyzer {
                 | ItemKind::Trait(_)
                 | ItemKind::Use(_)
                 | ItemKind::ExternBlock(_) => {}
+            }
+        }
+    }
+
+    /// `const A: i64 = B; const B: i64 = A;` is a cycle: diagnose it
+    /// here (`NX0216`) instead of letting each backend hit its
+    /// constant-evaluation depth limit with a backend error.
+    #[allow(clippy::items_after_statements)]
+    fn check_const_cycles(&mut self, program: &Program) {
+        fn refs(expr: &Expr, out: &mut Vec<String>) {
+            match &expr.kind {
+                ExprKind::Path(path) if path.segments.len() == 1 => {
+                    out.push(path.last().to_owned());
+                }
+                ExprKind::Unary { operand, .. } => refs(operand, out),
+                ExprKind::Binary { lhs, rhs, .. } => {
+                    refs(lhs, out);
+                    refs(rhs, out);
+                }
+                ExprKind::Array(items) => {
+                    for item in items {
+                        refs(item, out);
+                    }
+                }
+                ExprKind::Block(block) => {
+                    if let Some(tail) = &block.tail {
+                        refs(tail, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let consts: HashMap<String, (Vec<String>, Span)> = program
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::Const(decl) => {
+                    let mut names = Vec::new();
+                    refs(&decl.value, &mut names);
+                    Some((decl.name.name.clone(), (names, decl.value.span)))
+                }
+                _ => None,
+            })
+            .collect();
+        // DFS from each const; report a cycle once, at the const
+        // whose initializer closes it.
+        fn visit(
+            name: &str,
+            consts: &HashMap<String, (Vec<String>, Span)>,
+            stack: &mut Vec<String>,
+            done: &mut Vec<String>,
+        ) -> Option<(String, Vec<String>)> {
+            if done.iter().any(|n| n == name) {
+                return None;
+            }
+            if stack.iter().any(|n| n == name) {
+                let mut cycle = stack.clone();
+                cycle.push(name.to_owned());
+                return Some((name.to_owned(), cycle));
+            }
+            let (deps, _) = consts.get(name)?;
+            stack.push(name.to_owned());
+            for dep in deps {
+                if consts.contains_key(dep) {
+                    if let Some(found) = visit(dep, consts, stack, done) {
+                        return Some(found);
+                    }
+                }
+            }
+            stack.pop();
+            done.push(name.to_owned());
+            None
+        }
+        let mut done: Vec<String> = Vec::new();
+        let mut names: Vec<&String> = consts.keys().collect();
+        names.sort();
+        for name in names {
+            let mut stack = Vec::new();
+            if let Some((at, cycle)) = visit(name, &consts, &mut stack, &mut done) {
+                let span = consts.get(&at).map_or(Span::new(0, 0), |(_, span)| *span);
+                self.error_help(
+                    "NX0216",
+                    format!(
+                        "const initializer cycle: {}",
+                        cycle
+                            .iter()
+                            .map(|n| format!("`{n}`"))
+                            .collect::<Vec<_>>()
+                            .join(" -> ")
+                    ),
+                    span,
+                    "break the cycle by giving one of these consts a literal initializer",
+                );
+                // Mark the whole cycle done so it is reported once.
+                done.extend(cycle);
             }
         }
     }
@@ -1894,27 +2233,57 @@ impl Analyzer {
         for generic in generics {
             if let GenericKind::Type { name, bounds } = &generic.kind {
                 for bound in bounds {
-                    if !matches!(bound.last(), "Ord" | "Eq") {
-                        self.error_help(
-                            "NX0229",
-                            format!(
-                                "unknown bound `{}` on generic parameter `{}`",
+                    if matches!(bound.last(), "Ord" | "Eq") {
+                        continue;
+                    }
+                    match self.symbols.get(bound.last()) {
+                        Some(Symbol::Trait { .. } | Symbol::Import { .. }) => {}
+                        Some(symbol) => {
+                            let kind = symbol.kind();
+                            self.error_help(
+                                "NX0229",
+                                format!(
+                                    "bound `{}` on generic parameter `{}` is not a trait (it is a {kind})",
+                                    bound.last(),
+                                    name.name
+                                ),
+                                bound.span,
+                                "bounds are the builtin `Ord`/`Eq` or a user-defined trait",
+                            );
+                        }
+                        None => {
+                            let candidates: Vec<String> = self
+                                .symbols
+                                .iter()
+                                .filter_map(|(n, sym)| {
+                                    matches!(sym, Symbol::Trait { .. }).then_some(n.clone())
+                                })
+                                .collect();
+                            self.error_suggest(
+                                "NX0229",
+                                format!(
+                                    "unknown bound `{}` on generic parameter `{}`",
+                                    bound.last(),
+                                    name.name
+                                ),
+                                bound.span,
                                 bound.last(),
-                                name.name
-                            ),
-                            bound.span,
-                            "the builtin bounds are `Ord` (ordering and equality) and `Eq` (equality); user trait bounds are not supported yet",
-                        );
+                                candidates.iter().map(String::as_str),
+                                "bounds are the builtin `Ord` (ordering and equality) and `Eq` (equality), or a user-defined trait declared with `trait Name { ... }`",
+                            );
+                        }
                     }
                 }
             }
         }
     }
 
-    /// Whether `ty` satisfies a builtin bound. A generic parameter
-    /// satisfies it only when the parameter itself declares the bound
-    /// (`Ord` also satisfies `Eq`).
-    fn bound_satisfied(&self, ty: &Ty, bound: Bound) -> bool {
+    /// Whether `ty` satisfies a bound. A generic parameter satisfies
+    /// it only when the parameter itself declares the bound (`Ord`
+    /// also satisfies `Eq`); a concrete type satisfies a trait bound
+    /// when an `impl Trait for Type` exists (a generic impl such as
+    /// `impl<T> Area for Box<T>` covers every instantiation).
+    fn bound_satisfied(&self, ty: &Ty, bound: &Bound) -> bool {
         if ty.contains_unknown() {
             return true;
         }
@@ -1924,13 +2293,34 @@ impl Analyzer {
                     param == name
                         && bounds
                             .iter()
-                            .any(|b| *b == bound || (*b == Bound::Ord && bound == Bound::Eq))
+                            .any(|b| b == bound || (*b == Bound::Ord && *bound == Bound::Eq))
                 });
             }
         }
         match bound {
             Bound::Ord => ty.is_orderable(),
             Bound::Eq => ty.is_equatable() && !contains_closure_ty(ty),
+            Bound::Trait(trait_name) => {
+                // An imported trait in a single-file check: its impls
+                // live in the merged program the driver builds.
+                if matches!(self.symbols.get(trait_name), Some(Symbol::Import { .. })) {
+                    return true;
+                }
+                self.trait_impls.iter().any(|(name, impl_ty, generics, _)| {
+                    if name != trait_name {
+                        return false;
+                    }
+                    if impl_ty == ty {
+                        return true;
+                    }
+                    if generics.is_empty() {
+                        return false;
+                    }
+                    let mut substitutions: HashMap<String, Ty> = HashMap::new();
+                    infer_generics(impl_ty, ty, generics, &mut substitutions);
+                    impl_ty.substitute(&substitutions) == *ty
+                })
+            }
         }
     }
 
@@ -1943,8 +2333,8 @@ impl Analyzer {
         for (param, param_bounds) in bounds {
             if let Some(ty) = substitutions.get(param) {
                 for bound in param_bounds {
-                    if !self.bound_satisfied(ty, *bound) {
-                        let (param, ty, bound) = (param.clone(), ty.clone(), *bound);
+                    if !self.bound_satisfied(ty, bound) {
+                        let (param, ty, bound) = (param.clone(), ty.clone(), bound.clone());
                         self.error_help(
                             "NX0229",
                             format!(
@@ -1952,13 +2342,18 @@ impl Analyzer {
                                 bound.name()
                             ),
                             span,
-                            match bound {
+                            match &bound {
                                 Bound::Ord => {
                                     "Ord types are integers, floats, char, String and raw pointers"
+                                        .to_owned()
                                 }
                                 Bound::Eq => {
                                     "Eq types are all types except closures, channels, ranges and task handles"
+                                        .to_owned()
                                 }
+                                Bound::Trait(trait_name) => format!(
+                                    "implement the trait with `impl {trait_name} for {ty} {{ ... }}`"
+                                ),
                             },
                         );
                     }
@@ -3113,7 +3508,21 @@ impl Analyzer {
                     if sig.is_extern {
                         self.require_unsafe(&format!("calling extern function `{name}`"), span);
                     }
-                    return self.check_call_args(&sig, args, span, 0);
+                    // Seed generic substitutions from the expected
+                    // return type so return-only generics work:
+                    // `let g: TaskGroup<i64> = group_new();`.
+                    let mut seed: HashMap<String, Ty> = HashMap::new();
+                    if let Some(expected) = expected {
+                        infer_generics(&sig.ret, expected, &sig.generics, &mut seed);
+                        // An expected type that is itself an inference
+                        // variable (e.g. `unwrap(wrap(7))`, where the
+                        // outer call's `T` is not yet known) must not
+                        // seed: the arguments determine the type.
+                        seed.retain(|_, ty| {
+                            !ty.contains_unknown() && !self.contains_inference_var(ty)
+                        });
+                    }
+                    return self.check_call_args_seeded(&sig, args, span, 0, seed);
                 }
                 // Bare tuple variant constructor.
                 if let Some((enum_name, generics, tys)) = self.find_tuple_variant(name) {
@@ -3532,8 +3941,6 @@ impl Analyzer {
         }
     }
 
-    /// Methods on builtin runtime types (`Channel<T>`, task handles).
-    /// Returns `None` when the receiver is not such a type.
     /// Check a zero-argument runtime method call; extra arguments are
     /// still checked so their own errors surface.
     fn check_no_args(&mut self, name: &Ident, args: &[Expr], span: Span) {
@@ -3549,6 +3956,38 @@ impl Analyzer {
         }
     }
 
+    /// Check a one-integer-argument runtime method call (a timeout
+    /// in milliseconds; negative values behave as zero).
+    fn check_timeout_arg(&mut self, name: &Ident, args: &[Expr], span: Span) {
+        if args.len() != 1 {
+            self.error(
+                "NX0206",
+                format!("`{}` expects 1 argument, got {}", name.name, args.len()),
+                span,
+            );
+        }
+        for arg in args {
+            let ty = self.check_expr(arg, None);
+            if !ty.is_integer() && !ty.is_unknown() {
+                self.error(
+                    "NX0204",
+                    format!(
+                        "`{}` expects an integer timeout in milliseconds, found {ty}",
+                        name.name
+                    ),
+                    arg.span,
+                );
+            }
+        }
+    }
+
+    /// Methods on builtin runtime types (`Channel<T>`, task handles).
+    /// Returns `None` when the receiver is not such a type. Besides
+    /// the original `send`/`recv`/`close`/`clone` and `cancel`/`is_done`, the
+    /// structured-concurrency timeouts live here: `try_recv()`,
+    /// `recv_timeout(ms)` and `await_timeout(ms)`, all returning an
+    /// `Option` (`None` on timeout / closed-empty channel).
+    #[allow(clippy::too_many_lines)]
     fn check_runtime_method(
         &mut self,
         base_ty: &Ty,
@@ -3557,10 +3996,29 @@ impl Analyzer {
         span: Span,
     ) -> Option<Ty> {
         match deref_ty(base_ty) {
-            Ty::TaskHandle(_) => Some(match name.name.as_str() {
+            Ty::TaskHandle(inner) => Some(match name.name.as_str() {
                 "cancel" | "is_done" => {
                     self.check_no_args(name, args, span);
                     Ty::Bool
+                }
+                "await_timeout" => {
+                    // Consumes the handle like `await`: on timeout
+                    // the task is cancelled and the handle is gone,
+                    // so a borrowed receiver cannot be allowed (the
+                    // result would be moved out twice).
+                    if !matches!(base_ty, Ty::TaskHandle(_)) {
+                        self.error_help(
+                            "NX0217",
+                            "`await_timeout` consumes the task handle".to_owned(),
+                            name.span,
+                            "call it on an owned handle, not a reference; on timeout the task is cancelled",
+                        );
+                    }
+                    self.check_timeout_arg(name, args, span);
+                    Ty::Named {
+                        name: "Option".to_owned(),
+                        args: vec![*inner],
+                    }
                 }
                 _ => {
                     self.error_suggest(
@@ -3568,8 +4026,8 @@ impl Analyzer {
                         format!("task handle has no method `{}`", name.name),
                         name.span,
                         &name.name,
-                        ["cancel", "is_done"],
-                        "task handles support `cancel()` and `is_done()`; use `await` for the result",
+                        ["cancel", "is_done", "await_timeout"],
+                        "task handles support `cancel()`, `is_done()` and `await_timeout(ms)`; use `await` for the result",
                     );
                     for arg in args {
                         self.check_expr(arg, None);
@@ -3607,6 +4065,20 @@ impl Analyzer {
                         self.check_no_args(name, args, span);
                         element
                     }
+                    "try_recv" => {
+                        self.check_no_args(name, args, span);
+                        Ty::Named {
+                            name: "Option".to_owned(),
+                            args: vec![element],
+                        }
+                    }
+                    "recv_timeout" => {
+                        self.check_timeout_arg(name, args, span);
+                        Ty::Named {
+                            name: "Option".to_owned(),
+                            args: vec![element],
+                        }
+                    }
                     "close" => {
                         self.check_no_args(name, args, span);
                         Ty::Unit
@@ -3624,8 +4096,8 @@ impl Analyzer {
                             format!("channel has no method `{}`", name.name),
                             name.span,
                             &name.name,
-                            ["send", "recv", "close", "clone"],
-                            "channels support `send(value)`, `recv()`, `close()` and `clone()`",
+                            ["send", "recv", "try_recv", "recv_timeout", "close", "clone"],
+                            "channels support `send(value)`, `recv()`, `try_recv()`, `recv_timeout(ms)`, `close()` and `clone()`",
                         );
                         for arg in args {
                             self.check_expr(arg, None);
@@ -3638,6 +4110,7 @@ impl Analyzer {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn check_method_call(
         &mut self,
         base: &Expr,
@@ -3650,11 +4123,8 @@ impl Analyzer {
         if let Some(ty) = self.check_runtime_method(&base_ty, name, args, span) {
             return ty;
         }
-        let type_name = match deref_ty(&base_ty) {
-            Ty::Named { name, .. } => Some(name),
-            Ty::Str => Some("String".to_owned()),
-            _ => None,
-        };
+        let receiver_ty = deref_ty(&base_ty);
+        let type_name = impl_type_name(&receiver_ty);
         if let Some(type_name) = &type_name {
             if let Some(sig) = self
                 .methods
@@ -3668,20 +4138,110 @@ impl Analyzer {
                 }
                 return self.check_call_args_seeded(&sig, args, span, skip, seed);
             }
-            // Trait method fallback: any trait declaring this method.
-            let trait_sig = self.symbols.values().find_map(|sym| match sym {
-                Symbol::Trait { methods, .. } => {
-                    methods.iter().find(|m| m.name == name.name).cloned()
+            // No inherent/trait-impl method on this type. A trait
+            // declaring the method only makes the call valid when
+            // the receiver is a generic parameter bounded by that
+            // trait (static dispatch: monomorphization rewrites
+            // `T::method` to the concrete `Type::method`).
+            let mut candidates: Vec<(String, FnSig)> = self
+                .symbols
+                .iter()
+                .filter_map(|(trait_name, sym)| match sym {
+                    Symbol::Trait { methods, .. } => methods
+                        .iter()
+                        .find(|m| m.name == name.name)
+                        .map(|sig| (trait_name.clone(), sig.clone())),
+                    _ => None,
+                })
+                .collect();
+            candidates.sort_by(|a, b| a.0.cmp(&b.0));
+            if !candidates.is_empty() && !receiver_ty.contains_unknown() {
+                if self.is_generic_param(&receiver_ty) {
+                    let param = type_name.clone();
+                    let bound_traits: Vec<String> = self
+                        .generic_bounds
+                        .iter()
+                        .filter(|(p, _)| p == &param)
+                        .flat_map(|(_, bounds)| bounds.iter())
+                        .filter_map(|bound| match bound {
+                            Bound::Trait(trait_name) => Some(trait_name.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let applicable: Vec<&(String, FnSig)> = candidates
+                        .iter()
+                        .filter(|(trait_name, _)| bound_traits.contains(trait_name))
+                        .collect();
+                    match applicable.as_slice() {
+                        [(trait_name, sig)] => {
+                            let sig = substitute_self(sig, trait_name, &receiver_ty);
+                            let skip = usize::from(
+                                sig.params.first().is_some_and(|(n, _, _)| n == "self"),
+                            );
+                            return self.check_call_args(&sig, args, span, skip);
+                        }
+                        [] => {
+                            let trait_names = candidates
+                                .iter()
+                                .map(|(t, _)| format!("`{t}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            self.error_help(
+                                "NX0212",
+                                format!(
+                                    "type parameter `{param}` has no method `{}`",
+                                    name.name
+                                ),
+                                name.span,
+                                format!(
+                                    "method `{}` is declared by trait {trait_names}; add the bound, e.g. `<{param}: {}>`",
+                                    name.name, candidates[0].0
+                                ),
+                            );
+                        }
+                        _ => {
+                            let trait_names = applicable
+                                .iter()
+                                .map(|(t, _)| format!("`{t}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            self.error_help(
+                                "NX0212",
+                                format!(
+                                    "method `{}` is ambiguous for type parameter `{param}`: declared by traits {trait_names}",
+                                    name.name
+                                ),
+                                name.span,
+                                "bound the parameter by only one of these traits; there is no qualified-call disambiguation yet",
+                            );
+                        }
+                    }
+                    for arg in args {
+                        self.check_expr(arg, None);
+                    }
+                    return Ty::Unknown;
                 }
-                _ => None,
-            });
-            if let Some(sig) = trait_sig {
-                let skip = usize::from(sig.params.first().is_some_and(|(n, _, _)| n == "self"));
-                let mut seed: HashMap<String, Ty> = HashMap::new();
-                if skip == 1 {
-                    infer_generics(&sig.params[0].1, &base_ty, &sig.generics, &mut seed);
+                // Concrete receiver without an impl: name the trait
+                // instead of falling through to a field error (or,
+                // as before, silently accepting the call and failing
+                // in a backend).
+                let (trait_name, _) = &candidates[0];
+                self.error_help(
+                    "NX0212",
+                    format!(
+                        "type {receiver_ty} does not implement trait `{trait_name}`, which declares method `{}`",
+                        name.name
+                    ),
+                    name.span,
+                    format!(
+                        "add `impl {trait_name} for {receiver_ty} {{ ... }}` with a `{}` method",
+                        name.name
+                    ),
+                );
+                for arg in args {
+                    self.check_expr(arg, None);
                 }
-                return self.check_call_args_seeded(&sig, args, span, skip, seed);
+                return Ty::Unknown;
             }
         }
         // Field holding a function value?
@@ -4517,7 +5077,7 @@ impl Analyzer {
             }
             B::Eq | B::NotEq => {
                 let generic_eq =
-                    self.is_generic_param(&lhs_ty) && self.bound_satisfied(&lhs_ty, Bound::Eq);
+                    self.is_generic_param(&lhs_ty) && self.bound_satisfied(&lhs_ty, &Bound::Eq);
                 if contains_closure_ty(&lhs_ty) || contains_closure_ty(&rhs_ty) {
                     self.error_help(
                         "NX0228",
@@ -4535,7 +5095,7 @@ impl Analyzer {
             }
             B::Lt | B::LtEq | B::Gt | B::GtEq => {
                 let generic_ord =
-                    self.is_generic_param(&lhs_ty) && self.bound_satisfied(&lhs_ty, Bound::Ord);
+                    self.is_generic_param(&lhs_ty) && self.bound_satisfied(&lhs_ty, &Bound::Ord);
                 if ((!lhs_ty.is_orderable() && !generic_ord) || !same)
                     && !lhs_ty.is_unknown()
                     && !rhs_ty.is_unknown()
