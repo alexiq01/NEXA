@@ -1,0 +1,50 @@
+module main;
+
+// Traits with static dispatch (v0.5): a trait declares method
+// signatures, `impl Trait for Type` provides them, and a generic
+// bound `T: Area` lets generic code call the trait methods. The
+// call is resolved at compile time for each concrete type — there
+// is no vtable and no `dyn Trait`.
+
+trait Area {
+    fn area(self: &Self) -> f64;
+}
+
+trait Named {
+    fn label(self: &Self) -> String;
+}
+
+struct Circle { radius: f64 }
+struct Square { side: f64 }
+
+impl Area for Circle {
+    fn area(self: &Self) -> f64 { return self.radius * self.radius; }
+}
+
+impl Area for Square {
+    fn area(self: &Self) -> f64 { return self.side * self.side; }
+}
+
+impl Named for Circle {
+    fn label(self: &Self) -> String { return "circle"; }
+}
+
+impl Named for Square {
+    fn label(self: &Self) -> String { return "square"; }
+}
+
+// Bounds combine with `+`, and with the builtin Ord/Eq bounds.
+fn describe<T: Area + Named>(shape: &T) -> String {
+    print(shape.area());
+    return shape.label();
+}
+
+fn main() -> i32 {
+    let circle = Circle { radius: 2.0 };
+    let square = Square { side: 3.0 };
+    print(describe(&circle));
+    print(describe(&square));
+    // Direct trait-method calls on concrete values work too.
+    print(circle.area());
+    return 0;
+}

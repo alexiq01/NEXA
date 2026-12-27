@@ -9,11 +9,15 @@ check/build/run/compile/bench/test resolve dependencies
 automatically, `nexac update` re-locks, `nexac tree` prints the
 dependency tree.
 
-**Path dependencies work today; registry dependencies do not.**
-`foo = "^1.2"` with no `path` fails with `NX0905` ("registry
-dependencies are not available yet; use a path dependency") —
-nothing is downloaded and success is never faked. There are no
-workspaces, git dependencies or dev-dependencies yet either.
+**Path, git and registry dependencies work.** A registry
+dependency (`foo = "^1.2"`) resolves through a **local index
+file** you control — there is no hosted NEXA registry, and NPMX
+does not pretend otherwise. The index lists each package version's
+git repository and SHA-256 checksum; `nexac add foo@^1.2` clones
+it with the system `git`, verifies the checksum, and pins the
+exact commit in `nexa.toml`/`nexa.lock`. With no index configured,
+a registry dependency fails with `NX0905` explaining how to
+configure one. There are no workspaces or dev-dependencies yet.
 
 ## Packages and projects
 
@@ -66,7 +70,12 @@ edition = "1"           # only "1" is understood; others warn and continue as "1
 [dependencies]
 mathlib = { path = "../mathlib", version = "^1.2" }  # path dep, version optional
 helper  = { path = "../helper" }                      # path dep, any version
-serde   = "^1.0"                                      # registry dep: NX0905, not yet
+serde   = "^1.0"                                      # registry dep via the index below
+widgets = { git = "https://example.com/widgets.git", rev = "v0.3.0",
+            version = "^0.3", checksum = "sha256:<64 hex>" }  # git dep
+
+[registry]
+index = "nexa-index.toml"   # local index file (path or file:// URL)
 
 [link]
 libs = ["m"]            # native libraries (-lm) for the native target
@@ -81,10 +90,13 @@ Rules:
   semver. Pre-release/build versions (`1.0.0-alpha`, `1.0.0+x`)
   are rejected clearly, not ignored.
 - Unknown `[package]` keys and unknown sections are ignored
-  (forward compatibility). Unknown keys inside a dependency entry
-  or `[link]` are errors — silently ignoring `git = "..."` would
-  pretend a dependency resolves when it does not. Duplicate keys
-  and duplicate dependencies are errors.
+  (forward compatibility). Unknown keys inside a dependency entry,
+  `[link]` or `[registry]` are errors — silently ignoring a key
+  would pretend a dependency resolves when it does not. Duplicate
+  keys and duplicate dependencies are errors. A dependency is
+  exactly one of `path`, `git`, or registry (version only);
+  `rev` requires `git`, and `checksum` is only for git/registry
+  dependencies (path dependencies are pinned by `nexa.lock`).
 - `[link] libs` from the root project and every dependency are
   collected (deduplicated) and passed to the native linker as
   `-l<name>`. The VM target ignores them. Library names are
@@ -139,6 +151,15 @@ requirer.
 - Missing path, missing `nexa.toml`, missing `src/lib.nx`:
   `NX0901`. Name mismatch and invalid manifests: `NX0902`.
   Invalid versions/constraints: `NX0907`.
+- **Git dependencies** are cloned with the system `git` into the
+  NPMX cache (below) and checked out at `rev` (commit, tag or
+  branch; default: the repository's `HEAD` at clone time). The
+  resolved commit and, when declared, the `checksum` pin are
+  verified on every resolution.
+- **Registry dependencies** select the highest index version
+  matching the constraint, then behave exactly like a git
+  dependency on that entry, with the index checksum as the pin.
+  Transitive registry dependencies use the root project's index.
 
 ## The lockfile: `nexa.lock`
 
@@ -160,9 +181,14 @@ dependencies = ["helper"]   # omitted when empty
 ```
 
 One `[[package]]` per resolved dependency (the root project is
-not listed), sorted by name. `source` is the package directory
-relative to the root project with `/` separators, so a tree of
-sibling packages can move together.
+not listed), sorted by name. For a path dependency, `source` is
+the package directory relative to the root project with `/`
+separators, so a tree of sibling packages can move together. For
+a git/registry dependency, `source` is
+`git+<url>#<exact commit>`, and `checksum` is the same SHA-256
+the index/manifest pin was verified against — so a tampered cache
+checkout or a moved branch stops the build instead of silently
+changing what gets compiled.
 
 The checksum is SHA-256 over the package's sources in
 deterministic order: `nexa.toml` first, then every `.nx` file
@@ -188,6 +214,94 @@ removes an existing `nexa.lock` (a stale lock recording packages
 the project no longer uses is `NX0906` until then). Deleting
 `nexa.lock` by hand also works: the next build regenerates it. A
 malformed lockfile is `NX0908`.
+
+## The registry index
+
+The index is a TOML file listing package versions. Keep it in
+your repo, on a shared drive, or sync it with git — NPMX only
+reads it:
+
+```toml
+# nexa-index.toml
+[[package]]
+name = "mathlib"
+version = "1.2.0"
+git = "https://example.com/mathlib.git"
+rev = "v1.2.0"                 # optional commit/tag/branch
+checksum = "sha256:<64 hex>"   # required; verified after checkout
+
+[[package]]
+name = "mathlib"
+version = "1.3.0"
+git = "file:///srv/repos/mathlib.git"
+checksum = "sha256:<64 hex>"
+```
+
+The checksum is the package checksum described under the lockfile
+(SHA-256 over `nexa.toml` + `src/**/*.nx`); publish it from the
+package repository at the tagged revision. Index entries are
+validated strictly (`NX0909`): valid names, full semver versions,
+supported git URL schemes, `sha256:` checksums, no duplicates. If
+the checked-out package's declared name/version disagree with the
+index entry, resolution fails with `NX0909`; if its sources hash
+differently from the entry checksum, `NX0911`.
+
+Where NPMX looks for the index, in order:
+
+1. `nexac add --index <path|file://...>` (add only),
+2. the `NEXA_INDEX` environment variable,
+3. `[registry] index` in the root project's `nexa.toml`
+   (relative to the project, or a `file://` URL),
+4. `nexa-index.toml` in the project root, if present.
+
+Only local paths and `file://` URLs are read. An `http(s)://`
+index location fails with `NX0909`: there is no hosted registry
+and this zero-dependency workspace has no HTTP client, so NPMX
+says so instead of faking a fetch. Git repository URLs in the
+index/manifest may be `https://`, `http://`, `git://`, `ssh://`,
+`file://`, scp-style (`git@host:path`) or plain local paths;
+cloning is delegated to the system `git` (which must be
+installed). URLs that look like git options (`-...`) or use
+remote helpers (`ext::...`) are refused (`NX0910`), and credential
+prompts are disabled (`GIT_TERMINAL_PROMPT=0`), so a private
+repository needs working non-interactive git credentials.
+
+## `nexac add`
+
+```sh
+nexac add mathlib@^1.2 --index ../nexa-index.toml
+nexac add mathlib@1.2.0        # bare full version = exactly that
+nexac add mathlib              # highest listed version
+```
+
+Run in a project directory. `add` selects the index entry, clones
+and checksum-verifies it *before* touching `nexa.toml`, then pins
+it as a git dependency with the exact commit and checksum:
+
+```toml
+[dependencies]
+mathlib = { git = "https://example.com/mathlib.git", rev = "<commit>",
+            version = "^1.2", checksum = "sha256:<64 hex>" }
+```
+
+and resolves the whole project and rewrites `nexa.lock`. Adding a
+package that is already a dependency replaces its entry (an
+upgrade). On any failure `nexa.toml` is left unchanged. Because
+the manifest entry is self-contained, later builds need neither
+the index nor the network — only the cache (or a re-clone).
+
+## The git cache
+
+Checkouts live under `NEXA_CACHE_DIR`, else `$XDG_CACHE_HOME/nexa`,
+else `~/.cache/nexa`, else `<project>/.nexa-cache`, in
+`git/<name>-<hash of URL+rev>` directories. A cached checkout is
+reused as-is: builds never fetch. If a pinned `rev` is missing
+from the cache, NPMX fetches once and retries; a branch that
+moved upstream therefore does not change a build until the cache
+entry is deleted (and then the lockfile's pinned commit makes the
+change visible as `NX0906` until `nexac update`). Deleting the
+whole cache is always safe: the next build re-clones and
+re-verifies against the manifest/lock pins.
 
 ## `nexac tree`
 
@@ -220,20 +334,30 @@ exit code 1 (usage errors stay exit 2):
 | `NX0902` | invalid manifest (parse, name, mismatch, `[link]`)  |
 | `NX0903` | version conflict / constraint not satisfied         |
 | `NX0904` | dependency cycle                                    |
-| `NX0905` | registry dependency (not available yet)             |
+| `NX0905` | registry dep with no index / not in the index       |
 | `NX0906` | lockfile out of date / integrity mismatch           |
 | `NX0907` | invalid version or constraint                       |
 | `NX0908` | invalid `nexa.lock`                                 |
+| `NX0909` | invalid/unreadable registry index (incl. http index)|
+| `NX0910` | git clone/checkout failure or invalid git URL/rev   |
+| `NX0911` | checksum mismatch vs index/manifest pin             |
 
 ## Limits, honestly
 
-- No registry, no downloading, no git dependencies, no
-  workspaces, no dev-dependencies, no features, no version
-  solver, no pre-release versions.
-- One version per package name per project, by construction.
+- No hosted registry and no network-fetched index: the index is a
+  local file. No workspaces, no dev-dependencies, no features, no
+  general version solver, no pre-release versions.
+- One version per package name per project, by construction. The
+  index picks the highest version matching a single constraint;
+  conflicting requirements from different packages are an error,
+  not a solver problem NPMX pretends to solve.
+- Git checkouts are cached and never refreshed implicitly (see
+  "The git cache"); there is no `nexac update` fetch of new branch
+  tips — pin a `rev`, or delete the cache entry.
 - The lockfile pins path dependencies by relative source path +
-  content checksum; it is an integrity check, not a reproducible
-  fetch mechanism.
+  content checksum; for git/registry dependencies it pins the
+  exact commit + checksum, and the manifest pin lets a fresh
+  clone be verified before the lock is even read.
 - `[link]` supports library names only (no search paths, no
   static archives); use `#[link]` in source or the driver options
   for more.

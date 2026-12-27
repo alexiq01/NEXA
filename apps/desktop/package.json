@@ -1,59 +1,59 @@
 {
-  "author": "Yassin (Daj)",
-  "build": {
-    "appId": "iq.daj.nexa.studio",
-    "asar": true,
-    "directories": {
-      "output": "dist"
-    },
-    "fileAssociations": [
-      {
-        "description": "NEXA source code file",
-        "ext": "nx",
-        "name": "NEXA source file",
-        "role": "Editor"
-      }
-    ],
-    "files": [
-      "main.js",
-      "preload.js",
-      "studio/**",
-      "package.json"
-    ],
-    "productName": "NEXA Studio",
-    "win": {
-      "artifactName": "NEXA-Studio-Windows-${version}-${arch}.${ext}",
-      "icon": "build/icon.ico",
-      "target": [
-        {
-          "arch": [
-            "x64"
-          ],
-          "target": "zip"
+    "author": "Yassin (Daj)",
+    "build": {
+        "appId": "iq.daj.nexa.studio",
+        "asar": true,
+        "directories": {
+            "output": "dist"
+        },
+        "electronLanguages": [
+            "en-US",
+            "ar"
+        ],
+        "fileAssociations": [
+            {
+                "description": "NEXA source code file",
+                "ext": "nx",
+                "name": "NEXA source file",
+                "role": "Editor"
+            }
+        ],
+        "files": [
+            "main.js",
+            "preload.js",
+            "studio/**",
+            "package.json"
+        ],
+        "productName": "NEXA Studio",
+        "win": {
+            "artifactName": "NEXA-Studio-Windows-${version}-${arch}.${ext}",
+            "icon": "build/icon.ico",
+            "target": [
+                {
+                    "arch": [
+                        "x64"
+                    ],
+                    "target": "zip"
+                }
+            ]
         }
-      ]
     },
-    "electronLanguages": [
-      "en-US",
-      "ar"
-    ]
-  },
-  "description": "NEXA Studio desktop app (Electron shell around the bundled offline NEXA Studio web IDE)",
-  "license": "Apache-2.0",
-  "main": "main.js",
-  "name": "nexa-studio-desktop",
-  "private": true,
-  "scripts": {
-    "dist:win": "electron-builder --win zip --x64",
-    "dist:win:portable": "electron-builder --win portable --x64",
-    "smoke": "NEXA_STUDIO_SMOKE=1 electron .",
-    "start": "electron .",
-    "sync": "node scripts/sync-studio.mjs"
-  },
-  "version": "1.0.0",
-  "devDependencies": {
-    "electron": "^45.8.2",
-    "electron-builder": "^26.18.0",
-    "monaco-editor": "0.52.2"
-  }
+    "description": "NEXA Studio desktop app (Electron shell around the bundled offline NEXA Studio web IDE)",
+    "devDependencies": {
+        "electron": "^45.8.2",
+        "electron-builder": "^26.18.0",
+        "monaco-editor": "0.52.2"
+    },
+    "license": "Apache-2.0",
+    "main": "main.js",
+    "name": "nexa-studio-desktop",
+    "private": true,
+    "scripts": {
+        "dist:win": "electron-builder --win zip --x64",
+        "dist:win:portable": "electron-builder --win portable --x64",
+        "smoke": "NEXA_STUDIO_SMOKE=1 electron .",
+        "start": "electron .",
+        "sync": "node scripts/sync-studio.mjs"
+    },
+    "version": "1.2.0"
 }

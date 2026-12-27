@@ -1833,10 +1833,10 @@ fn main() -> i32 {
 }
 
 #[test]
-fn aggregate_equality_native_nx0501_vm_deep() {
-    // Audit of the neighbouring cases: the VM deep-compares
-    // aggregates, so native must refuse with NX0501 (owned and
-    // through a reference alike) instead of comparing addresses.
+fn aggregate_equality_structural_both_targets() {
+    // v0.5: native structural equality matches the VM deep
+    // comparison (owned and through a reference alike), replacing
+    // the old NX0501 refusal.
     let cases = [
         // Owned struct equality.
         r#"
@@ -1846,6 +1846,7 @@ fn main() -> i32 {
     let p: P = P { x: 1, s: "a" };
     let q: P = P { x: 1, s: "a" };
     print(p == q);
+    print(p != q);
     return 0;
 }
 "#,
@@ -1857,6 +1858,7 @@ fn main() -> i32 {
     let p: P = P { x: 1, s: "a" };
     let q: P = P { x: 1, s: "a" };
     print(&p == &q);
+    print(p.s);
     return 0;
 }
 "#,
@@ -1889,21 +1891,9 @@ fn main() -> i32 {
 }
 ",
     ];
-    for source in cases {
-        assert_eq!(run_vm(source), "true\n", "VM deep equality: {source}");
-        let loaded = load(source);
-        let dir = temp_dir("aggregate-eq");
-        let options = CompileOptions {
-            output: dir.join("prog"),
-            ..CompileOptions::default()
-        };
-        match nexa_driver::compile_native(&loaded, &options) {
-            Err(error) => assert!(
-                format!("{error:?}").contains("NX0501"),
-                "expected NX0501, got {error:?} for {source}"
-            ),
-            Ok(_) => panic!("native aggregate equality must be NX0501: {source}"),
-        }
+    let expected = ["true\nfalse\n", "true\na\n", "true\n", "true\n", "true\n"];
+    for (source, expected) in cases.iter().zip(expected) {
+        assert_differential(source, expected);
     }
 }
 
@@ -2229,4 +2219,510 @@ fn closure_and_bound_diagnostics() {
         "{}",
         diagnostics_text(&loaded)
     );
+}
+
+// ---------------------------------------------------------------------
+// v0.5 core language: const String globals, native aggregate
+// equality, static trait bounds, structured-concurrency timeouts.
+// ---------------------------------------------------------------------
+
+#[test]
+fn differential_const_string_globals() {
+    // The const value never appears as a literal in a function body:
+    // native codegen must still emit its string global (this used to
+    // fail at link time with an undefined @.str symbol). Chains and
+    // concatenation in const initializers agree on both targets.
+    let source = r#"
+module main;
+const GREETING: String = "hello const xyz";
+const ALIAS: String = GREETING;
+const JOINED: String = "x" + "y";
+const EMPTY: String = "";
+fn main() -> i32 {
+    print(GREETING);
+    print(ALIAS);
+    print(JOINED);
+    print(EMPTY == "");
+    var s: String = GREETING;
+    s = s + "!";
+    print(s);
+    print(GREETING == "hello const xyz");
+    return 0;
+}
+"#;
+    assert_eq!(
+        run_vm(source),
+        "hello const xyz\nhello const xyz\nxy\ntrue\nhello const xyz!\ntrue\n"
+    );
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "hello const xyz\nhello const xyz\nxy\ntrue\nhello const xyz!\ntrue\n"
+        );
+        let (live, _) = alloc_stats(&stderr);
+        assert_eq!(live, 0, "leaked native allocations: {stderr}");
+    }
+    // Cyclic const initializers are a semantic error, not a backend
+    // failure.
+    let loaded = load(
+        "module main;
+         const A: i64 = B;
+         const B: i64 = A;
+         fn main() -> i32 { print(A); return 0; }",
+    );
+    assert!(
+        diagnostics_text(&loaded).contains("NX0216"),
+        "{}",
+        diagnostics_text(&loaded)
+    );
+}
+
+#[test]
+fn differential_aggregate_equality_deep() {
+    let source = r#"
+module main;
+use std::collections;
+struct Person { name: String, tags: Vector<String>, score: f64 }
+enum Shape { Circle(f64), Rect(f64, f64), Unit }
+struct Node { name: String, kids: Vector<Node> }
+fn make() -> Person {
+    var tags: Vector<String> = ["a", "b"];
+    return Person { name: "ana", tags: tags, score: 1.5 };
+}
+fn same<T: Eq>(a: &T, b: &T) -> bool { return a == b; }
+fn main() -> i32 {
+    let p = make();
+    let q = make();
+    print(p == q);
+    print(p != q);
+    print(make() == make());
+    print(same(&p, &q));
+    print(Shape::Circle(1.0) == Shape::Circle(1.0));
+    print(Shape::Circle(1.0) == Shape::Rect(1.0, 1.0));
+    print(Shape::Unit == Shape::Unit);
+    var inner: Vector<i64> = [1, 2];
+    let some_a: Option<Vector<i64>> = Some(inner);
+    var inner2: Vector<i64> = [1, 2];
+    let some_b: Option<Vector<i64>> = Some(inner2);
+    print(some_a == some_b);
+    let none_a: Option<Vector<i64>> = None;
+    print(some_a == none_a);
+    let ok_a: Result<i64, String> = Ok(3);
+    let ok_b: Result<i64, String> = Ok(3);
+    let err_a: Result<i64, String> = Err("no");
+    print(ok_a == ok_b);
+    print(ok_a == err_a);
+    var nested_a: Vector<Vector<String>> = [["x"], ["y", "z"]];
+    var nested_b: Vector<Vector<String>> = [["x"], ["y", "z"]];
+    print(nested_a == nested_b);
+    var people: Vector<Person> = [make()];
+    print(collections::contains(&people, &q));
+    var kids: Vector<Node> = [Node { name: "kid", kids: [] }];
+    let tree_a = Node { name: "root", kids: kids };
+    var kids2: Vector<Node> = [Node { name: "kid", kids: [] }];
+    let tree_b = Node { name: "root", kids: kids2 };
+    print(tree_a == tree_b);
+    // Float semantics match the VM: NaN is unequal (even to
+    // itself), -0.0 equals 0.0.
+    let nan_a = Person { name: "n", tags: [], score: 0.0 / 0.0 };
+    let nan_b = Person { name: "n", tags: [], score: 0.0 / 0.0 };
+    print(nan_a == nan_b);
+    print(nan_a == nan_a);
+    let neg = Person { name: "n", tags: [], score: -0.0 };
+    let pos = Person { name: "n", tags: [], score: 0.0 };
+    print(neg == pos);
+    // Operands stay owned after comparison (no double-free): both
+    // values are still usable and drop cleanly at scope exit.
+    print(p.name);
+    print(q.tags[1]);
+    var i: i64 = 0;
+    var equal_count: i64 = 0;
+    while i < 100 {
+        if make() == make() { equal_count += 1; }
+        i += 1;
+    }
+    print(equal_count);
+    return 0;
+}
+"#;
+    let expected = "true\nfalse\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\nfalse\ntrue\ntrue\ntrue\nfalse\nfalse\ntrue\nana\nb\n100\n";
+    assert_eq!(run_vm(source), expected, "VM output");
+    if let Some((stdout, stderr, code)) =
+        run_native_env(source, &[], "", &[("NEXA_ALLOC_STATS", "1")])
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected, "native output");
+        let (live, _) = alloc_stats(&stderr);
+        assert_eq!(live, 0, "leaked native allocations: {stderr}");
+    }
+}
+
+#[test]
+fn differential_traits_static_bounds() {
+    let source = r#"
+module main;
+struct Circle { radius: f64 }
+struct Square { side: f64 }
+struct Box<T> { value: T }
+trait Area { fn area(self: &Self) -> f64; }
+trait Named { fn label(self: &Self) -> String; }
+trait Describe { fn describe(self: &Self) -> String; }
+trait Counter {
+    fn bump(self: &mut Self) -> i64;
+    fn clone_it(self: &Self) -> Self;
+}
+struct Count { n: i64 }
+impl Area for Circle { fn area(self: &Self) -> f64 { return self.radius * self.radius; } }
+impl Area for Square { fn area(self: &Self) -> f64 { return self.side * self.side; } }
+impl Named for Circle { fn label(self: &Self) -> String { return "circle"; } }
+impl Named for Square { fn label(self: &Self) -> String { return "square"; } }
+impl Area for i64 { fn area(self: &Self) -> f64 { return *self as f64; } }
+impl<T> Describe for Box<T> { fn describe(self: &Self) -> String { return "boxed"; } }
+impl Counter for Count {
+    fn bump(self: &mut Self) -> i64 { self.n = self.n + 1; return self.n; }
+    fn clone_it(self: &Self) -> Self { return Count { n: self.n }; }
+}
+fn show<T: Area>(x: &T) -> f64 { return x.area(); }
+fn describe<T: Area + Named>(x: &T) -> String { return x.label(); }
+fn forward<T: Area>(x: &T) -> f64 { return show(x); }
+fn describe_box<T: Describe>(x: &T) -> String { return x.describe(); }
+fn bump<T: Counter>(x: &mut T) -> i64 { return x.bump(); }
+fn main() -> i32 {
+    let c = Circle { radius: 2.0 };
+    let s = Square { side: 3.0 };
+    print(show(&c));
+    print(show(&s));
+    print(describe(&c));
+    print(describe(&s));
+    print(forward(&s));
+    var n: i64 = 7;
+    print(show(&n));
+    print(n.area());
+    print(c.area());
+    let b = Box { value: 3 };
+    print(describe_box(&b));
+    var count = Count { n: 10 };
+    print(bump(&mut count));
+    let cloned = count.clone_it();
+    print(cloned.n);
+    return 0;
+}
+"#;
+    assert_differential(source, "4\n9\ncircle\nsquare\n9\n7\n7\n4\nboxed\n11\n11\n");
+}
+
+#[test]
+fn trait_diagnostics() {
+    // Instantiation with a type that does not implement the bound.
+    let loaded = load(
+        "module main;
+         struct Circle { radius: f64 }
+         struct Square { side: f64 }
+         trait Area { fn area(self: &Self) -> f64; }
+         impl Area for Circle { fn area(self: &Self) -> f64 { return 1.0; } }
+         fn show<T: Area>(x: &T) -> f64 { return x.area(); }
+         fn main() -> i32 { let s = Square { side: 1.0 }; print(show(&s)); return 0; }",
+    );
+    let text = diagnostics_text(&loaded);
+    assert!(text.contains("NX0229"), "{text}");
+    assert!(text.contains("impl Area for Square"), "{text}");
+    // Method call on an unbounded generic parameter.
+    let loaded = load(
+        "module main;
+         struct Circle { radius: f64 }
+         trait Area { fn area(self: &Self) -> f64; }
+         impl Area for Circle { fn area(self: &Self) -> f64 { return 1.0; } }
+         fn show<T>(x: &T) -> f64 { return x.area(); }
+         fn main() -> i32 { return 0; }",
+    );
+    let text = diagnostics_text(&loaded);
+    assert!(text.contains("NX0212"), "{text}");
+    assert!(text.contains("<T: Area>"), "{text}");
+    // Concrete type without an impl.
+    let loaded = load(
+        "module main;
+         struct Square { side: f64 }
+         trait Area { fn area(self: &Self) -> f64; }
+         fn main() -> i32 { let s = Square { side: 1.0 }; print(s.area()); return 0; }",
+    );
+    let text = diagnostics_text(&loaded);
+    assert!(text.contains("NX0212"), "{text}");
+    assert!(text.contains("does not implement trait `Area`"), "{text}");
+    // Missing / mismatched / extra impl methods, duplicate impl.
+    let loaded = load(
+        "module main;
+         struct Circle { radius: f64 }
+         trait Area { fn area(self: &Self) -> f64; fn name(self: &Self) -> String; }
+         impl Area for Circle {
+             fn area(self: &Self) -> i64 { return 1; }
+             fn extra(self: &Self) -> i64 { return 2; }
+         }
+         impl Area for Circle {
+             fn area(self: &Self) -> f64 { return 1.0; }
+             fn name(self: &Self) -> String { return \"c\"; }
+         }
+         fn main() -> i32 { return 0; }",
+    );
+    let text = diagnostics_text(&loaded);
+    assert!(text.contains("missing method `name`"), "{text}");
+    assert!(text.contains("does not match trait `Area`"), "{text}");
+    assert!(text.contains("not declared in trait `Area`"), "{text}");
+    assert!(text.contains("duplicate implementation"), "{text}");
+    // Unknown bound and bound naming a non-trait.
+    let loaded = load(
+        "module main;
+         struct Circle { radius: f64 }
+         fn a<T: Bogus>(x: &T) -> i64 { return 0; }
+         fn b<T: Circle>(x: &T) -> i64 { return 0; }
+         fn main() -> i32 { return 0; }",
+    );
+    let text = diagnostics_text(&loaded);
+    assert!(text.contains("unknown bound `Bogus`"), "{text}");
+    assert!(text.contains("is not a trait"), "{text}");
+    // Generic traits and receiver-less trait methods are diagnosed.
+    let loaded = load(
+        "module main;
+         trait Convert<T> { fn convert(self: &Self) -> T; }
+         trait Maker { fn make() -> i64; }
+         fn main() -> i32 { return 0; }",
+    );
+    let text = diagnostics_text(&loaded);
+    assert!(text.contains("generic traits are not supported"), "{text}");
+    assert!(text.contains("must take `self: &Self`"), "{text}");
+    // dyn Trait / async fn get explicit diagnostics.
+    let loaded = load(
+        "module main;
+         trait Area { fn area(self: &Self) -> f64; }
+         fn main() -> i32 { let x: &dyn Area = todo; return 0; }",
+    );
+    assert!(
+        diagnostics_text(&loaded).contains("`dyn Trait` trait objects are not supported"),
+        "{}",
+        diagnostics_text(&loaded)
+    );
+    let loaded = load(
+        "module main;
+         async fn work() -> i64 { return 1; }
+         fn main() -> i32 { return 0; }",
+    );
+    assert!(
+        diagnostics_text(&loaded).contains("`async fn` is not supported"),
+        "{}",
+        diagnostics_text(&loaded)
+    );
+}
+
+#[test]
+fn differential_concurrency_timeouts() {
+    // Native uses real time, the VM a virtual clock; the margins
+    // (10-50 ms work vs 2000 ms timeouts) keep both deterministic.
+    let source = r#"
+module main;
+task fn producer(ch: Channel<i64>, delay: i64, value: i64) -> i64 {
+    sleep_ms(delay);
+    ch.send(value);
+    return value;
+}
+task fn slow() -> String { sleep_ms(5000); return "slow"; }
+task fn quick() -> String { sleep_ms(10); return "quick"; }
+fn show(o: Option<i64>) {
+    match o { Some(v) => print(v), None => print("none") }
+}
+fn main() -> i32 {
+    let ch: Channel<i64> = channel();
+    show(ch.try_recv());
+    ch.send(1);
+    show(ch.try_recv());
+    show(ch.try_recv());
+    show(ch.recv_timeout(0));
+    let h1 = spawn producer(ch.clone(), 30, 42);
+    show(ch.recv_timeout(2000));
+    print(await h1);
+    let h2 = spawn producer(ch.clone(), 300, 7);
+    show(ch.recv_timeout(50));
+    show(ch.recv_timeout(2000));
+    print(await h2);
+    ch.close();
+    show(ch.recv_timeout(10));
+    show(ch.try_recv());
+    let a = spawn quick();
+    match a.await_timeout(2000) { Some(v) => print(v), None => print("timeout") }
+    let b = spawn slow();
+    match b.await_timeout(50) { Some(v) => print(v), None => print("timeout") }
+    return 0;
+}
+"#;
+    assert_differential(
+        source,
+        "none\n1\nnone\nnone\n42\n42\nnone\n7\n7\nnone\nnone\nquick\ntimeout\n",
+    );
+}
+
+#[test]
+fn differential_concurrency_cancellation_and_bounded() {
+    let source = r#"
+module main;
+task fn sender(ch: Channel<String>) -> i64 {
+    ch.send("first");
+    ch.send("second");
+    return 9;
+}
+task fn sleeper(ch: Channel<i64>) -> i64 {
+    sleep_ms(5000);
+    ch.send(99);
+    return 99;
+}
+fn main() -> i32 {
+    // Bounded channel: try_recv frees the slot a blocked sender
+    // is waiting for.
+    let ch: Channel<String> = channel_bounded(1);
+    let h = spawn sender(ch.clone());
+    sleep_ms(20);
+    match ch.try_recv() { Some(v) => print(v), None => print("none") }
+    match ch.recv_timeout(2000) { Some(v) => print(v), None => print("none") }
+    print(await h);
+    // await_timeout cancels the sleeper: it never sends.
+    let ch2: Channel<i64> = channel();
+    let s = spawn sleeper(ch2.clone());
+    match s.await_timeout(30) { Some(v) => print(v), None => print("timeout") }
+    match ch2.recv_timeout(100) { Some(v) => print(v), None => print("no-send") }
+    // Borrowed receivers work through &Channel / &Task parameters.
+    let ch3: Channel<i64> = channel();
+    ch3.send(3);
+    print(poll(&ch3));
+    return 0;
+}
+fn poll(ch: &Channel<i64>) -> i64 {
+    var out: i64 = -1;
+    match ch.try_recv() { Some(v) => out = v, None => out = -1 }
+    return out;
+}
+"#;
+    assert_differential(source, "first\nsecond\n9\ntimeout\nno-send\n3\n");
+    // await_timeout on a borrowed handle is a semantic error: it
+    // consumes the handle like `await`.
+    let loaded = load(
+        "module main;
+         task fn w() -> i64 { return 1; }
+         fn peek(h: &Task<i64>) -> i64 {
+             var out: i64 = 0;
+             match h.await_timeout(10) { Some(v) => out = v, None => out = -1 }
+             return out;
+         }
+         fn main() -> i32 { return 0; }",
+    );
+    assert!(
+        diagnostics_text(&loaded).contains("NX0217"),
+        "{}",
+        diagnostics_text(&loaded)
+    );
+}
+
+#[test]
+fn differential_task_group_and_select() {
+    let source = r#"
+module main;
+use std::concurrency;
+task fn worker(id: i64) -> i64 { sleep_ms(id * 10); return id * 14; }
+task fn slow() -> i64 { sleep_ms(5000); return 1; }
+fn main() -> i32 {
+    var group: concurrency::TaskGroup<i64> = concurrency::group_new();
+    concurrency::group_add(&mut group, spawn worker(1));
+    concurrency::group_add(&mut group, spawn worker(2));
+    concurrency::group_add(&mut group, spawn worker(3));
+    print(concurrency::group_len(&group));
+    let results = concurrency::group_join(group);
+    print(results[0]);
+    print(results[1]);
+    print(results[2]);
+    var group2: concurrency::TaskGroup<i64> = concurrency::group_new();
+    concurrency::group_add(&mut group2, spawn slow());
+    concurrency::group_add(&mut group2, spawn slow());
+    print(concurrency::group_cancel_all(&group2));
+    let a: Channel<i64> = channel();
+    let b: Channel<String> = channel();
+    b.send("bee");
+    match concurrency::select2(&a, &b, 100) {
+        concurrency::Select2::First(v) => print(v),
+        concurrency::Select2::Second(v) => print(v),
+        concurrency::Select2::Timeout => print("timeout")
+    }
+    // Both ready: the first channel wins.
+    a.send(1);
+    b.send("two");
+    match concurrency::select2(&a, &b, 100) {
+        concurrency::Select2::First(v) => print(v),
+        concurrency::Select2::Second(v) => print(v),
+        concurrency::Select2::Timeout => print("timeout")
+    }
+    // Drain b, then select times out.
+    match b.try_recv() { Some(v) => print(v), None => print("none") }
+    match concurrency::select2(&a, &b, 30) {
+        concurrency::Select2::First(v) => print(v),
+        concurrency::Select2::Second(v) => print(v),
+        concurrency::Select2::Timeout => print("timeout")
+    }
+    return 0;
+}
+"#;
+    assert_differential(source, "3\n14\n28\n42\n2\nbee\n1\ntwo\ntimeout\n");
+}
+
+#[test]
+fn trait_bounds_across_modules() {
+    // Trait defined in a sibling module, implemented there for its
+    // own type and in main for a local type; the bounded generic
+    // from the sibling module dispatches to both impls.
+    let dir = temp_dir("trait-xmod");
+    std::fs::write(
+        dir.join("shapes.nx"),
+        r"
+module shapes;
+pub trait Area { fn area(self: &Self) -> f64; }
+pub struct Circle { pub radius: f64 }
+impl Area for Circle {
+    fn area(self: &Self) -> f64 { return self.radius * self.radius; }
+}
+pub fn show<T: Area>(x: &T) -> f64 { return x.area(); }
+",
+    )
+    .expect("write shapes");
+    let entry = dir.join("main.nx");
+    std::fs::write(
+        &entry,
+        r"
+module main;
+use shapes;
+struct Square { side: f64 }
+impl shapes::Area for Square {
+    fn area(self: &Self) -> f64 { return self.side * self.side; }
+}
+fn main() -> i32 {
+    let c = shapes::Circle { radius: 2.0 };
+    let s = Square { side: 3.0 };
+    print(shapes::show(&c));
+    print(shapes::show(&s));
+    return 0;
+}
+",
+    )
+    .expect("write entry");
+    let loaded = nexa_driver::load_program(&entry, &[]);
+    let output = nexa_driver::run_vm(&loaded, VmConfig::default())
+        .unwrap_or_else(|e| panic!("{e:?}\n{}", diagnostics_text(&loaded)));
+    assert_eq!(output.stdout, "4\n9\n");
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let exe = dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
+        let options = CompileOptions {
+            output: exe.clone(),
+            ..CompileOptions::default()
+        };
+        nexa_driver::compile_native(&loaded, &options)
+            .unwrap_or_else(|e| panic!("{e:?}\n{}", diagnostics_text(&loaded)));
+        let run = Command::new(&exe).output().expect("run native program");
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "4\n9\n");
+    }
 }

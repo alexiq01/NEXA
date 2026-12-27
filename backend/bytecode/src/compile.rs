@@ -461,9 +461,19 @@ impl BodyCompiler<'_, '_> {
                     self.emit(Instruction::Trap, span);
                     return;
                 }
-                "sleep_ms" | "yield_now" | "channel" | "channel_bounded" | "channel_send"
-                | "channel_recv" | "channel_close" | "channel_clone" | "task_cancel"
-                | "task_is_done" => {
+                "sleep_ms"
+                | "yield_now"
+                | "channel"
+                | "channel_bounded"
+                | "channel_send"
+                | "channel_recv"
+                | "channel_try_recv"
+                | "channel_recv_timeout"
+                | "channel_close"
+                | "channel_clone"
+                | "task_cancel"
+                | "task_is_done"
+                | "task_await_timeout" => {
                     if !destination.projections.is_empty() {
                         self.place_address(destination);
                     }
@@ -477,9 +487,12 @@ impl BodyCompiler<'_, '_> {
                         "channel_bounded" => Instruction::ChannelBounded,
                         "channel_send" => Instruction::ChannelSend,
                         "channel_recv" => Instruction::ChannelRecv,
+                        "channel_try_recv" => Instruction::ChannelTryRecv,
+                        "channel_recv_timeout" => Instruction::ChannelRecvTimeout,
                         "channel_close" => Instruction::ChannelClose,
                         "channel_clone" => Instruction::ChannelClone,
                         "task_cancel" => Instruction::TaskCancel,
+                        "task_await_timeout" => Instruction::TaskAwaitTimeout,
                         _ => Instruction::TaskIsDone,
                     };
                     self.emit(instr, span);
@@ -878,6 +891,26 @@ impl BodyCompiler<'_, '_> {
                     }),
                     (UnaryOp::Neg, Constant::Float(v)) => Some(Constant::Float(-v)),
                     (UnaryOp::Not, Constant::Bool(v)) => Some(Constant::Bool(!v)),
+                    (
+                        UnaryOp::BitNot,
+                        Constant::Int {
+                            magnitude,
+                            negative,
+                            tag,
+                        },
+                    ) => {
+                        let int = const_int_value(&Constant::Int {
+                            magnitude,
+                            negative,
+                            tag,
+                        })?;
+                        let value = !int;
+                        Some(Constant::Int {
+                            magnitude: value.unsigned_abs(),
+                            negative: value < 0,
+                            tag,
+                        })
+                    }
                     _ => None,
                 }
             }
@@ -1041,35 +1074,90 @@ fn const_int_value(constant: &Constant) -> Option<i128> {
     }
 }
 
+/// Constant folding for `const` initializers. Mirrors the native
+/// backend's evaluator so both targets accept exactly the same
+/// constant expressions (literals, other consts, integer/float
+/// arithmetic, string concatenation, comparisons/logical operators).
+#[allow(clippy::float_cmp)]
 fn eval_const_binary(op: BinaryOp, left: &Constant, right: &Constant) -> Option<Constant> {
-    if let (Constant::Float(a), Constant::Float(b)) = (left, right) {
-        let value = match op {
-            BinaryOp::Add => a + b,
-            BinaryOp::Sub => a - b,
-            BinaryOp::Mul => a * b,
-            BinaryOp::Div => a / b,
-            BinaryOp::Rem => a % b,
-            _ => return None,
-        };
-        return Some(Constant::Float(value));
+    use BinaryOp as B;
+    match (left, right) {
+        (Constant::Str(a), Constant::Str(b)) => {
+            return match op {
+                B::Add => Some(Constant::Str(format!("{a}{b}"))),
+                B::Eq => Some(Constant::Bool(a == b)),
+                B::NotEq => Some(Constant::Bool(a != b)),
+                B::Lt => Some(Constant::Bool(a < b)),
+                B::LtEq => Some(Constant::Bool(a <= b)),
+                B::Gt => Some(Constant::Bool(a > b)),
+                B::GtEq => Some(Constant::Bool(a >= b)),
+                _ => None,
+            };
+        }
+        (Constant::Bool(a), Constant::Bool(b)) => {
+            return match op {
+                B::And => Some(Constant::Bool(*a && *b)),
+                B::Or => Some(Constant::Bool(*a || *b)),
+                B::Eq => Some(Constant::Bool(a == b)),
+                B::NotEq => Some(Constant::Bool(a != b)),
+                _ => None,
+            };
+        }
+        (Constant::Char(a), Constant::Char(b)) => {
+            return match op {
+                B::Eq => Some(Constant::Bool(a == b)),
+                B::NotEq => Some(Constant::Bool(a != b)),
+                B::Lt => Some(Constant::Bool(a < b)),
+                B::LtEq => Some(Constant::Bool(a <= b)),
+                B::Gt => Some(Constant::Bool(a > b)),
+                B::GtEq => Some(Constant::Bool(a >= b)),
+                _ => None,
+            };
+        }
+        (Constant::Float(a), Constant::Float(b)) => {
+            return match op {
+                B::Add => Some(Constant::Float(a + b)),
+                B::Sub => Some(Constant::Float(a - b)),
+                B::Mul => Some(Constant::Float(a * b)),
+                B::Div => Some(Constant::Float(a / b)),
+                B::Rem => Some(Constant::Float(a % b)),
+                B::Eq => Some(Constant::Bool(a == b)),
+                B::NotEq => Some(Constant::Bool(a != b)),
+                B::Lt => Some(Constant::Bool(a < b)),
+                B::LtEq => Some(Constant::Bool(a <= b)),
+                B::Gt => Some(Constant::Bool(a > b)),
+                B::GtEq => Some(Constant::Bool(a >= b)),
+                _ => None,
+            };
+        }
+        _ => {}
     }
     let a = const_int_value(left)?;
     let b = const_int_value(right)?;
+    match op {
+        B::Eq => return Some(Constant::Bool(a == b)),
+        B::NotEq => return Some(Constant::Bool(a != b)),
+        B::Lt => return Some(Constant::Bool(a < b)),
+        B::LtEq => return Some(Constant::Bool(a <= b)),
+        B::Gt => return Some(Constant::Bool(a > b)),
+        B::GtEq => return Some(Constant::Bool(a >= b)),
+        _ => {}
+    }
     let tag = match left {
         Constant::Int { tag, .. } => *tag,
         _ => TypeTag::Other,
     };
     let value = match op {
-        BinaryOp::Add => a.checked_add(b)?,
-        BinaryOp::Sub => a.checked_sub(b)?,
-        BinaryOp::Mul => a.checked_mul(b)?,
-        BinaryOp::Div => a.checked_div(b)?,
-        BinaryOp::Rem => a.checked_rem(b)?,
-        BinaryOp::BitAnd => a & b,
-        BinaryOp::BitOr => a | b,
-        BinaryOp::BitXor => a ^ b,
-        BinaryOp::Shl => a.checked_shl(u32::try_from(b).ok()?)?,
-        BinaryOp::Shr => a.checked_shr(u32::try_from(b).ok()?)?,
+        B::Add => a.checked_add(b)?,
+        B::Sub => a.checked_sub(b)?,
+        B::Mul => a.checked_mul(b)?,
+        B::Div => a.checked_div(b)?,
+        B::Rem => a.checked_rem(b)?,
+        B::BitAnd => a & b,
+        B::BitOr => a | b,
+        B::BitXor => a ^ b,
+        B::Shl => a.checked_shl(u32::try_from(b).ok()?)?,
+        B::Shr => a.checked_shr(u32::try_from(b).ok()?)?,
         _ => return None,
     };
     Some(Constant::Int {

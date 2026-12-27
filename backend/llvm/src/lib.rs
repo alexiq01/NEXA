@@ -58,10 +58,13 @@
 //! (function value in an environment slot). `Vector<T>` is generic:
 //! elements are opaque byte blocks in the runtime vector, pushed/
 //! popped/swapped/dropped through the `nexa_vec_*_bytes` runtime
-//! functions with generated element drop glue. Not yet supported:
-//! aggregate
-//! equality (`==` on structs/enums/vectors/tuples/arrays, owned or
-//! through a reference), which is `NX0501`. Values live across a panic are not dropped
+//! functions with generated element drop glue. Aggregate equality
+//! (v0.5: `==`/`!=` on structs/enums/`Option`/`Result`/`Vector<T>`/
+//! tuples/arrays/ranges, owned or through a reference) is structural,
+//! generated as per-type equality glue matching the VM's
+//! `values_equal` (exact float equality, string content, channel/
+//! task/pointer identity, 512-deep recursion cap); equality borrows
+//! its operands and frees nothing. Values live across a panic are not dropped
 //! (panic unwinds by longjmp/exit, not through destructors).
 //! The VM target does not support native FFI at all (see
 //! `nexa_ffi::check_target`).
@@ -146,6 +149,7 @@ const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
     declare ptr @nexa_alloc(i64)\n\
     declare ptr @nexa_task_spawn(ptr, ptr, ptr, i64)\n\
     declare ptr @nexa_task_await(ptr)\n\
+    declare ptr @nexa_task_await_timeout(ptr, i64)\n\
     declare void @nexa_task_await_finish(ptr)\n\
     declare void @nexa_task_release(ptr)\n\
     declare void @nexa_free_owned(ptr)\n\
@@ -157,6 +161,8 @@ const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
     declare ptr @nexa_channel_new(i64, i64)\n\
     declare i32 @nexa_channel_send(ptr, ptr)\n\
     declare i32 @nexa_channel_recv(ptr, ptr)\n\
+    declare i32 @nexa_channel_try_recv(ptr, ptr)\n\
+    declare i32 @nexa_channel_recv_timeout(ptr, ptr, i64)\n\
     declare void @nexa_channel_close(ptr)\n\
     declare ptr @nexa_channel_clone(ptr)\n\
     declare void @nexa_channel_release(ptr, ptr)\n\
@@ -223,17 +229,20 @@ const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
     declare i64 @nexa_tcp_local_port(i64)\n\
     declare i32 @snprintf(ptr, i64, ptr, ...)\n";
 
-const RUNTIME_BUILTINS: [&str; 10] = [
+const RUNTIME_BUILTINS: [&str; 13] = [
     "sleep_ms",
     "yield_now",
     "channel",
     "channel_bounded",
     "channel_send",
     "channel_recv",
+    "channel_try_recv",
+    "channel_recv_timeout",
     "channel_close",
     "channel_clone",
     "task_cancel",
     "task_is_done",
+    "task_await_timeout",
 ];
 
 /// Does this program need the native runtime library linked?
@@ -354,6 +363,13 @@ fn place_has_index(place: &Place) -> bool {
         .any(|projection| matches!(projection, Projection::Index(_)))
 }
 
+fn deref_ty(ty: &Ty) -> &Ty {
+    match ty {
+        Ty::Reference { inner, .. } => deref_ty(inner),
+        other => other,
+    }
+}
+
 fn operand_needs_runtime(operand: &Operand) -> bool {
     operand.place().is_some_and(place_has_index)
 }
@@ -372,17 +388,24 @@ fn rvalue_needs_runtime(rvalue: &Rvalue) -> bool {
                     _ => false,
                 }
             }
-            derefs_to_str(lhs.ty())
+            // Aggregate equality glue calls the runtime string/vector
+            // helpers, so it needs the runtime linked and declared.
+            matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
                 && matches!(
-                    op,
-                    BinaryOp::Add
-                        | BinaryOp::Eq
-                        | BinaryOp::NotEq
-                        | BinaryOp::Lt
-                        | BinaryOp::LtEq
-                        | BinaryOp::Gt
-                        | BinaryOp::GtEq
+                    deref_ty(lhs.ty()),
+                    Ty::Named { .. } | Ty::Tuple(_) | Ty::Array { .. } | Ty::Range { .. }
                 )
+                || derefs_to_str(lhs.ty())
+                    && matches!(
+                        op,
+                        BinaryOp::Add
+                            | BinaryOp::Eq
+                            | BinaryOp::NotEq
+                            | BinaryOp::Lt
+                            | BinaryOp::LtEq
+                            | BinaryOp::Gt
+                            | BinaryOp::GtEq
+                    )
                 || operand_needs_runtime(lhs)
                 || operand_needs_runtime(rhs)
         }
@@ -665,6 +688,10 @@ struct Emitter<'a> {
     /// for moved-from places, so a later drop is a no-op).
     glue: Vec<(String, Ty, bool)>,
     glue_ids: HashMap<String, String>,
+    /// Structural-equality glue functions to emit, in registration
+    /// order: (function name, aggregate type). See `aggregate_eq`.
+    eq_glue: Vec<(String, Ty)>,
+    eq_ids: HashMap<String, String>,
     /// Closure wrapper/trampoline functions to emit: (name, params,
     /// return, target symbol for a named-function wrapper; `None`
     /// for a trampoline that loads the code pointer from its
@@ -688,6 +715,8 @@ impl<'a> Emitter<'a> {
             diverged: false,
             glue: Vec::new(),
             glue_ids: HashMap::new(),
+            eq_glue: Vec::new(),
+            eq_ids: HashMap::new(),
             wrappers: Vec::new(),
             wrapper_ids: HashMap::new(),
         }
@@ -841,6 +870,7 @@ impl<'a> Emitter<'a> {
             self.emit_glue();
             self.emit_main_wrapper();
         }
+        self.emit_eq_glue();
         self.emit_wrappers();
     }
 
@@ -1176,7 +1206,19 @@ impl<'a> Emitter<'a> {
 
     fn collect_strings(&mut self) {
         // Collect string literals first so globals can be emitted up top.
+        // `const X: String = "..."` values only appear in
+        // `mir.constants`, not in any function body: without collecting
+        // them here, `const_ref` would allocate a fresh `@.str.N`
+        // global after the header was emitted and the link would fail
+        // with an undefined value.
         let mut found = Vec::new();
+        for constant in &self.mir.constants {
+            if let Some(Constant::String(value)) =
+                const_expr_value(&constant.value, &self.mir.constants, 0)
+            {
+                found.push(value);
+            }
+        }
         for body in &self.mir.functions {
             for block in &body.blocks {
                 for stmt in &block.statements {
@@ -2179,7 +2221,7 @@ impl<'a> Emitter<'a> {
             .find(|c| c.name == name)
             .map(|c| c.value.clone());
         if let Some(expr) = found {
-            if let Some(constant) = const_expr_value(&expr) {
+            if let Some(constant) = const_expr_value(&expr, &self.mir.constants, 0) {
                 self.constant(&constant, ty)
             } else {
                 self.unsupported(&format!("const `{name}` initializer"), expr.span);
@@ -2573,6 +2615,11 @@ impl<'a> Emitter<'a> {
             &lhs_ty,
             Ty::Named { name, .. } if name == "Channel"
         ) {
+            if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+                return self.aggregate_eq(op, lhs, rhs, span);
+            }
+            // Ordering comparisons of aggregates are rejected by
+            // semantic analysis; this is a defensive fallback.
             self.unsupported(
                 &format!("equality/comparison of aggregate type {lhs_ty}"),
                 span,
@@ -2813,8 +2860,8 @@ impl<'a> Emitter<'a> {
     /// (raw pointers, function values, task handles, channels)
     /// compare by identity, as on the VM. Aggregate pointees
     /// (structs/enums/`Option`/`Result`/`Vector`/tuples/arrays)
-    /// remain `NX0501`, exactly like owned aggregate equality —
-    /// never a silent address comparison.
+    /// compare structurally via equality glue, exactly like owned
+    /// aggregate equality — never a silent address comparison.
     fn pointee_eq(
         &mut self,
         op: BinaryOp,
@@ -2877,9 +2924,539 @@ impl<'a> Emitter<'a> {
                 self.ptr_eq_values(op, &left, &right)
             }
             _ => {
-                self.unsupported(&format!("equality/comparison of aggregate type {ty}"), span);
-                "0".to_owned()
+                // Aggregate pointee: structural comparison of the
+                // values at the two addresses, like owned equality.
+                if self.eq_supported(ty) {
+                    let equal = self.eq_value_at(ty, left_addr, right_addr, "0");
+                    if op == BinaryOp::Eq {
+                        equal
+                    } else {
+                        let out = self.fresh();
+                        self.line(format!("  {out} = xor i8 {equal}, 1"));
+                        out
+                    }
+                } else {
+                    self.unsupported(&format!("equality/comparison of aggregate type {ty}"), span);
+                    "0".to_owned()
+                }
             }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Aggregate equality (v0.5): structural `==`/`!=` for structs,
+    // enums, `Option`/`Result`, `Vector<T>`, tuples, arrays and
+    // ranges, matching the VM's `values_equal` exactly:
+    // - fields/elements compare recursively (strings by content,
+    //   floats by exact `fcmp oeq`, so NaN != NaN and -0.0 == 0.0);
+    // - enums compare tag first, then the active variant's payload;
+    // - vectors compare length, then elements in order (no identity
+    //   shortcut: a vector containing NaN is not equal to itself);
+    // - references compare pointees, with the VM's identity shortcut
+    //   (the same reference is equal without recursing);
+    // - channels, task handles, raw pointers and function values
+    //   compare by identity;
+    // - recursion depth is capped at 512 like the VM, so cyclic
+    //   reference graphs terminate with `false` instead of
+    //   overflowing the stack.
+    // Equality borrows both operands: nothing is freed or nulled
+    // here except a genuinely moved operand, which the comparison
+    // consumes (dropped after comparing), exactly like the scalar
+    // `operand` move path. Copy operands (the normal `a == b` read)
+    // keep their owners and their scope-exit drops.
+    // -----------------------------------------------------------------
+
+    /// Whether structural equality glue can be generated for `ty`.
+    /// Closures (rejected semantically), unknown/generic leftovers,
+    /// opaque and infinite-size recursive types stay `NX0501`.
+    fn eq_supported(&self, ty: &Ty) -> bool {
+        fn inner(
+            emitter: &Emitter<'_>,
+            ty: &Ty,
+            visiting: &mut std::collections::HashSet<String>,
+        ) -> bool {
+            match ty {
+                Ty::Unit
+                | Ty::Bool
+                | Ty::Char
+                | Ty::Int(_)
+                | Ty::Float(_)
+                | Ty::Str
+                | Ty::Pointer { .. }
+                | Ty::Fn { .. }
+                | Ty::TaskHandle(_) => true,
+                Ty::FnPointer { extern_c, .. } => *extern_c,
+                Ty::Reference { inner: pointee, .. } => inner(emitter, pointee, visiting),
+                Ty::Tuple(items) => items.iter().all(|item| inner(emitter, item, visiting)),
+                Ty::Array { element, len } => len.is_some() && inner(emitter, element, visiting),
+                Ty::Range { element, .. } => inner(emitter, element, visiting),
+                Ty::Named { name, args } => match name.as_str() {
+                    "Channel" => true,
+                    "Vector" => {
+                        let elem = args.first().cloned().unwrap_or(Ty::Unknown);
+                        emitter.layout(&elem).is_some() && inner(emitter, &elem, visiting)
+                    }
+                    "Option" | "Result" => args.iter().all(|arg| inner(emitter, arg, visiting)),
+                    _ => {
+                        if emitter.layout(ty).is_none() {
+                            return false;
+                        }
+                        if !visiting.insert(name.clone()) {
+                            // Recursive through a Vector/reference:
+                            // the glue function recurses at runtime
+                            // over a finite value.
+                            return true;
+                        }
+                        let ok = match emitter.mir.type_defs.get(name) {
+                            Some(TypeDef::Struct {
+                                fields, generics, ..
+                            }) => {
+                                generics.is_empty()
+                                    && fields
+                                        .iter()
+                                        .all(|(_, field_ty)| inner(emitter, field_ty, visiting))
+                            }
+                            Some(TypeDef::Enum { generics, .. }) => {
+                                generics.is_empty()
+                                    && emitter.enum_variants(ty).is_some_and(|variants| {
+                                        variants
+                                            .iter()
+                                            .flatten()
+                                            .all(|field_ty| inner(emitter, field_ty, visiting))
+                                    })
+                            }
+                            None => false,
+                        };
+                        visiting.remove(name);
+                        ok
+                    }
+                },
+                Ty::Unknown => false,
+            }
+        }
+        inner(self, ty, &mut std::collections::HashSet::new())
+    }
+
+    /// Name of the equality glue function for an aggregate type,
+    /// registering it for emission.
+    fn eq_glue_name(&mut self, ty: &Ty) -> String {
+        let key = format!("{ty:?}");
+        if let Some(name) = self.eq_ids.get(&key) {
+            return name.clone();
+        }
+        let name = format!("nexa_eq_{}", self.eq_glue.len());
+        self.eq_ids.insert(key, name.clone());
+        self.eq_glue.push((name.clone(), ty.clone()));
+        name
+    }
+
+    /// Emit every registered equality glue function. Nested
+    /// aggregates register more glue while emitting, so this drains
+    /// the registry by index (like `emit_glue`).
+    fn emit_eq_glue(&mut self) {
+        let mut index = 0;
+        while index < self.eq_glue.len() {
+            let (name, ty) = self.eq_glue[index].clone();
+            index += 1;
+            self.tmp = 0;
+            self.lines = Vec::new();
+            self.body = None;
+            self.line("entry:".to_owned());
+            // VM parity: values nested deeper than 512 compare unequal.
+            let too_deep = self.fresh();
+            self.line(format!("  {too_deep} = icmp sgt i64 %depth, 512"));
+            self.line(format!(
+                "  br i1 {too_deep}, label %eq_too_deep, label %eq_body"
+            ));
+            self.line("eq_too_deep:".to_owned());
+            self.line("  ret i32 0".to_owned());
+            self.line("eq_body:".to_owned());
+            self.emit_eq_body(&ty);
+            let _ = writeln!(
+                self.out,
+                "define i32 @{name}(ptr %a, ptr %b, i64 %depth) {{"
+            );
+            for line in std::mem::take(&mut self.lines) {
+                self.out.push_str(&line);
+                self.out.push('\n');
+            }
+            self.out.push_str("}\n\n");
+        }
+    }
+
+    /// Branch to `%eq_fail` when the i8 equality value `value` is 0.
+    fn eq_require(&mut self, value: &str) {
+        let cmp = self.fresh();
+        self.line(format!("  {cmp} = icmp ne i8 {value}, 0"));
+        let id = self.tmp;
+        self.tmp += 1;
+        self.line(format!("  br i1 {cmp}, label %eq_next{id}, label %eq_fail"));
+        self.line(format!("eq_next{id}:"));
+    }
+
+    /// Body of one equality glue function: compare the values of
+    /// type `ty` at `%a`/`%b`, `ret i32 1` when equal, branch to
+    /// `%eq_fail` (ret 0) otherwise. Always terminates the function.
+    #[allow(clippy::too_many_lines)]
+    fn emit_eq_body(&mut self, ty: &Ty) {
+        match ty {
+            Ty::Tuple(items) => {
+                let agg_ty = self.llvm_ty(ty);
+                for (index, item) in items.iter().enumerate() {
+                    let left = self.fresh();
+                    self.line(format!(
+                        "  {left} = getelementptr inbounds {agg_ty}, ptr %a, i64 0, i32 {index}"
+                    ));
+                    let right = self.fresh();
+                    self.line(format!(
+                        "  {right} = getelementptr inbounds {agg_ty}, ptr %b, i64 0, i32 {index}"
+                    ));
+                    let item = item.clone();
+                    let equal = self.eq_value_at(&item, &left, &right, "%depth");
+                    self.eq_require(&equal);
+                }
+            }
+            Ty::Range { element, .. } => {
+                let agg_ty = self.llvm_ty(ty);
+                for index in 0..2 {
+                    let left = self.fresh();
+                    self.line(format!(
+                        "  {left} = getelementptr inbounds {agg_ty}, ptr %a, i64 0, i32 {index}"
+                    ));
+                    let right = self.fresh();
+                    self.line(format!(
+                        "  {right} = getelementptr inbounds {agg_ty}, ptr %b, i64 0, i32 {index}"
+                    ));
+                    let element = (**element).clone();
+                    let equal = self.eq_value_at(&element, &left, &right, "%depth");
+                    self.eq_require(&equal);
+                }
+            }
+            Ty::Array { element, len } => {
+                let count = len.unwrap_or(0);
+                let elem_ty = self.llvm_ty(element);
+                let index_slot = self.fresh();
+                self.line(format!("  {index_slot} = alloca i64, align 8"));
+                self.line(format!("  store i64 0, ptr {index_slot}"));
+                let id = self.tmp;
+                self.tmp += 1;
+                self.line(format!("  br label %eq_arr_loop{id}"));
+                self.line(format!("eq_arr_loop{id}:"));
+                let index = self.fresh();
+                self.line(format!("  {index} = load i64, ptr {index_slot}"));
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ult i64 {index}, {count}"));
+                self.line(format!(
+                    "  br i1 {cmp}, label %eq_arr_body{id}, label %eq_pass"
+                ));
+                self.line(format!("eq_arr_body{id}:"));
+                let left = self.fresh();
+                self.line(format!(
+                    "  {left} = getelementptr inbounds {elem_ty}, ptr %a, i64 {index}"
+                ));
+                let right = self.fresh();
+                self.line(format!(
+                    "  {right} = getelementptr inbounds {elem_ty}, ptr %b, i64 {index}"
+                ));
+                let element = (**element).clone();
+                let equal = self.eq_value_at(&element, &left, &right, "%depth");
+                self.eq_require(&equal);
+                let next = self.fresh();
+                self.line(format!("  {next} = add i64 {index}, 1"));
+                self.line(format!("  store i64 {next}, ptr {index_slot}"));
+                self.line(format!("  br label %eq_arr_loop{id}"));
+                self.line("eq_pass:".to_owned());
+                self.line("  ret i32 1".to_owned());
+                self.line("eq_fail:".to_owned());
+                self.line("  ret i32 0".to_owned());
+                return;
+            }
+            Ty::Named { name, args } if name == "Vector" => {
+                let elem = args.first().cloned().unwrap_or(Ty::Unknown);
+                let elem_size = self.elem_storage_size(&elem, Span::new(0, 0));
+                let left_vec = self.fresh();
+                self.line(format!("  {left_vec} = load ptr, ptr %a"));
+                let right_vec = self.fresh();
+                self.line(format!("  {right_vec} = load ptr, ptr %b"));
+                let left_len = self.fresh();
+                self.line(format!(
+                    "  {left_len} = call i64 @nexa_vec_len(ptr {left_vec})"
+                ));
+                let right_len = self.fresh();
+                self.line(format!(
+                    "  {right_len} = call i64 @nexa_vec_len(ptr {right_vec})"
+                ));
+                let len_cmp = self.fresh();
+                self.line(format!("  {len_cmp} = icmp eq i64 {left_len}, {right_len}"));
+                self.line(format!(
+                    "  br i1 {len_cmp}, label %eq_vec_body, label %eq_fail"
+                ));
+                self.line("eq_vec_body:".to_owned());
+                let left_data = self.fresh();
+                self.line(format!(
+                    "  {left_data} = call ptr @nexa_vec_data(ptr {left_vec})"
+                ));
+                let right_data = self.fresh();
+                self.line(format!(
+                    "  {right_data} = call ptr @nexa_vec_data(ptr {right_vec})"
+                ));
+                let index_slot = self.fresh();
+                self.line(format!("  {index_slot} = alloca i64, align 8"));
+                self.line(format!("  store i64 0, ptr {index_slot}"));
+                let id = self.tmp;
+                self.tmp += 1;
+                self.line(format!("  br label %eq_vec_loop{id}"));
+                self.line(format!("eq_vec_loop{id}:"));
+                let index = self.fresh();
+                self.line(format!("  {index} = load i64, ptr {index_slot}"));
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ult i64 {index}, {left_len}"));
+                self.line(format!(
+                    "  br i1 {cmp}, label %eq_vec_elem{id}, label %eq_pass"
+                ));
+                self.line(format!("eq_vec_elem{id}:"));
+                let offset = self.fresh();
+                self.line(format!("  {offset} = mul i64 {index}, {elem_size}"));
+                let left = self.fresh();
+                self.line(format!(
+                    "  {left} = getelementptr inbounds i8, ptr {left_data}, i64 {offset}"
+                ));
+                let right = self.fresh();
+                self.line(format!(
+                    "  {right} = getelementptr inbounds i8, ptr {right_data}, i64 {offset}"
+                ));
+                let equal = self.eq_value_at(&elem, &left, &right, "%depth");
+                self.eq_require(&equal);
+                let next = self.fresh();
+                self.line(format!("  {next} = add i64 {index}, 1"));
+                self.line(format!("  store i64 {next}, ptr {index_slot}"));
+                self.line(format!("  br label %eq_vec_loop{id}"));
+                self.line("eq_pass:".to_owned());
+                self.line("  ret i32 1".to_owned());
+                self.line("eq_fail:".to_owned());
+                self.line("  ret i32 0".to_owned());
+                return;
+            }
+            Ty::Named { .. } if self.enum_variants(ty).is_some() => {
+                let variants = self.enum_variants(ty).unwrap_or_default();
+                let left_tag = self.fresh();
+                self.line(format!("  {left_tag} = load i64, ptr %a"));
+                let right_tag = self.fresh();
+                self.line(format!("  {right_tag} = load i64, ptr %b"));
+                let tag_cmp = self.fresh();
+                self.line(format!("  {tag_cmp} = icmp eq i64 {left_tag}, {right_tag}"));
+                self.line(format!(
+                    "  br i1 {tag_cmp}, label %eq_enum_switch, label %eq_fail"
+                ));
+                self.line("eq_enum_switch:".to_owned());
+                let arms: Vec<String> = variants
+                    .iter()
+                    .enumerate()
+                    .map(|(index, _)| format!("i64 {index}, label %eq_var{index}"))
+                    .collect();
+                // An out-of-range tag cannot occur in a well-typed
+                // value; equal unknown tags compare equal.
+                self.line(format!(
+                    "  switch i64 {left_tag}, label %eq_pass [ {} ]",
+                    arms.join(" ")
+                ));
+                for (index, fields) in variants.iter().enumerate() {
+                    self.line(format!("eq_var{index}:"));
+                    let (offsets, _) = self.payload_layout(fields);
+                    for (field_index, field_ty) in fields.iter().enumerate() {
+                        let offset = 8 + offsets.get(field_index).copied().unwrap_or(0);
+                        let left = self.byte_offset("%a", offset);
+                        let right = self.byte_offset("%b", offset);
+                        let field_ty = field_ty.clone();
+                        let equal = self.eq_value_at(&field_ty, &left, &right, "%depth");
+                        self.eq_require(&equal);
+                    }
+                    self.line("  br label %eq_pass".to_owned());
+                }
+                self.line("eq_pass:".to_owned());
+                self.line("  ret i32 1".to_owned());
+                self.line("eq_fail:".to_owned());
+                self.line("  ret i32 0".to_owned());
+                return;
+            }
+            Ty::Named { name, .. } => {
+                let fields = match self.mir.type_defs.get(name) {
+                    Some(TypeDef::Struct { fields, .. }) => fields.clone(),
+                    _ => Vec::new(),
+                };
+                let agg_ty = self.llvm_ty(ty);
+                for (index, (_, field_ty)) in fields.iter().enumerate() {
+                    let left = self.fresh();
+                    self.line(format!(
+                        "  {left} = getelementptr inbounds {agg_ty}, ptr %a, i64 0, i32 {index}"
+                    ));
+                    let right = self.fresh();
+                    self.line(format!(
+                        "  {right} = getelementptr inbounds {agg_ty}, ptr %b, i64 0, i32 {index}"
+                    ));
+                    let field_ty = field_ty.clone();
+                    let equal = self.eq_value_at(&field_ty, &left, &right, "%depth");
+                    self.eq_require(&equal);
+                }
+            }
+            _ => {
+                // Scalar/string/reference glue is never registered
+                // (compared inline); treat as equal defensively.
+            }
+        }
+        self.line("  ret i32 1".to_owned());
+        self.line("eq_fail:".to_owned());
+        self.line("  ret i32 0".to_owned());
+    }
+
+    /// Equality (i8 0/1) of the values of type `ty` stored at
+    /// `left_addr`/`right_addr`. Aggregates delegate to glue;
+    /// scalars/strings/references compare inline. `depth` is the
+    /// current recursion depth value text.
+    fn eq_value_at(&mut self, ty: &Ty, left_addr: &str, right_addr: &str, depth: &str) -> String {
+        match ty {
+            Ty::Unit => "1".to_owned(),
+            Ty::Str => {
+                let left = self.fresh();
+                self.line(format!("  {left} = load ptr, ptr {left_addr}, align 1"));
+                let right = self.fresh();
+                self.line(format!("  {right} = load ptr, ptr {right_addr}, align 1"));
+                self.string_eq_values(BinaryOp::Eq, &left, &right)
+            }
+            Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) => {
+                let llvm_ty = self.llvm_ty(ty);
+                let left = self.fresh();
+                self.line(format!(
+                    "  {left} = load {llvm_ty}, ptr {left_addr}, align 1"
+                ));
+                let right = self.fresh();
+                self.line(format!(
+                    "  {right} = load {llvm_ty}, ptr {right_addr}, align 1"
+                ));
+                let (cmp_op, pred) = if ty.is_float() {
+                    ("fcmp", "oeq")
+                } else {
+                    ("icmp", "eq")
+                };
+                let cmp = self.fresh();
+                self.line(format!(
+                    "  {cmp} = {cmp_op} {pred} {llvm_ty} {left}, {right}"
+                ));
+                let out = self.fresh();
+                self.line(format!("  {out} = zext i1 {cmp} to i8"));
+                out
+            }
+            Ty::Reference { inner, .. } => {
+                let left = self.fresh();
+                self.line(format!("  {left} = load ptr, ptr {left_addr}, align 1"));
+                let right = self.fresh();
+                self.line(format!("  {right} = load ptr, ptr {right_addr}, align 1"));
+                // VM identity shortcut: the same reference is equal
+                // without recursing into the pointee.
+                let slot = self.fresh();
+                self.line(format!("  {slot} = alloca i8, align 1"));
+                let same = self.fresh();
+                self.line(format!("  {same} = icmp eq ptr {left}, {right}"));
+                let id = self.tmp;
+                self.tmp += 1;
+                self.line(format!(
+                    "  br i1 {same}, label %eq_ref_same{id}, label %eq_ref_diff{id}"
+                ));
+                self.line(format!("eq_ref_same{id}:"));
+                self.line(format!("  store i8 1, ptr {slot}"));
+                self.line(format!("  br label %eq_ref_join{id}"));
+                self.line(format!("eq_ref_diff{id}:"));
+                let inner = (**inner).clone();
+                let next_depth = self.fresh();
+                self.line(format!("  {next_depth} = add i64 {depth}, 1"));
+                let equal = self.eq_value_at(&inner, &left, &right, &next_depth);
+                self.line(format!("  store i8 {equal}, ptr {slot}"));
+                self.line(format!("  br label %eq_ref_join{id}"));
+                self.line(format!("eq_ref_join{id}:"));
+                let out = self.fresh();
+                self.line(format!("  {out} = load i8, ptr {slot}"));
+                out
+            }
+            Ty::Pointer { .. } | Ty::Fn { .. } | Ty::FnPointer { .. } | Ty::TaskHandle(_) => {
+                let left = self.fresh();
+                self.line(format!("  {left} = load ptr, ptr {left_addr}, align 1"));
+                let right = self.fresh();
+                self.line(format!("  {right} = load ptr, ptr {right_addr}, align 1"));
+                self.ptr_eq_values(BinaryOp::Eq, &left, &right)
+            }
+            Ty::Named { name, .. } if name == "Channel" => {
+                let left = self.fresh();
+                self.line(format!("  {left} = load ptr, ptr {left_addr}, align 1"));
+                let right = self.fresh();
+                self.line(format!("  {right} = load ptr, ptr {right_addr}, align 1"));
+                self.ptr_eq_values(BinaryOp::Eq, &left, &right)
+            }
+            _ => {
+                let glue = self.eq_glue_name(ty);
+                let next_depth = self.fresh();
+                self.line(format!("  {next_depth} = add i64 {depth}, 1"));
+                let result = self.fresh();
+                self.line(format!(
+                    "  {result} = call i32 @{glue}(ptr {left_addr}, ptr {right_addr}, i64 {next_depth})"
+                ));
+                let out = self.fresh();
+                self.line(format!("  {out} = trunc i32 {result} to i8"));
+                out
+            }
+        }
+    }
+
+    /// Address of an equality operand without consuming it: places
+    /// borrow their slot; other operands spill to a stack slot.
+    /// Returns (address, spill slot to drop after comparing, if the
+    /// operand was a moved place or a spilled owned value).
+    fn eq_operand_addr(&mut self, operand: &Operand) -> (String, Option<String>) {
+        match operand {
+            Operand::Copy(place) => (self.place_addr(place), None),
+            Operand::Move(place) => {
+                let addr = self.place_addr(place);
+                (addr.clone(), Some(addr))
+            }
+            other => {
+                let ty = other.ty().clone();
+                let value = self.operand(other);
+                let slot = self.spill(&ty, &value);
+                let drop_slot = if self.needs_drop(&ty) {
+                    Some(slot.clone())
+                } else {
+                    None
+                };
+                (slot, drop_slot)
+            }
+        }
+    }
+
+    /// `==`/`!=` on an aggregate type: structural comparison via
+    /// equality glue, borrowing both operands.
+    fn aggregate_eq(&mut self, op: BinaryOp, lhs: &Operand, rhs: &Operand, span: Span) -> String {
+        let ty = lhs.ty().clone();
+        if !self.eq_supported(&ty) {
+            self.unsupported(&format!("equality/comparison of aggregate type {ty}"), span);
+            return "0".to_owned();
+        }
+        let (left_addr, left_drop) = self.eq_operand_addr(lhs);
+        let (right_addr, right_drop) = self.eq_operand_addr(rhs);
+        let equal = self.eq_value_at(&ty, &left_addr, &right_addr, "0");
+        // A moved operand is consumed by the comparison; a copied
+        // (read) operand keeps its owner. Dropping after comparing
+        // frees exactly the moved value's heap leaves, once.
+        if let Some(addr) = left_drop {
+            self.drop_value_at(&addr, &ty, true);
+        }
+        if let Some(addr) = right_drop {
+            self.drop_value_at(&addr, &ty, true);
+        }
+        if op == BinaryOp::Eq {
+            equal
+        } else {
+            let out = self.fresh();
+            self.line(format!("  {out} = xor i8 {equal}, 1"));
+            out
         }
     }
 
@@ -3167,6 +3744,111 @@ impl<'a> Emitter<'a> {
         self.store_place(destination, &loaded);
     }
 
+    /// `try_recv` / `recv_timeout`: destination is `Option<elem>`;
+    /// the runtime copies a received value into a slot and reports
+    /// whether one arrived, and the `Some`/`None` aggregate is built
+    /// on each branch.
+    fn channel_recv_option(
+        &mut self,
+        receiver: &Operand,
+        timeout: Option<&Operand>,
+        destination: &Place,
+    ) {
+        let channel = self.receiver_ptr(receiver);
+        let element = match &destination.ty {
+            Ty::Named { args, .. } => args.first().cloned().unwrap_or(Ty::Unknown),
+            _ => Ty::Unknown,
+        };
+        let elem_ty = self.llvm_ty(&element);
+        let align = self.layout(&element).map_or(8, |(_, a)| a);
+        let slot = self.fresh();
+        self.line(format!("  {slot} = alloca {elem_ty}, align {align}"));
+        let ok = self.fresh();
+        match timeout {
+            Some(ms_arg) => {
+                let value = self.operand(ms_arg);
+                let ms = self.cast_int(&value, ms_arg.ty(), 64);
+                self.line(format!(
+                    "  {ok} = call i32 @nexa_channel_recv_timeout(ptr {channel}, ptr {slot}, i64 {ms})"
+                ));
+            }
+            None => {
+                self.line(format!(
+                    "  {ok} = call i32 @nexa_channel_try_recv(ptr {channel}, ptr {slot})"
+                ));
+            }
+        }
+        let cmp = self.fresh();
+        self.line(format!("  {cmp} = icmp ne i32 {ok}, 0"));
+        let id = self.tmp;
+        self.tmp += 1;
+        self.line(format!(
+            "  br i1 {cmp}, label %recv_some{id}, label %recv_none{id}"
+        ));
+        self.line(format!("recv_some{id}:"));
+        let loaded = if element == Ty::Unit {
+            "0".to_owned()
+        } else {
+            let loaded = self.fresh();
+            self.line(format!("  {loaded} = load {elem_ty}, ptr {slot}"));
+            loaded
+        };
+        let some = self.build_enum(&destination.ty, "0", 0, &[(element, loaded)]);
+        self.store_place(destination, &some);
+        self.line(format!("  br label %recv_done{id}"));
+        self.line(format!("recv_none{id}:"));
+        let none = self.build_enum(&destination.ty, "1", 1, &[]);
+        self.store_place(destination, &none);
+        self.line(format!("  br label %recv_done{id}"));
+        self.line(format!("recv_done{id}:"));
+    }
+
+    /// `await_timeout`: the receiver operand is the owned handle.
+    /// The runtime returns the result pointer, or null on timeout
+    /// after cancelling the task and releasing the handle.
+    fn task_await_timeout(&mut self, args: &[Operand], destination: &Place) {
+        let (Some(handle_arg), Some(ms_arg)) = (args.first(), args.get(1)) else {
+            return;
+        };
+        let handle = self.operand(handle_arg);
+        let value = self.operand(ms_arg);
+        let ms = self.cast_int(&value, ms_arg.ty(), 64);
+        let result_ptr = self.fresh();
+        self.line(format!(
+            "  {result_ptr} = call ptr @nexa_task_await_timeout(ptr {handle}, i64 {ms})"
+        ));
+        let element = match &destination.ty {
+            Ty::Named { args, .. } => args.first().cloned().unwrap_or(Ty::Unknown),
+            _ => Ty::Unknown,
+        };
+        let cmp = self.fresh();
+        self.line(format!("  {cmp} = icmp ne ptr {result_ptr}, null"));
+        let id = self.tmp;
+        self.tmp += 1;
+        self.line(format!(
+            "  br i1 {cmp}, label %await_some{id}, label %await_none{id}"
+        ));
+        self.line(format!("await_some{id}:"));
+        let loaded = if element == Ty::Unit {
+            "0".to_owned()
+        } else {
+            let ty = self.llvm_ty(&element);
+            let loaded = self.fresh();
+            self.line(format!("  {loaded} = load {ty}, ptr {result_ptr}"));
+            loaded
+        };
+        let some = self.build_enum(&destination.ty, "0", 0, &[(element, loaded)]);
+        self.store_place(destination, &some);
+        self.line(format!("  call void @nexa_task_await_finish(ptr {handle})"));
+        self.line(format!("  br label %await_done{id}"));
+        self.line(format!("await_none{id}:"));
+        let none = self.build_enum(&destination.ty, "1", 1, &[]);
+        self.store_place(destination, &none);
+        self.line(format!("  br label %await_done{id}"));
+        self.line(format!("await_done{id}:"));
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn runtime_builtin(&mut self, name: &str, args: &[Operand], destination: &Place, span: Span) {
         match name {
             "sleep_ms" => {
@@ -3241,6 +3923,19 @@ impl<'a> Emitter<'a> {
                 if let Some(receiver) = args.first() {
                     self.channel_recv(receiver, destination);
                 }
+            }
+            "channel_try_recv" => {
+                if let Some(receiver) = args.first() {
+                    self.channel_recv_option(receiver, None, destination);
+                }
+            }
+            "channel_recv_timeout" => {
+                if let Some(receiver) = args.first() {
+                    self.channel_recv_option(receiver, args.get(1), destination);
+                }
+            }
+            "task_await_timeout" => {
+                self.task_await_timeout(args, destination);
             }
             "channel_close" => {
                 if let Some(receiver) = args.first() {
@@ -4224,50 +4919,51 @@ fn sanitize(name: &str) -> String {
         .collect()
 }
 
-fn const_expr_value(expr: &nexa_hir::Expr) -> Option<Constant> {
+/// Evaluate a `const` initializer at compile time. Mirrors the VM
+/// bytecode compiler's evaluator (`eval_const_expr`) so both targets
+/// accept exactly the same constant expressions: literals, other
+/// consts (depth-limited, so cycles are a diagnostic, not a hang),
+/// integer/float arithmetic, string concatenation, and comparisons /
+/// logical operators producing `bool`.
+fn const_expr_value(
+    expr: &nexa_hir::Expr,
+    constants: &[nexa_mir::ConstantDef],
+    depth: usize,
+) -> Option<Constant> {
+    if depth > 16 {
+        return None;
+    }
     match &expr.kind {
         nexa_hir::ExprKind::Const(constant) => Some(constant.clone()),
-        nexa_hir::ExprKind::Unary {
-            op: UnaryOp::Neg,
-            operand,
-        } => match const_expr_value(operand) {
-            Some(Constant::Int {
-                magnitude,
-                negative,
-            }) => Some(Constant::Int {
-                magnitude,
-                negative: !negative,
-            }),
-            Some(Constant::Float(value)) => Some(Constant::Float(-value)),
-            _ => None,
-        },
-        nexa_hir::ExprKind::Binary { op, lhs, rhs } => {
-            let left = const_expr_value(lhs)?;
-            let right = const_expr_value(rhs)?;
-            match (left, right) {
+        nexa_hir::ExprKind::ConstRef(name) => {
+            let def = constants.iter().find(|c| c.name == *name)?;
+            const_expr_value(&def.value, constants, depth + 1)
+        }
+        nexa_hir::ExprKind::Unary { op, operand } => {
+            match (op, const_expr_value(operand, constants, depth + 1)?) {
                 (
+                    UnaryOp::Neg,
                     Constant::Int {
-                        magnitude: a,
-                        negative: na,
+                        magnitude,
+                        negative,
                     },
+                ) => Some(Constant::Int {
+                    magnitude,
+                    negative: !negative && magnitude != 0,
+                }),
+                (UnaryOp::Neg, Constant::Float(value)) => Some(Constant::Float(-value)),
+                (UnaryOp::Not, Constant::Bool(value)) => Some(Constant::Bool(!value)),
+                (
+                    UnaryOp::BitNot,
                     Constant::Int {
-                        magnitude: b,
-                        negative: nb,
+                        magnitude,
+                        negative,
                     },
                 ) => {
-                    // Magnitudes fit i128 for every supported integer type.
                     #[allow(clippy::cast_possible_wrap)]
-                    let (a, b) = (a as i128, b as i128);
-                    let a = if na { -a } else { a };
-                    let b = if nb { -b } else { b };
-                    let value = match op {
-                        BinaryOp::Add => a.checked_add(b)?,
-                        BinaryOp::Sub => a.checked_sub(b)?,
-                        BinaryOp::Mul => a.checked_mul(b)?,
-                        BinaryOp::Div if b != 0 => a.checked_div(b)?,
-                        BinaryOp::Rem if b != 0 => a.checked_rem(b)?,
-                        _ => return None,
-                    };
+                    let value = magnitude as i128;
+                    let value = if negative { -value } else { value };
+                    let value = !value;
                     Some(Constant::Int {
                         magnitude: value.unsigned_abs(),
                         negative: value < 0,
@@ -4276,7 +4972,103 @@ fn const_expr_value(expr: &nexa_hir::Expr) -> Option<Constant> {
                 _ => None,
             }
         }
+        nexa_hir::ExprKind::Binary { op, lhs, rhs } => {
+            let left = const_expr_value(lhs, constants, depth + 1)?;
+            let right = const_expr_value(rhs, constants, depth + 1)?;
+            const_binary_value(*op, &left, &right)
+        }
         _ => None,
+    }
+}
+
+fn const_int(constant: &Constant) -> Option<i128> {
+    match constant {
+        Constant::Int {
+            magnitude,
+            negative,
+        } => {
+            // Magnitudes fit i128 for every supported integer type.
+            #[allow(clippy::cast_possible_wrap)]
+            let value = *magnitude as i128;
+            Some(if *negative { -value } else { value })
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::float_cmp)]
+fn const_binary_value(op: BinaryOp, left: &Constant, right: &Constant) -> Option<Constant> {
+    use BinaryOp as B;
+    match (left, right) {
+        (Constant::String(a), Constant::String(b)) => match op {
+            B::Add => Some(Constant::String(format!("{a}{b}"))),
+            B::Eq => Some(Constant::Bool(a == b)),
+            B::NotEq => Some(Constant::Bool(a != b)),
+            B::Lt => Some(Constant::Bool(a < b)),
+            B::LtEq => Some(Constant::Bool(a <= b)),
+            B::Gt => Some(Constant::Bool(a > b)),
+            B::GtEq => Some(Constant::Bool(a >= b)),
+            _ => None,
+        },
+        (Constant::Bool(a), Constant::Bool(b)) => match op {
+            B::And => Some(Constant::Bool(*a && *b)),
+            B::Or => Some(Constant::Bool(*a || *b)),
+            B::Eq => Some(Constant::Bool(a == b)),
+            B::NotEq => Some(Constant::Bool(a != b)),
+            _ => None,
+        },
+        (Constant::Char(a), Constant::Char(b)) => match op {
+            B::Eq => Some(Constant::Bool(a == b)),
+            B::NotEq => Some(Constant::Bool(a != b)),
+            B::Lt => Some(Constant::Bool(a < b)),
+            B::LtEq => Some(Constant::Bool(a <= b)),
+            B::Gt => Some(Constant::Bool(a > b)),
+            B::GtEq => Some(Constant::Bool(a >= b)),
+            _ => None,
+        },
+        (Constant::Float(a), Constant::Float(b)) => match op {
+            B::Add => Some(Constant::Float(a + b)),
+            B::Sub => Some(Constant::Float(a - b)),
+            B::Mul => Some(Constant::Float(a * b)),
+            B::Div => Some(Constant::Float(a / b)),
+            B::Rem => Some(Constant::Float(a % b)),
+            B::Eq => Some(Constant::Bool(a == b)),
+            B::NotEq => Some(Constant::Bool(a != b)),
+            B::Lt => Some(Constant::Bool(a < b)),
+            B::LtEq => Some(Constant::Bool(a <= b)),
+            B::Gt => Some(Constant::Bool(a > b)),
+            B::GtEq => Some(Constant::Bool(a >= b)),
+            _ => None,
+        },
+        _ => {
+            let (a, b) = (const_int(left)?, const_int(right)?);
+            match op {
+                B::Eq => return Some(Constant::Bool(a == b)),
+                B::NotEq => return Some(Constant::Bool(a != b)),
+                B::Lt => return Some(Constant::Bool(a < b)),
+                B::LtEq => return Some(Constant::Bool(a <= b)),
+                B::Gt => return Some(Constant::Bool(a > b)),
+                B::GtEq => return Some(Constant::Bool(a >= b)),
+                _ => {}
+            }
+            let value = match op {
+                B::Add => a.checked_add(b)?,
+                B::Sub => a.checked_sub(b)?,
+                B::Mul => a.checked_mul(b)?,
+                B::Div if b != 0 => a.checked_div(b)?,
+                B::Rem if b != 0 => a.checked_rem(b)?,
+                B::BitAnd => a & b,
+                B::BitOr => a | b,
+                B::BitXor => a ^ b,
+                B::Shl => a.checked_shl(u32::try_from(b).ok()?)?,
+                B::Shr => a.checked_shr(u32::try_from(b).ok()?)?,
+                _ => return None,
+            };
+            Some(Constant::Int {
+                magnitude: value.unsigned_abs(),
+                negative: value < 0,
+            })
+        }
     }
 }
 

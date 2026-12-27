@@ -1,9 +1,13 @@
 // NEXA Studio example gallery.
-// Every program here uses only v0.2-safe syntax and was verified with
-// `nexac run` (nexac 0.2.0) before shipping. Browser-friendly: none of
-// them read stdin or command-line arguments, so they run as-is in the
-// WASM playground. The repo's interactive originals live in examples/
-// (calculator.nx and guessing_game.nx there read stdin/args).
+// Every program here runs on the current WASM engine (the Node smoke
+// test, studio/tests/wasm-smoke.mjs, executes all of them).
+// Browser-friendly: none of them read stdin or command-line
+// arguments, so they run as-is in the WASM playground. The repo's
+// interactive originals live in examples/ (calculator.nx and
+// guessing_game.nx there read stdin/args).
+// An example with a `files` array is a multi-file project: opening
+// it adds every file to the project and Run executes the entry
+// (`file`) with its sibling modules resolved in the browser.
 export const EXAMPLES = [
   {
     id: "hello",
@@ -282,5 +286,299 @@ fn main() -> i32 {
     return 0;
 }
 `,
+  },
+  {
+    id: "json",
+    file: "json.nx",
+    title: { en: "JSON (std::json)", ar: "JSON (std::json)" },
+    desc: {
+      en: "Validate, read members and encode JSON with std::json.",
+      ar: "فحص وقراءة وبناء JSON بواسطة std::json.",
+    },
+    code: `module main;
+
+// Standard library JSON: validate, read members, and encode.
+// std::json is pure NEXA and runs in the browser engine as-is.
+
+use std::collections;
+use std::core;
+use std::json;
+
+fn main() -> i32 {
+    let doc = "{\\"name\\": \\"Daj\\", \\"age\\": 30, \\"admin\\": true}";
+    print(json::is_valid(&doc));
+    print(core::unwrap_or_str(json::get_string(&doc, &"name"), "?"));
+    print(core::unwrap_or_i64(json::get_int(&doc, &"age"), -1));
+    match json::get_bool(&doc, &"admin") {
+        Some(value) => print(value),
+        None => print("missing"),
+    }
+
+    var keys = collections::new_str();
+    collections::push_str(&mut keys, "lang");
+    collections::push_str(&mut keys, "version");
+    var values = collections::new_str();
+    collections::push_str(&mut values, "NEXA");
+    collections::push_str(&mut values, "0.4.0");
+    print(json::encode_object_str(&keys, &values));
+
+    match json::parse_int_array(&"[1, 2, 3]") {
+        Some(numbers) => print(collections::sum_i64(&numbers)),
+        None => print("not an int array"),
+    }
+    match json::validate(&"{\\"broken\\": }") {
+        Ok(_) => print("valid"),
+        Err(message) => print(message),
+    }
+    return 0;
+}
+`,
+  },
+  {
+    id: "pipeline",
+    file: "pipeline.nx",
+    title: { en: "Channel pipeline", ar: "خط أنابيب القنوات" },
+    desc: {
+      en: "Producer → squaring stage → main, linked by two channels.",
+      ar: "منتج ← مرحلة تربيع ← الرئيسي، مربوطة بقناتين.",
+    },
+    code: `module main;
+
+// A two-stage pipeline: a producer task sends 1..=4, a stage task
+// squares each value, and main collects the results. Channels are
+// cloned to share the same queue with each task.
+
+task fn producer(ch: Channel<i64>) {
+    var i: i64 = 1;
+    while i <= 4 {
+        ch.send(i);
+        i += 1;
+    }
+    ch.close();
+}
+
+task fn squarer(input: Channel<i64>, output: Channel<i64>) {
+    var n: i64 = 0;
+    while n < 4 {
+        let value = input.recv();
+        output.send(value * value);
+        n += 1;
+    }
+    output.close();
+}
+
+fn main() -> i32 {
+    let raw: Channel<i64> = channel();
+    let squared: Channel<i64> = channel();
+    let p = spawn producer(raw.clone());
+    let s = spawn squarer(raw.clone(), squared.clone());
+    var total: i64 = 0;
+    var n: i64 = 0;
+    while n < 4 {
+        let value = squared.recv();
+        print(value);
+        total += value;
+        n += 1;
+    }
+    await p;
+    await s;
+    print(total);
+    return 0;
+}
+`,
+  },
+  {
+    id: "closures",
+    file: "closures.nx",
+    title: { en: "Closures", ar: "الدوال المغلقة" },
+    desc: {
+      en: "Anonymous functions |x| x + 1, captures, map/fold/filter (v0.4).",
+      ar: "دوال مجهولة |x| x + 1 مع الالتقاط و map/fold/filter (v0.4).",
+    },
+    code: `module main;
+
+// Closures (v0.4): |x| x + 1, captures, and higher-order functions.
+// Captures are by value; a captured var keeps its state between
+// calls, but the outer variable is unchanged.
+
+use std::collections;
+
+fn make_adder(n: i64) -> fn(i64) -> i64 {
+    return |x| x + n;
+}
+
+fn main() -> i32 {
+    let inc = |x: i64| x + 1;
+    print(inc(41));
+
+    let add_five = make_adder(5);
+    print(add_five(37));
+
+    var count = 0;
+    let bump = || {
+        count += 1;
+        return count;
+    };
+    print(bump());
+    print(bump());
+    print(count);
+
+    var values: Vector<i64> = [3, 1, 4, 1, 5];
+    let doubled = collections::map(&values, |x| *x * 2);
+    print(collections::fold(&doubled, 0, |acc, x| acc + *x));
+    let evens = collections::filter_i64(&values, |x| x % 2 == 0);
+    print(collections::len(&evens));
+
+    return 0;
+}
+`,
+  },
+  {
+    id: "traits",
+    file: "traits.nx",
+    title: { en: "Traits & impl", ar: "السمات والتنفيذ" },
+    desc: {
+      en: "One Area trait, implemented for Circle and Square.",
+      ar: "سمة Area وحدة، منفّذة للدائرة والمربع.",
+    },
+    code: `module main;
+
+// Traits: a shared behaviour contract, implemented per type.
+// Method calls dispatch on the receiver type: c.area(), s.area().
+
+trait Area {
+    fn area(self: &Self) -> f64;
+}
+
+struct Circle {
+    radius: f64,
+}
+
+struct Square {
+    side: f64,
+}
+
+impl Area for Circle {
+    fn area(self: &Self) -> f64 {
+        return 3.14159 * self.radius * self.radius;
+    }
+}
+
+impl Area for Square {
+    fn area(self: &Self) -> f64 {
+        return self.side * self.side;
+    }
+}
+
+fn main() -> i32 {
+    let c = Circle { radius: 1.0 };
+    let s = Square { side: 3.0 };
+    print(c.area());
+    print(s.area());
+    return 0;
+}
+`,
+  },
+  {
+    id: "crypto",
+    file: "crypto.nx",
+    title: { en: "Crypto, base64, datetime", ar: "تشفير و base64 وتاريخ" },
+    desc: {
+      en: "std::crypto SHA-256, std::base64 and std::datetime (v0.4).",
+      ar: "SHA-256 من std::crypto و base64 والتاريخ (v0.4).",
+    },
+    code: `module main;
+
+// Standard library v0.4 modules, all pure NEXA:
+// crypto (SHA-256), base64, datetime (UTC ISO-8601).
+
+use std::base64;
+use std::core;
+use std::crypto;
+use std::datetime;
+
+fn main() -> i32 {
+    // FIPS 180-4 test vector for "abc".
+    print(crypto::sha256(&"abc"));
+    print(base64::encode(&"NEXA Studio"));
+    print(core::unwrap_or_str(base64::decode(&"TkVYQQ=="), "?"));
+
+    let when = datetime::from_unix_seconds(1735689600);
+    print(datetime::format_iso8601(&when));
+    print(datetime::is_leap_year(2024));
+    return 0;
+}
+`,
+  },
+  {
+    id: "multifile",
+    file: "main.nx",
+    title: { en: "Multi-file project", ar: "مشروع متعدد الملفات" },
+    desc: {
+      en: "main.nx imports geometry.nx: pub struct, enum and functions.",
+      ar: "main.nx يستورد geometry.nx: بنية وتعداد ودوال pub.",
+    },
+    files: [
+      {
+        name: "main.nx",
+        content: `module main;
+
+// Multi-file project: this entry file imports the sibling module
+// in geometry.nx. Press Run — the whole project is sent to the
+// WASM engine and the import resolves in the browser.
+// Try breaking geometry.nx: the diagnostic names that file.
+
+use geometry;
+use geometry::area as rect_area;
+
+fn main() -> i32 {
+    let r = geometry::Rect { width: 6, height: 7 };
+    print(rect_area(&r));
+    print(geometry::describe(&r));
+    match geometry::classify(&r) {
+        geometry::Shape::Square => print("square"),
+        geometry::Shape::Rectangle => print("rectangle"),
+    }
+    return 0;
+}
+`,
+      },
+      {
+        name: "geometry.nx",
+        content: `module geometry;
+
+// Sibling module: only pub items are visible from main.nx.
+// This file can import std:: modules of its own, too.
+
+use std::strings;
+
+pub struct Rect {
+    pub width: i64,
+    pub height: i64,
+}
+
+pub enum Shape {
+    Square,
+    Rectangle,
+}
+
+pub fn area(r: &Rect) -> i64 {
+    return r.width * r.height;
+}
+
+pub fn classify(r: &Rect) -> Shape {
+    if r.width == r.height {
+        return Shape::Square;
+    }
+    return Shape::Rectangle;
+}
+
+pub fn describe(r: &Rect) -> String {
+    return "rect " + strings::to_string(r.width) + "x" +
+        strings::to_string(r.height) + " = " + strings::to_string(area(r));
+}
+`,
+      },
+    ],
   },
 ];

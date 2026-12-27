@@ -492,9 +492,10 @@ fn error_diagnostics_and_exit_codes() {
 
 #[test]
 fn registry_dependencies_are_a_clear_diagnostic() {
-    // Stage 3: path dependencies resolve (see npmx_tests.rs);
-    // registry dependencies fail honestly with NX0905, never a
-    // silent success.
+    // Path dependencies resolve (see npmx_tests.rs); a registry
+    // dependency with no index configured fails honestly with
+    // NX0905, never a silent success (see registry_cli_tests.rs
+    // for the index-backed path).
     let dir = temp_dir("deps");
     let out = nexac(&dir, &["init", "demo"]);
     assert_eq!(out.code, 0);
@@ -508,8 +509,7 @@ fn registry_dependencies_are_a_clear_diagnostic() {
     assert_eq!(out.code, 1, "stderr: {}", out.stderr);
     assert!(out.stderr.contains("error[NX0905]"), "{}", out.stderr);
     assert!(
-        out.stderr
-            .contains("registry dependencies are not available yet; use a path dependency"),
+        out.stderr.contains("no registry index is configured"),
         "{}",
         out.stderr
     );

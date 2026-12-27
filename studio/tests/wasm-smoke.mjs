@@ -4,13 +4,16 @@
 //
 // Loads studio/wasm/nexa.wasm through the same nexa.js glue the
 // browser uses (bytes from disk instead of fetch) and runs real NEXA
-// programs: hello, invalid code, stdlib + generics, plus the browser
-// stub behaviour. Exits non-zero on the first failed expectation.
+// programs: hello, invalid code, stdlib + generics, the browser
+// stub behaviour, multi-file projects (runProject/checkProject with
+// per-file diagnostic attribution), and every Studio example.
+// Exits non-zero on the first failed expectation.
 
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { loadNexa } from "../wasm/nexa.js";
+import { EXAMPLES } from "../examples.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const wasmBytes = await readFile(join(here, "..", "wasm", "nexa.wasm"));
@@ -154,6 +157,227 @@ expect(
   runtimeError.diagnostics.length > 0,
   JSON.stringify(runtimeError.diagnostics),
 );
+
+// 7. Multi-file project: entry imports a sibling module (struct +
+// impl, enum, private helper, module and item imports).
+const projectFiles = [
+  {
+    name: "main.nx",
+    content: `module main;
+use helper;
+use helper::reveal;
+
+fn main() -> i32 {
+    let counter = helper::Counter { value: 21 };
+    print(counter.doubled());
+    print(reveal());
+    match helper::classify(-3) {
+        helper::Sign::Negative => print("neg"),
+        helper::Sign::Zero => print("zero"),
+        helper::Sign::Positive => print("pos"),
+    }
+    return 0;
+}
+`,
+  },
+  {
+    name: "helper.nx",
+    content: `module helper;
+
+pub struct Counter {
+    pub value: i64,
+}
+
+impl Counter {
+    pub fn doubled(self: &Self) -> i64 {
+        return self.value * 2;
+    }
+}
+
+pub enum Sign {
+    Negative,
+    Zero,
+    Positive,
+}
+
+pub fn classify(value: i64) -> Sign {
+    if value < 0 {
+        return Sign::Negative;
+    }
+    if value == 0 {
+        return Zero;
+    }
+    return Positive;
+}
+
+fn secret() -> i64 {
+    return 99;
+}
+
+pub fn reveal() -> i64 {
+    return secret();
+}
+`,
+  },
+];
+const project = await nexa.runProject(projectFiles, "main.nx");
+expect("project exitCode 0", project.exitCode === 0, JSON.stringify(project));
+expect(
+  "project stdout is 42/99/neg",
+  project.stdout === "42\n99\nneg\n",
+  JSON.stringify(project.stdout),
+);
+
+// 8. checkProject compiles the project without executing it.
+const projectChecked = await nexa.checkProject(projectFiles, "main.nx");
+expect("checkProject exitCode 0", projectChecked.exitCode === 0, JSON.stringify(projectChecked));
+expect("checkProject stdout empty", projectChecked.stdout === "", JSON.stringify(projectChecked.stdout));
+
+// 9. Diagnostics are attributed to the file they came from.
+const brokenHelper = await nexa.runProject(
+  [
+    projectFiles[0],
+    {
+      name: "helper.nx",
+      content: `module helper;
+
+pub struct Counter { pub value: i64 }
+impl Counter { pub fn doubled(self: &Self) -> i64 { return self.value * 2; } }
+pub enum Sign { Negative, Zero, Positive }
+pub fn classify(value: i64) -> Sign { return Sign::Zero; }
+pub fn reveal() -> i64 {
+    return missing_name;
+}
+`,
+    },
+  ],
+  "main.nx",
+);
+expect("broken helper exitCode non-zero", brokenHelper.exitCode !== 0, JSON.stringify(brokenHelper));
+expect(
+  "broken helper diagnostic names helper.nx line 8",
+  brokenHelper.diagnostics.length > 0 &&
+    brokenHelper.diagnostics[0].file === "helper.nx" &&
+    brokenHelper.diagnostics[0].line === 8,
+  JSON.stringify(brokenHelper.diagnostics),
+);
+expect(
+  "single-file diagnostic names main.nx",
+  invalid.diagnostics[0].file === "main.nx",
+  JSON.stringify(invalid.diagnostics[0]),
+);
+
+// 10. Module resolution failures keep the driver's codes.
+const privateImport = await nexa.runProject(
+  [
+    {
+      name: "main.nx",
+      content: "module main;\nuse helper::secret;\nfn main() -> i32 { print(secret()); return 0; }\n",
+    },
+    { name: "helper.nx", content: "module helper;\nfn secret() -> i64 { return 1; }\n" },
+  ],
+  "main.nx",
+);
+expect(
+  "private import is NX0803 in main.nx",
+  privateImport.diagnostics[0]?.code === "NX0803" &&
+    privateImport.diagnostics[0]?.file === "main.nx",
+  JSON.stringify(privateImport.diagnostics),
+);
+const unknownModule = await nexa.runProject(
+  [{ name: "main.nx", content: "module main;\nuse nope;\nfn main() -> i32 { return 0; }\n" }],
+  "main.nx",
+);
+expect(
+  "unknown module is NX0801",
+  unknownModule.diagnostics[0]?.code === "NX0801",
+  JSON.stringify(unknownModule.diagnostics),
+);
+const mismatch = await nexa.runProject(
+  [
+    { name: "main.nx", content: "module main;\nuse helper;\nfn main() -> i32 { return 0; }\n" },
+    { name: "helper.nx", content: "module other;\npub fn f() -> i64 { return 1; }\n" },
+  ],
+  "main.nx",
+);
+expect(
+  "module mismatch is NX0804 in helper.nx",
+  mismatch.diagnostics[0]?.code === "NX0804" &&
+    mismatch.diagnostics[0]?.file === "helper.nx",
+  JSON.stringify(mismatch.diagnostics),
+);
+
+// 11. Sibling files keep their own std imports and locals shadow
+// module items; import aliases work.
+const stdSibling = await nexa.runProject(
+  [
+    {
+      name: "main.nx",
+      content: `module main;
+use std::strings;
+use helper::shout as yell;
+fn main() -> i32 {
+    print(strings::trim(&"  main  "));
+    print(yell(&"hi"));
+    return 0;
+}
+`,
+    },
+    {
+      name: "helper.nx",
+      content: `module helper;
+use std::strings;
+pub fn shout(text: &String) -> String {
+    let shout = strings::to_upper(text);
+    return shout + "!";
+}
+`,
+    },
+  ],
+  "main.nx",
+);
+expect("std-in-sibling exitCode 0", stdSibling.exitCode === 0, JSON.stringify(stdSibling));
+expect(
+  "std-in-sibling stdout",
+  stdSibling.stdout === "main\nHI!\n",
+  JSON.stringify(stdSibling.stdout),
+);
+
+// 12. Runtime errors in a sibling file are attributed to it.
+const runtimeHelper = await nexa.runProject(
+  [
+    {
+      name: "main.nx",
+      content: "module main;\nuse helper;\nfn main() -> i32 { print(helper::boom()); return 0; }\n",
+    },
+    {
+      name: "helper.nx",
+      content: "module helper;\n\npub fn boom() -> i64 {\n    let zero: i64 = 0;\n    return 1 / zero;\n}\n",
+    },
+  ],
+  "main.nx",
+);
+const runtimeDiag = runtimeHelper.diagnostics[runtimeHelper.diagnostics.length - 1];
+expect(
+  "runtime error names helper.nx line 5",
+  runtimeHelper.exitCode !== 0 &&
+    runtimeDiag?.file === "helper.nx" &&
+    runtimeDiag?.line === 5,
+  JSON.stringify(runtimeHelper),
+);
+
+// 13. Every Studio example actually runs on this engine.
+for (const example of EXAMPLES) {
+  const result = Array.isArray(example.files)
+    ? await nexa.runProject(example.files, example.file)
+    : await nexa.run(example.code);
+  expect(
+    `example ${example.id} exitCode 0`,
+    result.exitCode === 0 && result.diagnostics.length === 0,
+    JSON.stringify(result),
+  );
+  expect(`example ${example.id} prints something`, result.stdout.length > 0, JSON.stringify(result));
+}
 
 if (failures > 0) {
   console.error(`\n${failures} expectation(s) failed`);

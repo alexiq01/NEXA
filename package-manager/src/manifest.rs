@@ -9,10 +9,17 @@
 //! a silent misread.
 //!
 //! Unknown `[package]` keys and unknown sections are ignored for
-//! forward compatibility, but unknown keys inside a dependency entry
-//! or `[link]` are errors: silently ignoring `git = "..."` or
-//! `registry = "..."` would pretend a dependency resolves when it
-//! does not.
+//! forward compatibility, but unknown keys inside a dependency entry,
+//! `[link]` or `[registry]` are errors: silently ignoring a key would
+//! pretend a dependency resolves when it does not.
+//!
+//! A dependency is one of: a path dependency
+//! (`{ path = "../lib", version = "^1.2" }`), a git dependency
+//! (`{ git = "https://…/lib.git", rev = "v1.2.0", version = "^1.2",
+//! checksum = "sha256:…" }`, cloned with the system `git` into the
+//! NPMX cache), or a registry dependency (`foo = "^1.2"`), resolved
+//! through the local index file named by `[registry] index` (see
+//! [`crate::registry`]).
 //!
 //! This parser started life in the CLI (Milestone 9 Stage 2) and
 //! moved here unchanged in spirit when NPMX landed in Stage 3.
@@ -28,11 +35,23 @@ pub const SUPPORTED_EDITION: &str = "1";
 pub struct Dependency {
     pub name: String,
     /// `version = "..."` requirement, if declared. A version with
-    /// no `path` is a registry dependency (not available yet).
+    /// neither `path` nor `git` is a registry dependency, resolved
+    /// through the configured local index file.
     pub version: Option<String>,
     /// `path = "..."` local path, relative to the declaring
     /// package's directory, if declared.
     pub path: Option<String>,
+    /// `git = "..."` repository URL (or local path / `file://` URL)
+    /// to clone with the system `git`, if declared.
+    pub git: Option<String>,
+    /// `rev = "..."` commit, tag or branch to check out of the git
+    /// repository. Only valid with `git`. `nexac add` pins the exact
+    /// commit here.
+    pub rev: Option<String>,
+    /// `checksum = "sha256:..."` integrity pin over the package
+    /// sources (see [`crate::lock::package_checksum`]). Only valid
+    /// with `git` or a registry dependency; a mismatch is `NX0911`.
+    pub checksum: Option<String>,
 }
 
 /// A parsed `nexa.toml`.
@@ -46,6 +65,11 @@ pub struct Manifest {
     /// building this package (or a package depending on it) for the
     /// native target.
     pub link_libs: Vec<String>,
+    /// `[registry] index`: local index file (path relative to this
+    /// package, or a `file://` URL) listing registry packages. Only
+    /// the root project's value is used. There is no hosted
+    /// registry; see [`crate::registry`].
+    pub registry_index: Option<String>,
     /// Where the manifest was loaded from, when loaded from disk.
     pub path: Option<PathBuf>,
 }
@@ -102,7 +126,7 @@ pub fn module_name(package_name: &str) -> String {
 }
 
 /// Strip a `#` comment that is outside any string literal.
-fn strip_comment(line: &str) -> &str {
+pub(crate) fn strip_comment(line: &str) -> &str {
     let mut in_string = false;
     let mut escaped = false;
     for (i, c) in line.char_indices() {
@@ -220,12 +244,15 @@ fn parse_dependency(name: &str, value: &str, line: usize) -> Result<Dependency, 
         let slot = match key.trim() {
             "version" => &mut dep.version,
             "path" => &mut dep.path,
+            "git" => &mut dep.git,
+            "rev" => &mut dep.rev,
+            "checksum" => &mut dep.checksum,
             other => {
                 return Err(err(
                     line,
                     format!(
                         "unknown key `{other}` in dependency `{name}` \
-                         (supported: `path`, `version`)"
+                         (supported: `path`, `git`, `rev`, `version`, `checksum`)"
                     ),
                 ));
             }
@@ -238,10 +265,31 @@ fn parse_dependency(name: &str, value: &str, line: usize) -> Result<Dependency, 
         }
         *slot = Some(parse_string(val, line)?);
     }
-    if dep.path.is_none() && dep.version.is_none() {
+    if dep.path.is_none() && dep.git.is_none() && dep.version.is_none() {
         return Err(err(
             line,
-            format!("dependency `{name}` declares neither `path` nor `version`"),
+            format!("dependency `{name}` declares none of `path`, `git` or `version`"),
+        ));
+    }
+    if dep.path.is_some() && dep.git.is_some() {
+        return Err(err(
+            line,
+            format!("dependency `{name}` declares both `path` and `git`; pick one"),
+        ));
+    }
+    if dep.rev.is_some() && dep.git.is_none() {
+        return Err(err(
+            line,
+            format!("dependency `{name}` declares `rev` without `git`"),
+        ));
+    }
+    if dep.checksum.is_some() && dep.path.is_some() {
+        return Err(err(
+            line,
+            format!(
+                "dependency `{name}` declares `checksum` with `path`; \
+                 path dependencies are pinned by nexa.lock instead"
+            ),
         ));
     }
     Ok(dep)
@@ -317,6 +365,20 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, ManifestError> {
                     ));
                 }
             },
+            "registry" => match key {
+                "index" => {
+                    if manifest.registry_index.is_some() {
+                        return Err(err(line_no, "duplicate [registry] key `index`"));
+                    }
+                    manifest.registry_index = Some(parse_string(value, line_no)?);
+                }
+                other => {
+                    return Err(err(
+                        line_no,
+                        format!("unknown key `{other}` in [registry] (supported: `index`)"),
+                    ));
+                }
+            },
             // Unknown sections are ignored so future manifest fields
             // do not break this NPMX; it will claim the ones it needs.
             _ => {}
@@ -384,15 +446,45 @@ mod tests {
     }
 
     #[test]
+    fn parses_git_dependency_and_registry_index() {
+        let manifest = parse_manifest(
+            "[package]\nname = \"app\"\n\n[registry]\nindex = \"../nexa-index.toml\"\n\n\
+             [dependencies]\nfoo = { git = \"https://example.invalid/foo.git\", rev = \"v1.0.0\", \
+             version = \"^1.0\", checksum = \"sha256:abc\" }\nbar = \"^2.0\"\n",
+        )
+        .expect("manifest parses");
+        assert_eq!(
+            manifest.registry_index.as_deref(),
+            Some("../nexa-index.toml")
+        );
+        let foo = &manifest.dependencies[0];
+        assert_eq!(foo.git.as_deref(), Some("https://example.invalid/foo.git"));
+        assert_eq!(foo.rev.as_deref(), Some("v1.0.0"));
+        assert_eq!(foo.checksum.as_deref(), Some("sha256:abc"));
+        assert_eq!(manifest.dependencies[1].version.as_deref(), Some("^2.0"));
+    }
+
+    #[test]
     fn rejects_unknown_dependency_and_link_keys() {
-        let error = parse_manifest("[dependencies]\nfoo = { git = \"https://example.invalid\" }\n")
-            .expect_err("git key rejected");
-        assert!(error.message.contains("unknown key `git`"), "{error}");
+        let error = parse_manifest("[dependencies]\nfoo = { branch = \"main\" }\n")
+            .expect_err("branch key rejected");
+        assert!(error.message.contains("unknown key `branch`"), "{error}");
         let error = parse_manifest("[link]\ndirs = [\"/opt/lib\"]\n").expect_err("dirs rejected");
         assert!(error.message.contains("unknown key `dirs`"), "{error}");
+        let error = parse_manifest("[registry]\nurl = \"https://example.invalid\"\n")
+            .expect_err("registry url rejected");
+        assert!(error.message.contains("unknown key `url`"), "{error}");
         let error =
             parse_manifest("[dependencies]\nfoo = {}\n").expect_err("empty dependency rejected");
-        assert!(error.message.contains("neither"), "{error}");
+        assert!(error.message.contains("none of"), "{error}");
+        let error = parse_manifest(
+            "[dependencies]\nfoo = { path = \"../foo\", git = \"https://example.invalid\" }\n",
+        )
+        .expect_err("path+git rejected");
+        assert!(error.message.contains("both `path` and `git`"), "{error}");
+        let error = parse_manifest("[dependencies]\nfoo = { version = \"^1\", rev = \"v1\" }\n")
+            .expect_err("rev without git rejected");
+        assert!(error.message.contains("`rev` without `git`"), "{error}");
     }
 
     #[test]

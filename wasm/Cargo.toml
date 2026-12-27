@@ -14,6 +14,11 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 nexa-driver = { path = "../compiler/driver" }
+# Lexer + parser are already transitive dependencies of the driver;
+# the multi-file project bundler (src/project.rs) uses them directly
+# to discover items/imports and rewrite references at token level.
+nexa-lexer = { path = "../compiler/lexer" }
+nexa-parser = { path = "../compiler/parser" }
 nexa-source = { path = "../compiler/source" }
 nexa-vm = { path = "../vm/engine" }
 

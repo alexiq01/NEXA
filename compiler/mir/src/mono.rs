@@ -21,6 +21,12 @@
 //! Mangled names use `$mono$` (not a valid identifier character, so
 //! they cannot collide with user names), e.g. `identity$mono$i64`,
 //! `Box$mono$String`.
+//!
+//! Trait bounds are static dispatch: a method call on a bounded
+//! generic parameter lowers to `T::method`, and substituting
+//! `T := Circle` rewrites the call target to `Circle::method` (the
+//! trait impl's function), so both backends see an ordinary direct
+//! call. No vtable is generated.
 
 use crate::{
     AggregateKind, Body, Operand, Place, Program, Projection, Rvalue, StatementKind, Terminator,
@@ -1094,8 +1100,12 @@ fn substitute_body(body: &mut Body, substitutions: &HashMap<String, Ty>) {
                 substitute_place(destination, substitutions);
             }
             Terminator::Spawn {
-                args, destination, ..
+                function,
+                args,
+                destination,
+                ..
             } => {
+                *function = substitute_method_target(function, substitutions);
                 for arg in args {
                     substitute_operand(arg, substitutions);
                 }
@@ -1130,10 +1140,38 @@ fn substitute_place(place: &mut Place, substitutions: &HashMap<String, Ty>) {
 fn substitute_operand(operand: &mut Operand, substitutions: &HashMap<String, Ty>) {
     match operand {
         Operand::Copy(place) | Operand::Move(place) => substitute_place(place, substitutions),
-        Operand::Constant(_, ty) | Operand::Function(_, ty) | Operand::ConstRef(_, ty) => {
+        Operand::Function(name, ty) => {
+            *name = substitute_method_target(name, substitutions);
+            *ty = ty.substitute(substitutions);
+        }
+        Operand::Constant(_, ty) | Operand::ConstRef(_, ty) => {
             *ty = ty.substitute(substitutions);
         }
     }
+}
+
+/// Rewrite a trait-bound method call target `T::method` to the
+/// concrete impl function `Type::method` when `T` is substituted.
+/// The type key matches the semantic method table / HIR qualified
+/// names (named type, `String`, or the scalar type name). Other
+/// function names are unchanged.
+fn substitute_method_target(name: &str, substitutions: &HashMap<String, Ty>) -> String {
+    let Some((prefix, method)) = name.split_once("::") else {
+        return name.to_owned();
+    };
+    let Some(ty) = substitutions.get(prefix) else {
+        return name.to_owned();
+    };
+    let key = match ty {
+        Ty::Named { name, .. } => name.clone(),
+        Ty::Str => "String".to_owned(),
+        Ty::Int(int) => int.name().to_owned(),
+        Ty::Float(float) => float.name().to_owned(),
+        Ty::Bool => "bool".to_owned(),
+        Ty::Char => "char".to_owned(),
+        _ => return name.to_owned(),
+    };
+    format!("{key}::{method}")
 }
 
 fn substitute_rvalue(rvalue: &mut Rvalue, substitutions: &HashMap<String, Ty>) {

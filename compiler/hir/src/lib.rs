@@ -1744,6 +1744,18 @@ impl Lowerer<'_> {
                     },
                     "clone",
                 ) if type_name == "Channel" => Some("channel_clone"),
+                (
+                    Ty::Named {
+                        name: type_name, ..
+                    },
+                    "try_recv",
+                ) if type_name == "Channel" => Some("channel_try_recv"),
+                (
+                    Ty::Named {
+                        name: type_name, ..
+                    },
+                    "recv_timeout",
+                ) if type_name == "Channel" => Some("channel_recv_timeout"),
                 (Ty::TaskHandle(_), "cancel") => Some("task_cancel"),
                 (Ty::TaskHandle(_), "is_done") => Some("task_is_done"),
                 _ => None,
@@ -1760,13 +1772,29 @@ impl Lowerer<'_> {
                     span,
                 };
             }
-            let type_name = type_name_of(&deref_ty(&receiver.ty));
+            // `await_timeout` consumes the handle like `await` (on
+            // timeout the task is cancelled), so the receiver passes
+            // by value, not borrowed.
+            if matches!(deref_ty(&receiver.ty), Ty::TaskHandle(_)) && name.name == "await_timeout" {
+                let mut all_args = vec![receiver];
+                all_args.extend(args.iter().map(|a| self.lower_expr(a)));
+                return Expr {
+                    kind: ExprKind::Call {
+                        callee: Callee::Builtin("task_await_timeout".to_owned()),
+                        args: all_args,
+                    },
+                    ty,
+                    span,
+                };
+            }
+            let receiver_deref = deref_ty(&receiver.ty);
+            let type_name = type_name_of(&receiver_deref);
             let method = self
                 .semantic
                 .methods
                 .get(&type_name)
                 .and_then(|ms| ms.iter().find(|m| m.name == name.name).cloned())
-                .or_else(|| self.trait_method(&name.name));
+                .or_else(|| self.trait_method(&name.name, &receiver_deref));
             if let Some(method) = method {
                 let receiver = Self::adjust_receiver(receiver, &method);
                 let mut all_args = vec![receiver];
@@ -1939,15 +1967,32 @@ impl Lowerer<'_> {
         }
     }
 
-    fn trait_method(&self, name: &str) -> Option<FunctionInfo> {
+    /// Trait method signature for a bounded generic receiver
+    /// (`x.area()` where `x: &T`, `T: Area`): `Self` in the trait
+    /// signature is replaced by the receiver type so receiver
+    /// adjustment is typed correctly. The call target stays
+    /// `T::area`; monomorphization rewrites it to the concrete
+    /// `Type::area` at each instantiation.
+    fn trait_method(&self, name: &str, receiver_ty: &Ty) -> Option<FunctionInfo> {
         self.semantic
             .definitions
-            .values()
-            .find_map(|def| match def {
-                DefinitionInfo::Trait { methods, .. } => {
-                    methods.iter().find(|m| m.name == name).cloned()
-                }
+            .iter()
+            .find_map(|(trait_name, def)| match def {
+                DefinitionInfo::Trait { methods, .. } => methods
+                    .iter()
+                    .find(|m| m.name == name)
+                    .map(|sig| (trait_name.clone(), sig.clone())),
                 _ => None,
+            })
+            .map(|(trait_name, mut sig)| {
+                let mut substitutions: HashMap<String, Ty> = HashMap::new();
+                substitutions.insert(trait_name, receiver_ty.clone());
+                for param in &mut sig.params {
+                    param.ty = param.ty.substitute(&substitutions);
+                }
+                sig.ret = sig.ret.substitute(&substitutions);
+                sig.generics = Vec::new();
+                sig
             })
     }
 
@@ -2266,6 +2311,13 @@ fn constructor_of(name: &str) -> Option<(String, String, usize)> {
 /// operation does not move it. Temporary receivers are materialized
 /// by MIR's temporary lifetime extension.
 fn borrow_receiver(receiver: Expr) -> Expr {
+    // Already a reference (`ch: &Channel<T>` parameter, `&handles[i]`
+    // element): pass it through. Borrowing again would hand the
+    // runtime a pointer-to-pointer, which the VM tolerates by
+    // dereferencing repeatedly but native code does not.
+    if matches!(receiver.ty, Ty::Reference { .. }) {
+        return receiver;
+    }
     let ty = Ty::Reference {
         mutable: false,
         inner: Box::new(receiver.ty.clone()),

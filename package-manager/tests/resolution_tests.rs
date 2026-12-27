@@ -211,14 +211,13 @@ fn missing_and_mismatched_dependencies_error() {
 fn registry_dependency_is_a_clear_diagnostic() {
     let root = temp_dir("registry");
     let app = make_app(&root, "serde = \"^1.0\"\n");
-    let error = resolve_project(&app).expect_err("registry unsupported");
+    let error = resolve_project(&app).expect_err("no index configured");
     assert_eq!(error.code, "NX0905");
     assert!(
-        error
-            .message
-            .contains("registry dependencies are not available yet; use a path dependency"),
+        error.message.contains("no registry index is configured"),
         "{error}"
     );
+    assert!(error.message.contains("[registry] index"), "{error}");
 }
 
 #[test]

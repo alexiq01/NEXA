@@ -1,0 +1,59 @@
+module main;
+
+// Structured concurrency (v0.5). There is no `async fn`: `task fn`
+// plus `spawn` is the asynchronous unit, and timeouts, task groups
+// and channel select compose it without orphaning tasks.
+
+use std::concurrency;
+
+task fn worker(id: i64) -> i64 {
+    sleep_ms(id * 10);
+    return id * 14;
+}
+
+task fn slow() -> String {
+    sleep_ms(5000);
+    return "slow";
+}
+
+fn main() -> i32 {
+    // Task group: join collects results in spawn order.
+    var group: concurrency::TaskGroup<i64> = concurrency::group_new();
+    concurrency::group_add(&mut group, spawn worker(1));
+    concurrency::group_add(&mut group, spawn worker(2));
+    concurrency::group_add(&mut group, spawn worker(3));
+    let results = concurrency::group_join(group);
+    print(results[0] + results[1] + results[2]);
+
+    // await_timeout: Some(result) in time, None on timeout (the
+    // task is cancelled and the handle consumed).
+    let handle = spawn slow();
+    match handle.await_timeout(50) {
+        Some(value) => print(value),
+        None => print("timed out")
+    }
+
+    // Channel timeouts return Option instead of blocking forever.
+    let ch: Channel<i64> = channel();
+    match ch.try_recv() {
+        Some(value) => print(value),
+        None => print("empty")
+    }
+    ch.send(42);
+    match ch.recv_timeout(1000) {
+        Some(value) => print(value),
+        None => print("timed out")
+    }
+
+    // Two-channel select with timeout (polling; first channel wins
+    // ties).
+    let a: Channel<i64> = channel();
+    let b: Channel<String> = channel();
+    b.send("from b");
+    match concurrency::select2(&a, &b, 1000) {
+        concurrency::Select2::First(value) => print(value),
+        concurrency::Select2::Second(value) => print(value),
+        concurrency::Select2::Timeout => print("timed out")
+    }
+    return 0;
+}

@@ -600,6 +600,33 @@ void *nexa_task_await(void *handle) {
     return (char *)task->args + task->result_offset;
 }
 
+int nexa_task_cancel(void *handle);
+void nexa_task_release(void *handle);
+
+/* Await with a timeout: like nexa_task_await, but returns NULL if
+ * the task is still running after `timeout_ms` (negative behaves as
+ * zero). On timeout the task is cancelled (cooperatively, observed
+ * at its next checkpoint) and the handle is released, so the caller
+ * must not use it again. A panicked/cancelled task exits with
+ * NX0702/NX0703 exactly like nexa_task_await. On success the caller
+ * loads the result and calls nexa_task_await_finish. */
+void *nexa_task_await_timeout(void *handle, int64_t timeout_ms) {
+    NexaTask *task = (NexaTask *)handle;
+    nexa_checkpoint();
+    int64_t deadline = nx_now_ms_epoch() + (timeout_ms > 0 ? timeout_ms : 0);
+    while (atomic_load(&task->state) == TASK_RUNNING &&
+           nx_now_ms_epoch() < deadline) {
+        nx_sleep_ms_raw(1);
+        nexa_checkpoint();
+    }
+    if (atomic_load(&task->state) != TASK_RUNNING) {
+        return nexa_task_await(handle);
+    }
+    nexa_task_cancel(handle);
+    nexa_task_release(handle);
+    return NULL;
+}
+
 void nexa_task_await_finish(void *handle) {
     NexaTask *task = (NexaTask *)handle;
     if (task) {
@@ -760,6 +787,59 @@ int nexa_channel_recv(void *handle, void *out) {
     nx_mutex_lock(&channel->mutex);
     while (channel->count == 0 && !channel->closed) {
         if (nexa_channel_wait(&channel->not_empty, &channel->mutex)) {
+            nx_mutex_unlock(&channel->mutex);
+            nexa_checkpoint(); /* longjmps */
+        }
+    }
+    if (channel->count == 0) {
+        nx_mutex_unlock(&channel->mutex);
+        return 0;
+    }
+    memcpy(out, channel->slots + channel->head * channel->elem_size,
+           channel->elem_size);
+    channel->head = (channel->head + 1) % channel->allocated;
+    channel->count--;
+    nx_cond_signal(&channel->not_full);
+    nx_mutex_unlock(&channel->mutex);
+    return 1;
+}
+
+/* Non-blocking receive: copies a queued value to `out` and returns
+ * 1, or returns 0 when the channel is empty (including
+ * closed-and-empty). Queued values still drain after close. */
+int nexa_channel_try_recv(void *handle, void *out) {
+    NexaChannel *channel = (NexaChannel *)handle;
+    nx_mutex_lock(&channel->mutex);
+    if (channel->count == 0) {
+        nx_mutex_unlock(&channel->mutex);
+        return 0;
+    }
+    memcpy(out, channel->slots + channel->head * channel->elem_size,
+           channel->elem_size);
+    channel->head = (channel->head + 1) % channel->allocated;
+    channel->count--;
+    nx_cond_signal(&channel->not_full);
+    nx_mutex_unlock(&channel->mutex);
+    return 1;
+}
+
+/* Receive with a timeout: like nexa_channel_recv, but returns 0
+ * when `timeout_ms` elapses (negative behaves as zero) or the
+ * channel is closed and empty, instead of blocking forever /
+ * failing. Returns 1 with the value copied to `out` on success.
+ * Cancellation is observed in short wait slices, like recv. */
+int nexa_channel_recv_timeout(void *handle, void *out, int64_t timeout_ms) {
+    NexaChannel *channel = (NexaChannel *)handle;
+    int64_t deadline = nx_now_ms_epoch() + (timeout_ms > 0 ? timeout_ms : 0);
+    nx_mutex_lock(&channel->mutex);
+    while (channel->count == 0 && !channel->closed) {
+        int64_t remaining = deadline - nx_now_ms_epoch();
+        if (remaining <= 0) {
+            break;
+        }
+        nx_cond_timedwait_ms(&channel->not_empty, &channel->mutex,
+                             remaining < 5 ? remaining : 5);
+        if (nexa_channel_cancelled()) {
             nx_mutex_unlock(&channel->mutex);
             nexa_checkpoint(); /* longjmps */
         }
