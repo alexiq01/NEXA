@@ -19,11 +19,11 @@
 pub mod ast;
 
 use ast::{
-    AssignOp, AttrArg, Attribute, BinaryOp, Block, ConstDecl, EnumDecl, Expr, ExprKind,
-    ExternBlock, ExternFn, Field, FnDecl, FnSignature, GenericKind, GenericParam, Ident, ImplDecl,
-    InterpPart, Item, ItemKind, MatchArm, MatchBody, Param, Path, Pattern, PatternKind, Program,
-    ResourceDecl, ResourceEntry, Stmt, StmtKind, StructDecl, TraitDecl, Type, TypeKind, UnaryOp,
-    UseDecl, Variant, VariantKind,
+    AssignOp, AttrArg, Attribute, BinaryOp, Block, Closure, ClosureBody, ClosureParam, ConstDecl,
+    EnumDecl, Expr, ExprKind, ExternBlock, ExternFn, Field, FnDecl, FnSignature, GenericKind,
+    GenericParam, Ident, ImplDecl, InterpPart, Item, ItemKind, MatchArm, MatchBody, Param, Path,
+    Pattern, PatternKind, Program, ResourceDecl, ResourceEntry, Stmt, StmtKind, StructDecl,
+    TraitDecl, Type, TypeKind, UnaryOp, UseDecl, Variant, VariantKind,
 };
 use nexa_lexer::{lex, Token, TokenKind};
 use nexa_source::{Diagnostic, SourceFile, Span};
@@ -1499,6 +1499,7 @@ impl Parser {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_primary(&mut self) -> PResult<Expr> {
         let start = self.current().span.start;
         let mk = |kind: ExprKind, end: u32| Expr {
@@ -1550,6 +1551,7 @@ impl Parser {
                 Ok(inner)
             }
             TokenKind::LBracket => self.parse_array_literal(start),
+            TokenKind::Pipe | TokenKind::OrOr => self.parse_closure(start),
             TokenKind::If => self.parse_if_expr(),
             TokenKind::Match => self.parse_match_expr(),
             TokenKind::While => {
@@ -1601,6 +1603,93 @@ impl Parser {
                 Err(())
             }
         }
+    }
+
+    /// Closure literal: `|x| expr`, `|x: i64, var y| -> i64 { stmts }`,
+    /// `|| expr`. Only recognized in primary (operand) position, so
+    /// `a | b` stays bitwise-or and `a || b` stays logical-or. The
+    /// expression body is greedy (assignment level): it ends at `,`,
+    /// `;`, `)`, `]`, `}` or a match-arm comma, so parenthesize a
+    /// closure that is itself an operand, e.g. `(|x| x + 1)(2)`.
+    fn parse_closure(&mut self, start: u32) -> PResult<Expr> {
+        self.enter()?;
+        let result = self.parse_closure_inner(start);
+        self.leave();
+        result
+    }
+
+    fn parse_closure_inner(&mut self, start: u32) -> PResult<Expr> {
+        let mut params = Vec::new();
+        if self.eat(&TokenKind::OrOr) {
+            // `|| ...`: zero parameters.
+        } else {
+            self.expect(&TokenKind::Pipe)?;
+            if !self.at(&TokenKind::Pipe) {
+                loop {
+                    let param_start = self.current().span.start;
+                    let mutable = self.eat(&TokenKind::Var);
+                    let name = self.parse_ident()?;
+                    let ty = if self.eat(&TokenKind::Colon) {
+                        Some(self.parse_type()?)
+                    } else {
+                        None
+                    };
+                    let end = ty.as_ref().map_or(name.span.end, |t| t.span.end);
+                    params.push(ClosureParam {
+                        mutable,
+                        name,
+                        ty,
+                        span: Span::new(param_start, end),
+                    });
+                    if self.eat(&TokenKind::Comma) {
+                        if self.at(&TokenKind::Pipe) {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect(&TokenKind::Pipe)?;
+        }
+        let return_type = if self.eat(&TokenKind::Arrow) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        // A `{` body is a block; anything else is an expression body.
+        // With an explicit return type the block form is required to
+        // keep `|x| -> i64 x` from being ambiguous with operators.
+        let body = if self.at(&TokenKind::LBrace) {
+            ClosureBody::Block(self.parse_block()?)
+        } else if return_type.is_some() {
+            let span = self.current().span;
+            let found = self.kind().describe();
+            self.error(
+                "NX0103",
+                format!("expected `{{` for the closure body after the return type, found {found}"),
+                span,
+            );
+            return Err(());
+        } else {
+            let saved = self.no_struct_literal;
+            self.no_struct_literal = false;
+            let expr = self.parse_assignment();
+            self.no_struct_literal = saved;
+            ClosureBody::Expr(Box::new(expr?))
+        };
+        let end = match &body {
+            ClosureBody::Expr(expr) => expr.span.end,
+            ClosureBody::Block(block) => block.span.end,
+        };
+        Ok(Expr {
+            kind: ExprKind::Closure(Box::new(Closure {
+                params,
+                return_type,
+                body,
+            })),
+            span: Span::new(start, end),
+        })
     }
 
     fn parse_array_literal(&mut self, start: u32) -> PResult<Expr> {
@@ -1837,14 +1926,17 @@ enum StmtOrTail {
 }
 
 fn is_block_like(expr: &Expr) -> bool {
-    matches!(
-        expr.kind,
-        ExprKind::If { .. }
-            | ExprKind::While { .. }
-            | ExprKind::For { .. }
-            | ExprKind::Loop(_)
-            | ExprKind::Match { .. }
-            | ExprKind::Unsafe(_)
-            | ExprKind::Block(_)
-    )
+    match &expr.kind {
+        ExprKind::Closure(closure) => matches!(closure.body, ClosureBody::Block(_)),
+        _ => matches!(
+            expr.kind,
+            ExprKind::If { .. }
+                | ExprKind::While { .. }
+                | ExprKind::For { .. }
+                | ExprKind::Loop(_)
+                | ExprKind::Match { .. }
+                | ExprKind::Unsafe(_)
+                | ExprKind::Block(_)
+        ),
+    }
 }

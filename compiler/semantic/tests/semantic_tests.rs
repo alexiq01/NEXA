@@ -562,3 +562,169 @@ fn range_types_and_unit_literal() {
     // Inclusive and exclusive ranges are different types.
     has("module m; fn f() { let r: Range<i64> = 1..=3; }", "NX0204");
 }
+
+#[test]
+fn closure_inference_and_captures() {
+    // Inference from the expected function type.
+    clean(
+        "module m;
+         fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }
+         fn main() -> i32 {
+             let base = 10;
+             print(apply(|x| x + base, 1));
+             let add = |x: i64| x + base;
+             print(add(2));
+             print(base);
+             return 0;
+         }",
+    );
+    // No annotation and no expected type: NX0228.
+    has("module m; fn f() { let g = |x| x + 1; }", "NX0228");
+    // Arity mismatch against the expected type.
+    has(
+        "module m;
+         fn apply(f: fn(i64) -> i64) -> i64 { return f(1); }
+         fn f() { apply(|x, y| x + y); }",
+        "NX0228",
+    );
+    // Duplicate parameters.
+    has("module m; fn f() { let g = |x: i64, x: i64| x; }", "NX0203");
+    // Assigning to an immutable capture.
+    has(
+        "module m;
+         fn f() {
+             let count = 0;
+             let g = || { count += 1; count };
+         }",
+        "NX0205",
+    );
+    // Mutable capture assignment is fine.
+    clean(
+        "module m;
+         fn f() -> i64 {
+             var count = 0;
+             let g = || { count += 1; count };
+             return g();
+         }",
+    );
+    // Closures are not equatable and cannot be cast to a pointer.
+    has(
+        "module m;
+         fn f() -> bool {
+             let a = |x: i64| x;
+             let b = |x: i64| x;
+             return a == b;
+         }",
+        "NX0228",
+    );
+    has(
+        "module m;
+         fn f() {
+             let a = |x: i64| x;
+             let p = a as *const i64;
+         }",
+        "NX0208",
+    );
+    // A closure cannot stand in for an extern "C" function pointer.
+    has(
+        "module m;
+         fn register(cb: extern \"C\" fn(i64) -> i64) { }
+         fn f() { register(|x| x); }",
+        "NX0228",
+    );
+    // Closures cannot return references.
+    has(
+        "module m;
+         fn f() {
+             let value = 1;
+             let g = || &value;
+         }",
+        "NX0228",
+    );
+    // break/continue cannot cross a closure boundary.
+    assert_ne!(
+        codes(
+            "module m;
+         fn f() {
+             while true {
+                 let g = || { break; };
+             }
+         }"
+        ),
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
+fn generic_bounds_ord_and_eq() {
+    clean(
+        "module m;
+         fn smaller<T: Ord>(a: T, b: T) -> T {
+             if a < b { return a; }
+             return b;
+         }
+         fn same<T: Eq>(a: &T, b: &T) -> bool { return *a == *b; }
+         fn f() -> i64 {
+             print(smaller(3, 7));
+             print(smaller(\"b\", \"a\"));
+             print(same(&1, &1));
+             return 0;
+         }",
+    );
+    // Operators on an unbounded type parameter are rejected.
+    assert_ne!(
+        codes(
+            "module m;
+         fn smaller<T>(a: T, b: T) -> T {
+             if a < b { return a; }
+             return b;
+         }"
+        ),
+        Vec::<&str>::new()
+    );
+    // Arithmetic has no bound yet, even with Ord.
+    assert_ne!(
+        codes(
+            "module m;
+         fn add<T: Ord>(a: T, b: T) -> T { return a + b; }"
+        ),
+        Vec::<&str>::new()
+    );
+    // Unknown bound name.
+    has(
+        "module m;
+         fn f<T: Clone>(value: T) -> T { return value; }",
+        "NX0229",
+    );
+    // Instantiating with a type that does not satisfy the bound.
+    has(
+        "module m;
+         struct Pair { x: i64 }
+         fn smaller<T: Ord>(a: T, b: T) -> T {
+             if a < b { return a; }
+             return b;
+         }
+         fn f() {
+             let p = smaller(Pair { x: 1 }, Pair { x: 2 });
+         }",
+        "NX0229",
+    );
+    // A generic caller must declare the bound it forwards.
+    has(
+        "module m;
+         fn smaller<T: Ord>(a: T, b: T) -> T {
+             if a < b { return a; }
+             return b;
+         }
+         fn forward<U>(a: U, b: U) -> U { return smaller(a, b); }",
+        "NX0229",
+    );
+    clean(
+        "module m;
+         fn smaller<T: Ord>(a: T, b: T) -> T {
+             if a < b { return a; }
+             return b;
+         }
+         fn forward<U: Ord>(a: U, b: U) -> U { return smaller(a, b); }",
+    );
+}

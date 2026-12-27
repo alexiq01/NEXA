@@ -25,10 +25,11 @@
 //! Files with parse errors are refused, never rewritten.
 
 use nexa_parser::ast::{
-    AssignOp, AttrArg, Attribute, BinaryOp, Block, ConstDecl, EnumDecl, Expr, ExprKind, ExternFn,
-    Field, FnDecl, FnSignature, GenericKind, GenericParam, Ident, ImplDecl, InterpPart, Item,
-    ItemKind, MatchArm, MatchBody, Param, Path, Pattern, PatternKind, Program, ResourceDecl, Stmt,
-    StmtKind, StructDecl, TraitDecl, Type, TypeKind, UnaryOp, UseDecl, Variant, VariantKind,
+    AssignOp, AttrArg, Attribute, BinaryOp, Block, ClosureBody, ConstDecl, EnumDecl, Expr,
+    ExprKind, ExternFn, Field, FnDecl, FnSignature, GenericKind, GenericParam, Ident, ImplDecl,
+    InterpPart, Item, ItemKind, MatchArm, MatchBody, Param, Path, Pattern, PatternKind, Program,
+    ResourceDecl, Stmt, StmtKind, StructDecl, TraitDecl, Type, TypeKind, UnaryOp, UseDecl, Variant,
+    VariantKind,
 };
 use nexa_source::{Diagnostic, SourceFile};
 
@@ -1100,6 +1101,32 @@ impl<'a> Printer<'a> {
                 self.write(" as ");
                 self.ty(ty);
             }
+            ExprKind::Closure(closure) => {
+                self.write("|");
+                for (i, param) in closure.params.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    if param.mutable {
+                        self.write("var ");
+                    }
+                    self.write(&param.name.name);
+                    if let Some(ty) = &param.ty {
+                        self.write(": ");
+                        self.ty(ty);
+                    }
+                }
+                self.write("|");
+                if let Some(return_type) = &closure.return_type {
+                    self.write(" -> ");
+                    self.ty(return_type);
+                }
+                self.write(" ");
+                match &closure.body {
+                    ClosureBody::Expr(body) => self.expr(body, level, 0),
+                    ClosureBody::Block(block) => self.block(block, level),
+                }
+            }
         }
     }
 
@@ -1188,6 +1215,7 @@ fn expr_prec(expr: &Expr) -> u8 {
         | ExprKind::Loop(_)
         | ExprKind::Match { .. }
         | ExprKind::Unsafe(_)
+        | ExprKind::Closure(_)
         | ExprKind::Block(_) => 1,
         _ => 14,
     }

@@ -60,10 +60,10 @@ use nexa_bytecode::Module;
 use nexa_llvm::{CompileError, CompileOptions, CompileOutput};
 use nexa_mir::PipelineResult;
 use nexa_parser::ast::{
-    AttrArg, Attribute, Block, ConstDecl, EnumDecl, Expr, ExprKind, FnDecl, GenericKind,
-    GenericParam, Ident, ImplDecl, Item, ItemKind, MatchArm, MatchBody, Param, Path as AstPath,
-    Pattern, PatternKind, Program, Stmt, StmtKind, StructDecl, TraitDecl, Type, TypeKind, UseDecl,
-    Variant, VariantKind,
+    AttrArg, Attribute, Block, ClosureBody, ConstDecl, EnumDecl, Expr, ExprKind, FnDecl,
+    GenericKind, GenericParam, Ident, ImplDecl, Item, ItemKind, MatchArm, MatchBody, Param,
+    Path as AstPath, Pattern, PatternKind, Program, Stmt, StmtKind, StructDecl, TraitDecl, Type,
+    TypeKind, UseDecl, Variant, VariantKind,
 };
 use nexa_source::{Diagnostic, Severity, SourceFile, Span};
 use nexa_vm::{RunOutput, VmConfig, VmError};
@@ -167,6 +167,9 @@ pub const STDLIB_MODULES: &[(&str, &str)] = &[
     ("networking", include_str!("../../../std/networking.nx")),
     ("json", include_str!("../../../std/json.nx")),
     ("http", include_str!("../../../std/http.nx")),
+    ("crypto", include_str!("../../../std/crypto.nx")),
+    ("datetime", include_str!("../../../std/datetime.nx")),
+    ("base64", include_str!("../../../std/base64.nx")),
 ];
 
 /// Names of the standard-library modules (`std::<name>`).
@@ -1167,6 +1170,7 @@ impl Rewriter<'_> {
                 }
                 if BUILTIN_VALUES.contains(&name.as_str())
                     || nexa_semantic::intrinsics::lookup(name).is_some()
+                    || nexa_semantic::intrinsics::generic_vec_op(name).is_some()
                 {
                     return None;
                 }
@@ -1416,7 +1420,9 @@ impl Rewriter<'_> {
         for generic in &mut decl.generics {
             if let GenericKind::Type { bounds, .. } = &mut generic.kind {
                 for bound in bounds {
-                    self.rewrite_path(bound, false);
+                    if !matches!(bound.last(), "Ord" | "Eq") {
+                        self.rewrite_path(bound, false);
+                    }
                 }
             }
         }
@@ -1442,7 +1448,9 @@ impl Rewriter<'_> {
         for generic in &mut decl.generics {
             if let GenericKind::Type { bounds, .. } = &mut generic.kind {
                 for bound in bounds {
-                    self.rewrite_path(bound, false);
+                    if !matches!(bound.last(), "Ord" | "Eq") {
+                        self.rewrite_path(bound, false);
+                    }
                 }
             }
         }
@@ -1455,7 +1463,9 @@ impl Rewriter<'_> {
         for generic in &mut decl.generics {
             if let GenericKind::Type { bounds, .. } = &mut generic.kind {
                 for bound in bounds {
-                    self.rewrite_path(bound, false);
+                    if !matches!(bound.last(), "Ord" | "Eq") {
+                        self.rewrite_path(bound, false);
+                    }
                 }
             }
         }
@@ -1484,7 +1494,9 @@ impl Rewriter<'_> {
         for generic in &mut decl.generics {
             if let GenericKind::Type { bounds, .. } = &mut generic.kind {
                 for bound in bounds {
-                    self.rewrite_path(bound, false);
+                    if !matches!(bound.last(), "Ord" | "Eq") {
+                        self.rewrite_path(bound, false);
+                    }
                 }
             }
         }
@@ -1507,7 +1519,9 @@ impl Rewriter<'_> {
         for generic in &mut decl.generics {
             if let GenericKind::Type { bounds, .. } = &mut generic.kind {
                 for bound in bounds {
-                    self.rewrite_path(bound, false);
+                    if !matches!(bound.last(), "Ord" | "Eq") {
+                        self.rewrite_path(bound, false);
+                    }
                 }
             }
         }
@@ -1618,6 +1632,7 @@ impl Rewriter<'_> {
         self.scopes.pop();
     }
 
+    #[allow(clippy::too_many_lines)]
     fn rewrite_expr(&mut self, expr: &mut Expr) {
         match &mut expr.kind {
             ExprKind::IntLiteral(_)
@@ -1706,6 +1721,25 @@ impl Rewriter<'_> {
             ExprKind::Cast { value, ty } => {
                 self.rewrite_expr(value);
                 self.rewrite_type(ty);
+            }
+            ExprKind::Closure(closure) => {
+                for param in &mut closure.params {
+                    if let Some(ty) = &mut param.ty {
+                        self.rewrite_type(ty);
+                    }
+                }
+                if let Some(ty) = &mut closure.return_type {
+                    self.rewrite_type(ty);
+                }
+                self.scopes.push(HashSet::new());
+                for param in &closure.params {
+                    self.bind(&param.name.name.clone());
+                }
+                match &mut closure.body {
+                    ClosureBody::Expr(body) => self.rewrite_expr(body),
+                    ClosureBody::Block(body) => self.rewrite_block(body),
+                }
+                self.scopes.pop();
             }
         }
     }
@@ -1821,6 +1855,7 @@ fn shift_pattern(pattern: &mut Pattern, base: u32) {
     shift_span(&mut pattern.span, base);
 }
 
+#[allow(clippy::too_many_lines)]
 fn shift_expr(expr: &mut Expr, base: u32) {
     match &mut expr.kind {
         ExprKind::IntLiteral(_)
@@ -1919,6 +1954,22 @@ fn shift_expr(expr: &mut Expr, base: u32) {
         ExprKind::Cast { value, ty } => {
             shift_expr(value, base);
             shift_type(ty, base);
+        }
+        ExprKind::Closure(closure) => {
+            for param in &mut closure.params {
+                shift_ident(&mut param.name, base);
+                if let Some(ty) = &mut param.ty {
+                    shift_type(ty, base);
+                }
+                shift_span(&mut param.span, base);
+            }
+            if let Some(ty) = &mut closure.return_type {
+                shift_type(ty, base);
+            }
+            match &mut closure.body {
+                ClosureBody::Expr(body) => shift_expr(body, base),
+                ClosureBody::Block(block) => shift_block(block, base),
+            }
         }
     }
     shift_span(&mut expr.span, base);

@@ -76,7 +76,7 @@ ABI classification lands.
 
 ## Status
 
-NEXA **v0.3.0** (2026-12-27) is the current release; v0.1.0
+NEXA **v0.4.0** (2026-12-27) is the current release; v0.1.0
 (2026-12-26) was the first, with all ten milestones below
 implemented and tested, and v0.2.0 (2026-12-27) added native
 memory freeing, generics monomorphization and the Windows runtime
@@ -89,11 +89,11 @@ same error type), stored inclusive ranges that iterate correctly
 `std::http` client (HTTP/1.0, no TLS), and
 `strings::parse_float`/`bool_to_string`/`char_to_string`/
 `uint_to_string`. See `CHANGELOG.md` and
-[docs/release-notes-v0.3.0.md](docs/release-notes-v0.3.0.md).
+[docs/release-notes-v0.3.0.md](docs/release-notes-v0.3.0.md). v0.4.0 adds closures with captures (`|x| x + 1`), generic `Vector<T>` with `T: Ord`/`T: Eq` bounds, `nexac lsp` + a VS Code extension (`editors/vscode/`), `std::crypto`/`std::base64`/`std::datetime`, and Studio 0.4.0 (terminal, find/replace, Arabic UI choice). See [docs/release-notes-v0.4.0.md](docs/release-notes-v0.4.0.md).
 It is still a young language, and nothing is advertised before it
 works and is tested.
 
-### Known limitations (v0.3.0)
+### Known limitations (v0.4.0)
 
 - Native memory is freed at scope exit/drop (strings, vectors,
   nested aggregates, queued channel elements, un-awaited task
@@ -110,8 +110,11 @@ works and is tested.
   real Windows machine**. `repr(C)` struct-by-value FFI is `NX0501`
   on Windows (Win64 ABI classification not implemented); scalar and
   pointer FFI works there.
-- Native `Vector<T>` supports `i64` and `String` elements only;
-  other element types are `NX0501` natively.
+- Generic `Vector<T>` works for finite-layout element types on
+  both targets; infinite-layout element types are `NX0501`
+  natively. No generic owned `get<T>`/borrowed `filter` (would
+  duplicate move-type ownership); use indexing or `filter_owned`.
+  Bounds are builtin `Ord`/`Eq` only (no arithmetic/user traits).
 - Embedded NUL bytes truncate native string operations (the VM is
   exact).
 - Aggregate equality (`==` on structs/enums/`Option`/`Result`/
@@ -126,8 +129,9 @@ works and is tested.
 - The VM target refuses native FFI (`NX0401`) by design. Native
   cancellation is cooperative and native deadlock is not detected
   (a `timeout` contract is the hard bound).
-- No closures/lambdas yet: pass named functions (function values
-  and `fn` pointers exist, captures do not). Match guards may only
+- Closures capture by value; no self-recursive closure binding
+  (use a named `fn`), and parameter types need annotation or an
+  expected `fn(A) -> B` type (`NX0228`). Match guards may only
   bind copy types (`NX0227`), because a failed guard must leave the
   scrutinee intact for later arms. F-string interpolation formats
   `String`/`bool`/`char`/floats/integers up to 64 bits (`NX0226`

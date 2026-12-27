@@ -4,3 +4,8 @@ Cargo.lock
 .DS_Store
 *.pdb
 dist/
+
+apps/android/build/
+**/node_modules/
+*.apk
+*.idsig

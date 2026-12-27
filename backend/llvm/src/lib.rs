@@ -50,8 +50,16 @@
 //! each concrete instantiation. String equality is content-based
 //! for owned, borrowed (`&String`/`&mut String`, nested references)
 //! and literal operands, and reference equality generally compares
-//! pointees (scalars by value), matching the VM. Not yet supported:
-//! `Vector<T>` for `T` other than `i64`/`String`, and aggregate
+//! pointees (scalars by value), matching the VM. Closures (v0.4) are
+//! fat values `{ ptr code, ptr env }`: `env` points at the capture
+//! tuple, with a drop-function header in the 16 bytes before it,
+//! freed by the closure drop glue; a plain function item coerced to
+//! a closure gets a generated wrapper (named function) or trampoline
+//! (function value in an environment slot). `Vector<T>` is generic:
+//! elements are opaque byte blocks in the runtime vector, pushed/
+//! popped/swapped/dropped through the `nexa_vec_*_bytes` runtime
+//! functions with generated element drop glue. Not yet supported:
+//! aggregate
 //! equality (`==` on structs/enums/vectors/tuples/arrays, owned or
 //! through a reference), which is `NX0501`. Values live across a panic are not dropped
 //! (panic unwinds by longjmp/exit, not through destructors).
@@ -188,6 +196,11 @@ const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
     declare void @nexa_vec_drop_i64(ptr)\n\
     declare void @nexa_vec_drop_str(ptr)\n\
     declare ptr @nexa_vec_data(ptr)\n\
+    declare void @nexa_vec_push_bytes(ptr, i64, ptr)\n\
+    declare void @nexa_vec_pop_bytes(ptr, i64, ptr)\n\
+    declare void @nexa_vec_set_bytes(ptr, i64, i64, ptr, ptr)\n\
+    declare void @nexa_vec_swap(ptr, i64, i64, i64)\n\
+    declare void @nexa_vec_drop_generic(ptr, i64, ptr)\n\
     declare void @nexa_print_str(ptr)\n\
     declare void @nexa_eprint_str(ptr)\n\
     declare ptr @nexa_read_line()\n\
@@ -245,6 +258,25 @@ fn needs_runtime(mir: &Program) -> bool {
     })
 }
 
+fn ty_contains_closure(ty: &Ty) -> bool {
+    match ty {
+        Ty::FnPointer {
+            extern_c: false, ..
+        } => true,
+        Ty::Named { args, .. } => args.iter().any(ty_contains_closure),
+        Ty::Reference { inner, .. }
+        | Ty::Pointer { inner, .. }
+        | Ty::Array { element: inner, .. }
+        | Ty::Range { element: inner, .. }
+        | Ty::TaskHandle(inner) => ty_contains_closure(inner),
+        Ty::Tuple(items) => items.iter().any(ty_contains_closure),
+        Ty::Fn { params, ret, .. } | Ty::FnPointer { params, ret, .. } => {
+            params.iter().any(ty_contains_closure) || ty_contains_closure(ret)
+        }
+        _ => false,
+    }
+}
+
 fn ty_contains_vector(ty: &Ty) -> bool {
     match ty {
         Ty::Named { name, args } => name == "Vector" || args.iter().any(ty_contains_vector),
@@ -264,7 +296,8 @@ fn ty_contains_vector(ty: &Ty) -> bool {
 /// True if dropping a value of this type must free heap memory:
 /// `String`, `Vector`, `Channel`, task handles, and aggregates
 /// (tuple/array/struct/enum/`Option`/`Result`) containing them.
-/// References, raw pointers and function values own nothing.
+/// References, raw pointers and thin function values own nothing;
+/// closures own their captured environment.
 fn ty_needs_drop(ty: &Ty, type_defs: &std::collections::HashMap<String, TypeDef>) -> bool {
     fn inner(
         ty: &Ty,
@@ -272,7 +305,12 @@ fn ty_needs_drop(ty: &Ty, type_defs: &std::collections::HashMap<String, TypeDef>
         visiting: &mut std::collections::HashSet<String>,
     ) -> bool {
         match ty {
-            Ty::Str | Ty::TaskHandle(_) => true,
+            // A closure owns its captured environment.
+            Ty::Str
+            | Ty::TaskHandle(_)
+            | Ty::FnPointer {
+                extern_c: false, ..
+            } => true,
             Ty::Tuple(items) => items.iter().any(|item| inner(item, type_defs, visiting)),
             Ty::Array { element, .. } => inner(element, type_defs, visiting),
             Ty::Named { name, args } => match name.as_str() {
@@ -358,7 +396,8 @@ fn rvalue_needs_runtime(rvalue: &Rvalue) -> bool {
         }
         // Iteration element access is bounds-checked through the
         // runtime panic path.
-        Rvalue::IterElement { .. } => true,
+        // Closure creation allocates its environment.
+        Rvalue::IterElement { .. } | Rvalue::Closure { .. } => true,
     }
 }
 
@@ -371,6 +410,7 @@ fn terminator_needs_runtime(terminator: &Terminator) -> bool {
                 Operand::Function(name, _)
                     if RUNTIME_BUILTINS.contains(&name.as_str())
                         || nexa_semantic::intrinsics::lookup(name).is_some()
+                        || nexa_semantic::intrinsics::generic_vec_op(name).is_some()
                         || (name == "print"
                             && args.first().is_some_and(|arg| {
                                 *arg.ty() == Ty::Char
@@ -600,6 +640,10 @@ enum AbiClass {
     Memory,
 }
 
+/// (callee text, parameter types, return type, crosses the C ABI,
+/// closure environment to prepend as the hidden first argument).
+type ResolvedCallee = (String, Vec<Ty>, Ty, bool, Option<String>);
+
 struct Emitter<'a> {
     mir: &'a Program,
     runtime: bool,
@@ -621,6 +665,12 @@ struct Emitter<'a> {
     /// for moved-from places, so a later drop is a no-op).
     glue: Vec<(String, Ty, bool)>,
     glue_ids: HashMap<String, String>,
+    /// Closure wrapper/trampoline functions to emit: (name, params,
+    /// return, target symbol for a named-function wrapper; `None`
+    /// for a trampoline that loads the code pointer from its
+    /// environment).
+    wrappers: Vec<(String, Vec<Ty>, Ty, Option<String>)>,
+    wrapper_ids: HashMap<String, String>,
 }
 
 impl<'a> Emitter<'a> {
@@ -638,6 +688,8 @@ impl<'a> Emitter<'a> {
             diverged: false,
             glue: Vec::new(),
             glue_ids: HashMap::new(),
+            wrappers: Vec::new(),
+            wrapper_ids: HashMap::new(),
         }
     }
 
@@ -670,6 +722,76 @@ impl<'a> Emitter<'a> {
     fn drop_value_at(&mut self, addr: &str, ty: &Ty, drop: bool) {
         if let Some(glue) = self.glue_name(ty, drop) {
             self.line(format!("  call void @{glue}(ptr {addr})"));
+        }
+    }
+
+    /// Wrapper adapting a named function to the closure calling
+    /// convention `(env, args...)`; the environment is ignored.
+    fn closure_wrapper(&mut self, function: &str, params: &[Ty], ret: &Ty) -> String {
+        let key = format!("wrap:{function}");
+        if let Some(name) = self.wrapper_ids.get(&key) {
+            return name.clone();
+        }
+        let name = format!("nexa_closure_wrap_{}", self.wrappers.len());
+        self.wrapper_ids.insert(key, name.clone());
+        let target = self.fn_symbol(function);
+        self.wrappers
+            .push((name.clone(), params.to_vec(), ret.clone(), Some(target)));
+        name
+    }
+
+    /// Trampoline for a function-item value coerced to a closure: the
+    /// environment slot holds the original code pointer.
+    fn closure_trampoline(&mut self, params: &[Ty], ret: &Ty) -> String {
+        let key = format!("tramp:{params:?}->{ret:?}");
+        if let Some(name) = self.wrapper_ids.get(&key) {
+            return name.clone();
+        }
+        let name = format!("nexa_closure_tramp_{}", self.wrappers.len());
+        self.wrapper_ids.insert(key, name.clone());
+        self.wrappers
+            .push((name.clone(), params.to_vec(), ret.clone(), None));
+        name
+    }
+
+    fn emit_wrappers(&mut self) {
+        for index in 0..self.wrappers.len() {
+            let (name, params, ret, target) = self.wrappers[index].clone();
+            let ret_llvm = self.llvm_ty(&ret);
+            let mut signature = vec!["ptr %env".to_owned()];
+            let mut arg_text = Vec::new();
+            for (i, param) in params.iter().enumerate() {
+                if *param == Ty::Unit {
+                    continue;
+                }
+                let llvm = self.llvm_ty(param);
+                signature.push(format!("{llvm} %arg{i}"));
+                arg_text.push(format!("{llvm} %arg{i}"));
+            }
+            let _ = writeln!(
+                self.out,
+                "define {ret_llvm} @{name}({}) {{",
+                signature.join(", ")
+            );
+            self.out.push_str("entry:\n");
+            let callee = if let Some(symbol) = &target {
+                format!("@{symbol}")
+            } else {
+                self.out.push_str("  %code = load ptr, ptr %env\n");
+                "%code".to_owned()
+            };
+            if ret_llvm == "void" {
+                let _ = writeln!(self.out, "  call void {callee}({})", arg_text.join(", "));
+                self.out.push_str("  ret void\n");
+            } else {
+                let _ = writeln!(
+                    self.out,
+                    "  %result = call {ret_llvm} {callee}({})",
+                    arg_text.join(", ")
+                );
+                let _ = writeln!(self.out, "  ret {ret_llvm} %result");
+            }
+            self.out.push_str("}\n\n");
         }
     }
 
@@ -719,6 +841,7 @@ impl<'a> Emitter<'a> {
             self.emit_glue();
             self.emit_main_wrapper();
         }
+        self.emit_wrappers();
     }
 
     /// Emit every registered drop/nullify glue function. Glue for
@@ -766,15 +889,62 @@ impl<'a> Emitter<'a> {
                 }
                 self.line(format!("  store ptr null, ptr {addr}"));
             }
+            Ty::FnPointer {
+                extern_c: false, ..
+            } => {
+                // Closure: { code, env }; env header holds the capture
+                // tuple's drop function (or null).
+                let env_addr = self.byte_offset(addr, 8);
+                if drop {
+                    let env = self.fresh();
+                    self.line(format!("  {env} = load ptr, ptr {env_addr}"));
+                    let id = self.tmp;
+                    self.tmp += 1;
+                    let has_env = self.fresh();
+                    self.line(format!("  {has_env} = icmp ne ptr {env}, null"));
+                    self.line(format!(
+                        "  br i1 {has_env}, label %closure_drop{id}, label %closure_done{id}"
+                    ));
+                    self.line(format!("closure_drop{id}:"));
+                    // Header (drop fn, reserved) sits before the tuple.
+                    let header = self.fresh();
+                    self.line(format!(
+                        "  {header} = getelementptr inbounds i8, ptr {env}, i64 -16"
+                    ));
+                    let drop_fn = self.fresh();
+                    self.line(format!("  {drop_fn} = load ptr, ptr {header}"));
+                    let has_drop = self.fresh();
+                    self.line(format!("  {has_drop} = icmp ne ptr {drop_fn}, null"));
+                    self.line(format!(
+                        "  br i1 {has_drop}, label %closure_caps{id}, label %closure_free{id}"
+                    ));
+                    self.line(format!("closure_caps{id}:"));
+                    self.line(format!("  call void {drop_fn}(ptr {env})"));
+                    self.line(format!("  br label %closure_free{id}"));
+                    self.line(format!("closure_free{id}:"));
+                    let header = self.fresh();
+                    self.line(format!(
+                        "  {header} = getelementptr inbounds i8, ptr {env}, i64 -16"
+                    ));
+                    self.line(format!("  call void @nexa_free_owned(ptr {header})"));
+                    self.line(format!("  br label %closure_done{id}"));
+                    self.line(format!("closure_done{id}:"));
+                }
+                self.line(format!("  store ptr null, ptr {addr}"));
+                self.line(format!("  store ptr null, ptr {env_addr}"));
+            }
             Ty::Named { name, args } if name == "Vector" => {
                 if drop {
                     let value = self.fresh();
                     self.line(format!("  {value} = load ptr, ptr {addr}"));
-                    let runtime = match args.first() {
-                        Some(Ty::Str) => "nexa_vec_drop_str",
-                        _ => "nexa_vec_drop_i64",
-                    };
-                    self.line(format!("  call void @{runtime}(ptr {value})"));
+                    let elem = args.first().cloned().unwrap_or(Ty::Unknown);
+                    let elem_size = self.elem_storage_size(&elem, Span::new(0, 0));
+                    let glue = self
+                        .glue_name(&elem, true)
+                        .map_or_else(|| "null".to_owned(), |g| format!("@{g}"));
+                    self.line(format!(
+                        "  call void @nexa_vec_drop_generic(ptr {value}, i64 {elem_size}, ptr {glue})"
+                    ));
                 }
                 self.line(format!("  store ptr null, ptr {addr}"));
             }
@@ -1030,6 +1200,7 @@ impl<'a> Emitter<'a> {
             "%g\n",
             "%c\n",
             "%p\n",
+            "<fn>\n",
             "true",
             "false",
             "NX0705: recv on a closed, empty channel",
@@ -1092,7 +1263,7 @@ impl<'a> Emitter<'a> {
                     let _ = writeln!(header, "%struct.{} = type opaque", sanitize(name));
                 } else if generics.is_empty() {
                     let field_tys: Vec<String> =
-                        fields.iter().map(|(_, ty)| self.llvm_ty(ty)).collect();
+                        fields.iter().map(|(_, ty)| self.storage_ty(ty)).collect();
                     let _ = writeln!(
                         header,
                         "%struct.{} = type {{ {} }}",
@@ -1111,6 +1282,17 @@ impl<'a> Emitter<'a> {
         // Extern declarations with exact link symbols and C ABI coercion
         // for repr(C) structs (see `abi_class`).
         for extern_fn in &self.mir.extern_functions {
+            if ty_contains_closure(&extern_fn.ret)
+                || extern_fn
+                    .params
+                    .iter()
+                    .any(|(_, ty)| ty_contains_closure(ty))
+            {
+                self.unsupported(
+                    "closure type in an extern \"C\" signature (closures carry an environment and cannot cross the C ABI; use extern \"C\" fn pointers)",
+                    extern_fn.span,
+                );
+            }
             if cfg!(windows)
                 && (self.abi_class(&extern_fn.ret) != AbiClass::Direct
                     || extern_fn
@@ -1196,9 +1378,13 @@ impl<'a> Emitter<'a> {
             | Ty::Str
             | Ty::Reference { .. }
             | Ty::Pointer { .. }
-            | Ty::FnPointer { .. }
+            | Ty::FnPointer { extern_c: true, .. }
             | Ty::Fn { .. }
             | Ty::TaskHandle(_) => (8, 8),
+            // Closure fat value: { code, env }.
+            Ty::FnPointer {
+                extern_c: false, ..
+            } => (16, 8),
             Ty::Named { name, .. } if name == "Channel" || name == "Vector" => (8, 8),
             Ty::Named { .. } if self.enum_variants(ty).is_some() => {
                 let key = format!("{ty:?}");
@@ -1481,7 +1667,7 @@ impl<'a> Emitter<'a> {
 
     /// Store a value into a fresh stack slot; returns the slot pointer.
     fn spill(&mut self, ty: &Ty, value: &str) -> String {
-        let llvm = self.llvm_ty(ty);
+        let llvm = self.storage_ty(ty);
         let align = self.layout(ty).map_or(8, |(_, a)| a);
         let slot = self.fresh();
         self.line(format!("  {slot} = alloca {llvm}, align {align}"));
@@ -1518,24 +1704,18 @@ impl<'a> Emitter<'a> {
             Ty::Str
             | Ty::Reference { .. }
             | Ty::Pointer { .. }
-            | Ty::FnPointer { .. }
+            | Ty::FnPointer { extern_c: true, .. }
             | Ty::Fn { .. }
             | Ty::TaskHandle(_) => "ptr".to_owned(),
+            Ty::FnPointer {
+                extern_c: false, ..
+            } => "{ ptr, ptr }".to_owned(),
             Ty::Named { name, args } => {
                 if name == "Channel" {
                     "ptr".to_owned()
                 } else if name == "Vector" {
-                    match args.first() {
-                        Some(Ty::Int(int)) if *int == nexa_semantic::IntTy::I64 => "ptr".to_owned(),
-                        Some(Ty::Str) => "ptr".to_owned(),
-                        _ => {
-                            self.unsupported(
-                                &format!("type {ty} (only Vector<i64> and Vector<String> are supported natively)"),
-                                Span::new(0, 0),
-                            );
-                            "ptr".to_owned()
-                        }
-                    }
+                    let _ = args;
+                    "ptr".to_owned()
                 } else if self.enum_variants(ty).is_some() {
                     if self.layout(ty).is_none() {
                         self.unsupported(
@@ -1560,14 +1740,14 @@ impl<'a> Emitter<'a> {
                 }
             }
             Ty::Tuple(items) => {
-                let inner: Vec<String> = items.iter().map(|t| self.llvm_ty(t)).collect();
+                let inner: Vec<String> = items.iter().map(|t| self.storage_ty(t)).collect();
                 format!("{{ {} }}", inner.join(", "))
             }
             Ty::Array { element, len } => {
-                format!("[{} x {}]", len.unwrap_or(0), self.llvm_ty(element))
+                format!("[{} x {}]", len.unwrap_or(0), self.storage_ty(element))
             }
             Ty::Range { element: inner, .. } => {
-                let inner = self.llvm_ty(inner);
+                let inner = self.storage_ty(inner);
                 format!("{{ {inner}, {inner} }}")
             }
             Ty::Unknown => "i64".to_owned(),
@@ -1580,6 +1760,21 @@ impl<'a> Emitter<'a> {
             "i8".to_owned()
         } else {
             self.llvm_ty(ty)
+        }
+    }
+
+    /// Byte size of a `Vector<T>` element slot (at least 1, so
+    /// `Vector<Unit>` still has distinct slots). Infinite-size
+    /// element types are `NX0501`, never a guessed size.
+    fn elem_storage_size(&mut self, elem: &Ty, span: Span) -> usize {
+        if let Some((size, _)) = self.layout(elem) {
+            size.max(1)
+        } else {
+            self.unsupported(
+                &format!("Vector element type {elem} with no finite layout"),
+                span,
+            );
+            8
         }
     }
 
@@ -1608,6 +1803,7 @@ impl<'a> Emitter<'a> {
             .params
             .iter()
             .enumerate()
+            .filter(|(_, local)| *body.local_ty(**local) != Ty::Unit)
             .map(|(i, local)| format!("{} %arg{i}", self.llvm_ty(body.local_ty(*local))))
             .collect();
         let symbol = self.fn_symbol(&body.name);
@@ -1668,6 +1864,15 @@ impl<'a> Emitter<'a> {
 
     fn store_place(&mut self, place: &Place, value: &str) {
         if place.ty == Ty::Unit {
+            // Nothing to store, but an indexed place must still be
+            // bounds-checked like the VM does.
+            if place
+                .projections
+                .iter()
+                .any(|projection| matches!(projection, Projection::Index(_)))
+            {
+                self.place_addr(place);
+            }
             return;
         }
         // Compiler temps are reused across loop iterations: drop a
@@ -1784,7 +1989,7 @@ impl<'a> Emitter<'a> {
                             let data = self.fresh();
                             self.line(format!("  {data} = call ptr @nexa_vec_data(ptr {vector})"));
                             let element = args.first().cloned().unwrap_or(Ty::Unknown);
-                            let elem_ty = self.llvm_ty(&element);
+                            let elem_ty = self.storage_ty(&element);
                             let gep = self.fresh();
                             self.line(format!(
                                 "  {gep} = getelementptr inbounds {elem_ty}, ptr {data}, i64 {index64}"
@@ -1848,6 +2053,85 @@ impl<'a> Emitter<'a> {
             },
             index.clone(),
         ))
+    }
+
+    /// Evaluate an operand, coercing a plain function item to a
+    /// closure value when the destination type is a closure type.
+    fn operand_as(&mut self, operand: &Operand, expected: Option<&Ty>) -> String {
+        let value = self.operand(operand);
+        let Ty::Fn { params, ret, .. } = operand.ty() else {
+            return value;
+        };
+        let (params, ret) = (params.clone(), (**ret).clone());
+        if !matches!(
+            expected,
+            Some(Ty::FnPointer {
+                extern_c: false,
+                ..
+            })
+        ) {
+            return value;
+        }
+        let (code, env) = if let Operand::Function(name, _) = operand {
+            let wrapper = self.closure_wrapper(name, &params, &ret);
+            (format!("@{wrapper}"), "null".to_owned())
+        } else {
+            let trampoline = self.closure_trampoline(&params, &ret);
+            let env = self.fresh();
+            self.line(format!("  {env} = call ptr @nexa_alloc(i64 24)"));
+            self.line(format!("  store ptr null, ptr {env}"));
+            let reserved = self.byte_offset(&env, 8);
+            self.line(format!("  store ptr null, ptr {reserved}"));
+            let slot = self.byte_offset(&env, 16);
+            self.line(format!("  store ptr {value}, ptr {slot}"));
+            (format!("@{trampoline}"), slot)
+        };
+        let partial = self.fresh();
+        self.line(format!(
+            "  {partial} = insertvalue {{ ptr, ptr }} undef, ptr {code}, 0"
+        ));
+        let closure = self.fresh();
+        self.line(format!(
+            "  {closure} = insertvalue {{ ptr, ptr }} {partial}, ptr {env}, 1"
+        ));
+        closure
+    }
+
+    fn aggregate_field_tys(
+        &self,
+        kind: &AggregateKind,
+        expected: &Ty,
+        count: usize,
+    ) -> Vec<Option<Ty>> {
+        let tys: Vec<Ty> = match kind {
+            AggregateKind::Struct { name } => match self.mir.type_defs.get(name) {
+                Some(TypeDef::Struct { fields, .. }) => {
+                    fields.iter().map(|(_, ty)| ty.clone()).collect()
+                }
+                _ => Vec::new(),
+            },
+            AggregateKind::Variant { index, .. } => self
+                .enum_variants(expected)
+                .and_then(|variants| variants.get(*index).cloned())
+                .unwrap_or_default(),
+            AggregateKind::Tuple => match expected {
+                Ty::Tuple(items) => items.clone(),
+                _ => Vec::new(),
+            },
+            AggregateKind::Array => {
+                let element = match expected {
+                    Ty::Array { element, .. } => Some((**element).clone()),
+                    Ty::Named { name, args } if name == "Vector" => args.first().cloned(),
+                    _ => None,
+                };
+                return vec![element; count];
+            }
+            AggregateKind::Range { .. } => match expected {
+                Ty::Range { element, .. } => vec![(**element).clone(); count],
+                _ => Vec::new(),
+            },
+        };
+        (0..count).map(|i| tys.get(i).cloned()).collect()
     }
 
     fn operand(&mut self, operand: &Operand) -> String {
@@ -1985,52 +2269,52 @@ impl<'a> Emitter<'a> {
     #[allow(clippy::too_many_lines)]
     fn rvalue(&mut self, rvalue: &Rvalue, expected: &Ty, span: Span) -> String {
         match rvalue {
-            Rvalue::Use(operand) => self.operand(operand),
+            Rvalue::Use(operand) => self.operand_as(operand, Some(expected)),
             Rvalue::Binary(op, lhs, rhs) => self.binary(*op, lhs, rhs, span),
             Rvalue::Unary(op, operand) => self.unary(*op, operand, span),
             Rvalue::Borrow { place, .. } => self.place_addr(place),
             Rvalue::Aggregate(kind, fields) => {
                 if let AggregateKind::Variant { index, .. } = kind {
-                    let values: Vec<(Ty, String)> = fields
-                        .iter()
-                        .map(|field| (field.ty().clone(), self.operand(field)))
-                        .collect();
+                    let field_tys = self.aggregate_field_tys(kind, expected, fields.len());
+                    let mut values: Vec<(Ty, String)> = Vec::new();
+                    for (field, field_ty) in fields.iter().zip(field_tys.iter()) {
+                        let value = self.operand_as(field, field_ty.as_ref());
+                        values.push((
+                            field_ty.clone().unwrap_or_else(|| field.ty().clone()),
+                            value,
+                        ));
+                    }
                     return self.build_enum(expected, &index.to_string(), *index, &values);
                 }
                 if matches!(kind, AggregateKind::Array)
                     && matches!(expected, Ty::Named { name, .. } if name == "Vector")
                 {
-                    // Vector literal: build a runtime vector.
+                    // Vector literal: build a runtime vector of
+                    // opaque element blocks.
+                    let element = match expected {
+                        Ty::Named { args, .. } => args.first().cloned().unwrap_or(Ty::Unknown),
+                        _ => Ty::Unknown,
+                    };
+                    let elem_size = self.elem_storage_size(&element, span);
                     let vector = self.fresh();
                     self.line(format!("  {vector} = call ptr @nexa_vec_new()"));
                     for field in fields {
-                        let value = self.operand(field);
-                        match field.ty() {
-                            Ty::Int(int) if *int == nexa_semantic::IntTy::I64 => {
-                                self.line(format!(
-                                    "  call void @nexa_vec_push_i64(ptr {vector}, i64 {value})"
-                                ));
-                            }
-                            Ty::Str => {
-                                self.line(format!(
-                                    "  call void @nexa_vec_push_str(ptr {vector}, ptr {value})"
-                                ));
-                            }
-                            other => {
-                                self.unsupported(&format!("Vector literal of {other}"), span);
-                            }
-                        }
+                        let value = self.operand_as(field, Some(&element));
+                        let slot = self.spill(&element, &value);
+                        self.line(format!(
+                            "  call void @nexa_vec_push_bytes(ptr {vector}, i64 {elem_size}, ptr {slot})"
+                        ));
                     }
                     return vector;
                 }
                 let agg_ty = self.llvm_ty(expected);
+                let field_tys = self.aggregate_field_tys(kind, expected, fields.len());
                 let mut current = "undef".to_owned();
                 for (index, field) in fields.iter().enumerate() {
-                    let value = self.operand(field);
-                    let field_ty = self.llvm_ty(field.ty());
-                    if field_ty == "void" {
-                        continue;
-                    }
+                    let expected_field = field_tys.get(index).cloned().flatten();
+                    let value = self.operand_as(field, expected_field.as_ref());
+                    let field_ty =
+                        self.storage_ty(expected_field.as_ref().unwrap_or_else(|| field.ty()));
                     let next = self.fresh();
                     self.line(format!(
                         "  {next} = insertvalue {agg_ty} {current}, {field_ty} {value}, {index}"
@@ -2041,6 +2325,60 @@ impl<'a> Emitter<'a> {
                     "zeroinitializer".clone_into(&mut current);
                 }
                 current
+            }
+            Rvalue::Closure { function, captures } => {
+                let capture_tys: Vec<Ty> = captures
+                    .iter()
+                    .map(|capture| capture.ty().clone())
+                    .collect();
+                let mut values = Vec::new();
+                for capture in captures {
+                    values.push(self.operand(capture));
+                }
+                let env = if captures.is_empty() {
+                    "null".to_owned()
+                } else {
+                    // Header (drop fn, reserved) + capture tuple.
+                    let tuple_ty = Ty::Tuple(capture_tys.clone());
+                    let tuple_size = self.layout(&tuple_ty).map_or(0, |(size, _)| size);
+                    let slack = 16 * (captures.len() + 1);
+                    let env = self.fresh();
+                    self.line(format!(
+                        "  {env} = call ptr @nexa_alloc(i64 {})",
+                        16 + tuple_size + slack
+                    ));
+                    let glue = self
+                        .glue_name(&tuple_ty, true)
+                        .map_or_else(|| "null".to_owned(), |g| format!("@{g}"));
+                    self.line(format!("  store ptr {glue}, ptr {env}"));
+                    let reserved = self.byte_offset(&env, 8);
+                    self.line(format!("  store ptr null, ptr {reserved}"));
+                    let data = self.byte_offset(&env, 16);
+                    let agg_ty = self.llvm_ty(&tuple_ty);
+                    for (index, (capture_ty, value)) in
+                        capture_tys.iter().zip(values.iter()).enumerate()
+                    {
+                        let field = self.fresh();
+                        self.line(format!(
+                            "  {field} = getelementptr inbounds {agg_ty}, ptr {data}, i64 0, i32 {index}"
+                        ));
+                        let field_llvm = self.storage_ty(capture_ty);
+                        self.line(format!(
+                            "  store {field_llvm} {value}, ptr {field}, align 1"
+                        ));
+                    }
+                    data
+                };
+                let code = format!("@{}", self.fn_symbol(function));
+                let partial = self.fresh();
+                self.line(format!(
+                    "  {partial} = insertvalue {{ ptr, ptr }} undef, ptr {code}, 0"
+                ));
+                let closure = self.fresh();
+                self.line(format!(
+                    "  {closure} = insertvalue {{ ptr, ptr }} {partial}, ptr {env}, 1"
+                ));
+                closure
             }
             Rvalue::Cast { operand, to } => self.cast(operand, to, span),
             Rvalue::Len(place) => match &place.ty {
@@ -2093,6 +2431,22 @@ impl<'a> Emitter<'a> {
 
     fn cast(&mut self, operand: &Operand, to: &Ty, span: Span) -> String {
         let from = operand.ty().clone();
+        if matches!(
+            from,
+            Ty::FnPointer {
+                extern_c: false,
+                ..
+            }
+        ) || matches!(
+            to,
+            Ty::FnPointer {
+                extern_c: false,
+                ..
+            }
+        ) {
+            self.unsupported(&format!("cast from {from} to {to}"), span);
+            return "zeroinitializer".to_owned();
+        }
         let value = self.operand(operand);
         if from == *to {
             return value;
@@ -2235,6 +2589,22 @@ impl<'a> Emitter<'a> {
         }
         if lhs_ty == Ty::Unit && matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
             return if op == BinaryOp::Eq { "1" } else { "0" }.to_owned();
+        }
+        if matches!(
+            lhs_ty,
+            Ty::FnPointer {
+                extern_c: false,
+                ..
+            }
+        ) || matches!(
+            rhs_ty,
+            Ty::FnPointer {
+                extern_c: false,
+                ..
+            }
+        ) {
+            self.unsupported("comparison of closure values", span);
+            return "0".to_owned();
         }
         if matches!(
             lhs_ty,
@@ -2731,9 +3101,15 @@ impl<'a> Emitter<'a> {
             "  {args_ptr} = call ptr @nexa_alloc(i64 {})",
             total.max(8)
         ));
+        let param_tys: Vec<Ty> = callee
+            .params
+            .iter()
+            .map(|param| callee.local_ty(*param).clone())
+            .collect();
         for (index, arg) in args.iter().enumerate() {
-            let value = self.operand(arg);
-            let ty = self.llvm_ty(arg.ty());
+            let param_ty = param_tys.get(index);
+            let value = self.operand_as(arg, param_ty);
+            let ty = self.llvm_ty(param_ty.unwrap_or_else(|| arg.ty()));
             if ty == "void" {
                 continue;
             }
@@ -2826,13 +3202,22 @@ impl<'a> Emitter<'a> {
             "channel_send" => {
                 if let (Some(receiver), Some(value_arg)) = (args.first(), args.get(1)) {
                     let channel = self.receiver_ptr(receiver);
-                    let value = self.operand(value_arg);
-                    let slot = self.spill(value_arg.ty(), &value);
+                    let element = match receiver.ty() {
+                        Ty::Reference { inner, .. } => match &**inner {
+                            Ty::Named { args, .. } => args.first().cloned(),
+                            _ => None,
+                        },
+                        Ty::Named { args, .. } => args.first().cloned(),
+                        _ => None,
+                    };
+                    let value = self.operand_as(value_arg, element.as_ref());
+                    let value_ty = element.clone().unwrap_or_else(|| value_arg.ty().clone());
+                    let slot = self.spill(&value_ty, &value);
                     let sent = self.fresh();
                     self.line(format!(
                         "  {sent} = call i32 @nexa_channel_send(ptr {channel}, ptr {slot})"
                     ));
-                    if self.needs_drop(value_arg.ty()) {
+                    if self.needs_drop(&value_ty) {
                         // Closed channel: the value was not queued, so
                         // ownership stays here and it is dropped.
                         let cmp = self.fresh();
@@ -2843,7 +3228,6 @@ impl<'a> Emitter<'a> {
                             "  br i1 {cmp}, label %send_drop{id}, label %send_done{id}"
                         ));
                         self.line(format!("send_drop{id}:"));
-                        let value_ty = value_arg.ty().clone();
                         self.drop_value_at(&slot, &value_ty, true);
                         self.line(format!("  br label %send_done{id}"));
                         self.line(format!("send_done{id}:"));
@@ -2889,12 +3273,8 @@ impl<'a> Emitter<'a> {
     }
 
     /// Resolve a call target to (callee text, parameter types, return
-    /// type, crosses the C ABI).
-    fn resolve_callee(
-        &mut self,
-        func: &Operand,
-        span: Span,
-    ) -> Option<(String, Vec<Ty>, Ty, bool)> {
+    /// type, crosses the C ABI, closure environment to prepend).
+    fn resolve_callee(&mut self, func: &Operand, span: Span) -> Option<ResolvedCallee> {
         let resolved = match func {
             Operand::Function(name, _) => {
                 let symbol = self.fn_symbol(name);
@@ -2905,6 +3285,7 @@ impl<'a> Emitter<'a> {
                         extern_fn.params.iter().map(|(_, t)| t.clone()).collect(),
                         extern_fn.ret.clone(),
                         true,
+                        None,
                     )
                 } else if let Some(callee_body) =
                     self.mir.functions.iter().find(|b| b.name == *name)
@@ -2918,6 +3299,7 @@ impl<'a> Emitter<'a> {
                             .collect(),
                         callee_body.ret_ty.clone(),
                         false,
+                        None,
                     )
                 } else {
                     self.unsupported(&format!("call to unresolved function `{name}`"), span);
@@ -2928,11 +3310,24 @@ impl<'a> Emitter<'a> {
                 let value = self.operand(other);
                 match other.ty() {
                     Ty::FnPointer {
+                        extern_c: false,
+                        params,
+                        ret,
+                    } => {
+                        let code = self.fresh();
+                        self.line(format!("  {code} = extractvalue {{ ptr, ptr }} {value}, 0"));
+                        let env = self.fresh();
+                        self.line(format!("  {env} = extractvalue {{ ptr, ptr }} {value}, 1"));
+                        (code, params.clone(), (**ret).clone(), false, Some(env))
+                    }
+                    Ty::FnPointer {
                         extern_c,
                         params,
                         ret,
-                    } => (value, params.clone(), (**ret).clone(), *extern_c),
-                    Ty::Fn { params, ret, .. } => (value, params.clone(), (**ret).clone(), false),
+                    } => (value, params.clone(), (**ret).clone(), *extern_c, None),
+                    Ty::Fn { params, ret, .. } => {
+                        (value, params.clone(), (**ret).clone(), false, None)
+                    }
                     ty => {
                         self.unsupported(&format!("indirect call through {ty}"), span);
                         return None;
@@ -2951,8 +3346,12 @@ impl<'a> Emitter<'a> {
         sig_params: &[Ty],
         sig_ret: &Ty,
         c_abi: bool,
+        closure_env: Option<&str>,
     ) -> (Vec<String>, Option<String>) {
         let mut arg_text = Vec::new();
+        if let Some(env) = closure_env {
+            arg_text.push(format!("ptr {env}"));
+        }
         // C ABI: a large struct return uses a hidden sret pointer.
         let sret_slot = if c_abi && self.abi_class(sig_ret) == AbiClass::Memory {
             let llvm = self.llvm_ty(sig_ret);
@@ -2965,8 +3364,11 @@ impl<'a> Emitter<'a> {
             None
         };
         for (index, arg) in args.iter().enumerate() {
-            let value = self.operand(arg);
             let param_ty = sig_params.get(index).unwrap_or_else(|| arg.ty()).clone();
+            let value = self.operand_as(arg, Some(&param_ty));
+            if param_ty == Ty::Unit {
+                continue;
+            }
             if c_abi {
                 match self.abi_class(&param_ty) {
                     AbiClass::Coerced(parts) => {
@@ -2993,6 +3395,7 @@ impl<'a> Emitter<'a> {
         (arg_text, sret_slot)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn call(&mut self, func: &Operand, args: &[Operand], destination: &Place, span: Span) {
         // Builtins.
         if let Operand::Function(name, _) = func {
@@ -3005,6 +3408,10 @@ impl<'a> Emitter<'a> {
                 }
                 name if RUNTIME_BUILTINS.contains(&name) => {
                     self.runtime_builtin(name, args, destination, span);
+                    return;
+                }
+                name if nexa_semantic::intrinsics::generic_vec_op(name).is_some() => {
+                    self.generic_vec_call(name, args, destination, span);
                     return;
                 }
                 name if nexa_semantic::intrinsics::lookup(name).is_some() => {
@@ -3025,10 +3432,13 @@ impl<'a> Emitter<'a> {
                 _ => {}
             }
         }
-        let Some((callee, sig_params, sig_ret, c_abi)) = self.resolve_callee(func, span) else {
+        let Some((callee, sig_params, sig_ret, c_abi, closure_env)) =
+            self.resolve_callee(func, span)
+        else {
             return;
         };
-        let (arg_text, sret_slot) = self.call_args(args, &sig_params, &sig_ret, c_abi);
+        let (arg_text, sret_slot) =
+            self.call_args(args, &sig_params, &sig_ret, c_abi, closure_env.as_deref());
         if let Some(slot) = sret_slot {
             self.line(format!("  call void {callee}({})", arg_text.join(", ")));
             let llvm = self.llvm_ty(&sig_ret);
@@ -3091,6 +3501,82 @@ impl<'a> Emitter<'a> {
                 arg_text.join(", ")
             ));
             self.store_place(destination, &result);
+        }
+    }
+
+    /// Generic `Vector<T>` intrinsic (`__nexa_vec_len` etc.): the
+    /// element type comes from the borrowed vector argument.
+    fn generic_vec_call(&mut self, name: &str, args: &[Operand], destination: &Place, span: Span) {
+        use nexa_semantic::intrinsics::GenericVecOp;
+        let Some(op) = nexa_semantic::intrinsics::generic_vec_op(name) else {
+            self.unsupported(&format!("intrinsic `{name}`"), span);
+            return;
+        };
+        let element = match args.first().map(Operand::ty) {
+            Some(Ty::Reference { inner, .. }) => match &**inner {
+                Ty::Named { args, .. } => args.first().cloned().unwrap_or(Ty::Unknown),
+                _ => Ty::Unknown,
+            },
+            _ => Ty::Unknown,
+        };
+        let elem_size = self.elem_storage_size(&element, span);
+        let Some(vector_arg) = args.first() else {
+            self.unsupported(&format!("intrinsic `{name}` without arguments"), span);
+            return;
+        };
+        let vector = self.intrinsic_ptr_arg(vector_arg);
+        match op {
+            GenericVecOp::Len => {
+                let out = self.fresh();
+                self.line(format!("  {out} = call i64 @nexa_vec_len(ptr {vector})"));
+                self.store_place(destination, &out);
+            }
+            GenericVecOp::Push => {
+                if let Some(value_arg) = args.get(1) {
+                    let value = self.operand_as(value_arg, Some(&element));
+                    let slot = self.spill(&element, &value);
+                    self.line(format!(
+                        "  call void @nexa_vec_push_bytes(ptr {vector}, i64 {elem_size}, ptr {slot})"
+                    ));
+                }
+            }
+            GenericVecOp::Pop => {
+                let slot = self.fresh();
+                let storage = self.storage_ty(&element);
+                let align = self.layout(&element).map_or(8, |(_, a)| a);
+                self.line(format!("  {slot} = alloca {storage}, align {align}"));
+                self.line(format!(
+                    "  call void @nexa_vec_pop_bytes(ptr {vector}, i64 {elem_size}, ptr {slot})"
+                ));
+                if destination.ty != Ty::Unit {
+                    let llvm = self.llvm_ty(&destination.ty);
+                    let loaded = self.fresh();
+                    self.line(format!("  {loaded} = load {llvm}, ptr {slot}, align 1"));
+                    self.store_place(destination, &loaded);
+                }
+            }
+            GenericVecOp::Set => {
+                if let (Some(index_arg), Some(value_arg)) = (args.get(1), args.get(2)) {
+                    let index = self.intrinsic_i64_arg(index_arg);
+                    let value = self.operand_as(value_arg, Some(&element));
+                    let slot = self.spill(&element, &value);
+                    let glue = self
+                        .glue_name(&element, true)
+                        .map_or_else(|| "null".to_owned(), |g| format!("@{g}"));
+                    self.line(format!(
+                        "  call void @nexa_vec_set_bytes(ptr {vector}, i64 {elem_size}, i64 {index}, ptr {slot}, ptr {glue})"
+                    ));
+                }
+            }
+            GenericVecOp::Swap => {
+                if let (Some(i_arg), Some(j_arg)) = (args.get(1), args.get(2)) {
+                    let i = self.intrinsic_i64_arg(i_arg);
+                    let j = self.intrinsic_i64_arg(j_arg);
+                    self.line(format!(
+                        "  call void @nexa_vec_swap(ptr {vector}, i64 {elem_size}, i64 {i}, i64 {j})"
+                    ));
+                }
+            }
         }
     }
 
@@ -3615,13 +4101,27 @@ impl<'a> Emitter<'a> {
     fn print(&mut self, arg: &Operand, span: Span) {
         let ty = arg.ty().clone();
         let value = self.operand(arg);
-        match &ty {
+        let consume = matches!(arg, Operand::Move(_));
+        self.print_typed(&value, &ty, consume, span);
+    }
+
+    fn print_typed(&mut self, value: &str, ty: &Ty, consume: bool, span: Span) {
+        match ty {
+            Ty::Reference { inner, .. } => {
+                // The VM prints the pointee; the reference itself is
+                // borrowed, so nothing is consumed.
+                let inner_ty = (**inner).clone();
+                let llvm = self.llvm_ty(&inner_ty);
+                let loaded = self.fresh();
+                self.line(format!("  {loaded} = load {llvm}, ptr {value}, align 1"));
+                self.print_typed(&loaded, &inner_ty, false, span);
+            }
             Ty::Str | Ty::Pointer { .. } if matches!(&ty, Ty::Str) => {
                 let fmt = self.string_global("%s\n");
                 self.line(format!(
                     "  call i32 (ptr, ...) @printf(ptr {fmt}, ptr {value})"
                 ));
-                if matches!(arg, Operand::Move(_)) {
+                if consume {
                     // print consumes its argument.
                     self.line(format!("  call void @nexa_free_owned(ptr {value})"));
                 }
@@ -3630,10 +4130,10 @@ impl<'a> Emitter<'a> {
                 let (fmt, promoted) = if int.bits() >= 64 {
                     (
                         if int.is_signed() { "%lld\n" } else { "%llu\n" },
-                        value.clone(),
+                        value.to_owned(),
                     )
                 } else {
-                    let promoted = self.cast_int(&value, &ty, 32);
+                    let promoted = self.cast_int(value, ty, 32);
                     (if int.is_signed() { "%d\n" } else { "%u\n" }, promoted)
                 };
                 let fmt = self.string_global(fmt);
@@ -3648,7 +4148,7 @@ impl<'a> Emitter<'a> {
                     self.line(format!("  {out} = fpext float {value} to double"));
                     out
                 } else {
-                    value.clone()
+                    value.to_owned()
                 };
                 let fmt = self.string_global("%g\n");
                 self.line(format!(
@@ -3680,7 +4180,17 @@ impl<'a> Emitter<'a> {
                 ));
                 self.line(format!("  call void @nexa_free_owned(ptr {text})"));
             }
-            Ty::Pointer { .. } | Ty::Reference { .. } | Ty::FnPointer { .. } => {
+            Ty::Fn { .. } | Ty::FnPointer { .. } => {
+                // Matches the VM's `<fn>`; print consumes its argument,
+                // so a moved closure's environment is freed.
+                let fmt = self.string_global("<fn>\n");
+                self.line(format!("  call i32 (ptr, ...) @printf(ptr {fmt})"));
+                if consume && self.needs_drop(ty) {
+                    let slot = self.spill(ty, value);
+                    self.drop_value_at(&slot, ty, true);
+                }
+            }
+            Ty::Pointer { .. } => {
                 let fmt = self.string_global("%p\n");
                 self.line(format!(
                     "  call i32 (ptr, ...) @printf(ptr {fmt}, ptr {value})"
@@ -3798,6 +4308,11 @@ fn collect_strings_rvalue(rvalue: &Rvalue, out: &mut Vec<String>) {
             }
         }
         Rvalue::IterElement { index, .. } => collect_strings_operand(index, out),
+        Rvalue::Closure { captures, .. } => {
+            for capture in captures {
+                collect_strings_operand(capture, out);
+            }
+        }
         Rvalue::Borrow { .. } | Rvalue::Len(_) | Rvalue::Discriminant(_) => {}
     }
 }

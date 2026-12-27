@@ -1,0 +1,30 @@
+module main;
+
+// Standard library datetime: UTC conversion, ISO 8601 and
+// strftime-style formatting. Everything is UTC.
+
+use std::datetime;
+
+fn main() -> i32 {
+    let epoch = datetime::from_unix_ms(0);
+    print(datetime::format_iso8601(&epoch));
+    print(epoch.weekday);
+
+    let moment = datetime::from_unix_ms(1700000000000);
+    print(datetime::format_iso8601(&moment));
+    print(datetime::format(&moment, &"%Y/%m/%d %H:%M:%S"));
+    print(datetime::to_unix_ms(&moment));
+
+    match datetime::parse_iso8601(&"2000-02-29T12:00:00.500Z") {
+        Some(value) => print(datetime::format_iso8601(&value)),
+        None => print("parse failed"),
+    }
+    // 2023 was not a leap year.
+    match datetime::parse_iso8601(&"2023-02-29") {
+        Some(_) => print("unexpectedly valid"),
+        None => print("invalid date rejected"),
+    }
+    print(datetime::is_leap_year(2024));
+    print(datetime::days_in_month(2024, 2));
+    return 0;
+}

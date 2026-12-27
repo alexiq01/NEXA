@@ -1,0 +1,24 @@
+module main;
+
+// Standard library base64/hex (RFC 4648). The printed encodings
+// are the RFC 4648 section 10 test vectors.
+
+use std::base64;
+use std::core;
+
+fn main() -> i32 {
+    print(base64::encode(&"f"));
+    print(base64::encode(&"fo"));
+    print(base64::encode(&"foo"));
+    print(base64::encode(&"foob"));
+    print(base64::encode(&"fooba"));
+    print(base64::encode(&"foobar"));
+    print(core::unwrap_or_str(base64::decode(&"Zm9vYmFy"), "?"));
+    let invalid = base64::decode(&"Zm9vYmF");
+    print(core::is_none_str(&invalid));
+    print(base64::hex_encode(&"NEXA"));
+    print(core::unwrap_or_str(base64::hex_decode(&"4e455841"), "?"));
+    // Non-ASCII text round-trips through UTF-8.
+    print(core::unwrap_or_str(base64::decode(&base64::encode(&"héllo")), "?"));
+    return 0;
+}

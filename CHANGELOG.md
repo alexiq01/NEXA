@@ -6,6 +6,34 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+### Added
+
+- Closures/lambdas with captures: `|x| expr`, `|x: i64| { ... }`,
+  `|| 42`, type `fn(A) -> B`, on VM and native. Captures are by
+  value at creation (Copy copied, non-Copy moved, `NX0301` on later
+  use; moving out of the environment is `NX0303`). Closures are
+  values: pass, store (struct/enum/vector/channel), return; named
+  functions coerce. Higher-order stdlib `map`/`fold`/`for_each`/
+  `any`/`all` (borrowed) and `map_owned`/`filter_owned`/
+  `fold_owned`, plus concrete `*_i64`/`*_str` variants.
+- Generic `Vector<T>` for every finite-layout element type on both
+  targets, generic `collections` API, and builtin bounds
+  `T: Ord` / `T: Eq` (`NX0229` when unsatisfied) enabling generic
+  `core::min`/`max`/`clamp` and `sort`/`contains`.
+- `nexac lsp`: hand-written stdio JSON-RPC language server
+  (diagnostics, hover, completion, go-to-definition, document
+  symbols), plus a dependency-free VS Code extension in
+  `editors/vscode/`.
+- `std::crypto` (pure-NEXA SHA-256/HMAC-SHA-256, FIPS/RFC 4231
+  vectors), `std::base64` (RFC 4648 + hex), `std::datetime`
+  (UTC civil date/time, ISO-8601 parse/format).
+- NEXA Studio 0.4.0: terminal commands, find/replace, minimap/wrap
+  toggles, Arabic first-visit language choice, new examples
+  (closures/json/pipeline), honest multi-file import notice
+  (single-file WASM engine).
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

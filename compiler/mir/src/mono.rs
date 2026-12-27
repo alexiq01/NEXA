@@ -255,8 +255,15 @@ impl Mono {
         let mut renames: Vec<(usize, Rename)> = Vec::new();
         for (index, block) in body.blocks.iter().enumerate() {
             for stmt in &block.statements {
-                if let StatementKind::Assign { rvalue, .. } = &stmt.kind {
-                    collect_operand_renames_rvalue(rvalue, self, stmt.span, &mut renames, index);
+                if let StatementKind::Assign { place, rvalue } = &stmt.kind {
+                    collect_operand_renames_rvalue(
+                        rvalue,
+                        &place.ty,
+                        self,
+                        stmt.span,
+                        &mut renames,
+                        index,
+                    );
                 }
                 if let StatementKind::Drop(place) = &stmt.kind {
                     collect_operand_renames_place(place, self, stmt.span, &mut renames, index);
@@ -473,6 +480,11 @@ impl Mono {
             Rvalue::IterElement { collection, index } => {
                 self.rewrite_place(collection);
                 self.rewrite_operand(index);
+            }
+            Rvalue::Closure { captures, .. } => {
+                for capture in captures {
+                    self.rewrite_operand(capture);
+                }
             }
         }
     }
@@ -737,6 +749,7 @@ fn collect_operand_renames_place(
 
 fn collect_operand_renames_rvalue(
     rvalue: &Rvalue,
+    expected: &Ty,
     mono: &mut Mono,
     span: Span,
     renames: &mut Vec<(usize, Rename)>,
@@ -761,6 +774,44 @@ fn collect_operand_renames_rvalue(
         Rvalue::IterElement { collection, index } => {
             collect_operand_renames_place(collection, mono, span, renames, block_index);
             collect_operand_renames_operand(index, mono, span, renames, block_index);
+        }
+        Rvalue::Closure { function, captures } => {
+            for capture in captures {
+                collect_operand_renames_operand(capture, mono, span, renames, block_index);
+            }
+            if mono.is_generic_fn(function) {
+                // Infer the lifted closure's type arguments from the
+                // capture operand types and the closure type at the
+                // creation site.
+                let callee = mono.generic_fns.get(function).expect("generic closure");
+                let mut pairs: Vec<(Ty, Ty)> = Vec::new();
+                if let Some(env_param) = callee.params.first() {
+                    pairs.push((
+                        callee.local_ty(*env_param).clone(),
+                        Ty::Reference {
+                            mutable: true,
+                            inner: Box::new(Ty::Tuple(
+                                captures.iter().map(|c| c.ty().clone()).collect(),
+                            )),
+                        },
+                    ));
+                }
+                if let Ty::FnPointer { params, ret, .. } = expected {
+                    for (param, concrete) in callee.params.iter().skip(1).zip(params.iter()) {
+                        pairs.push((callee.local_ty(*param).clone(), concrete.clone()));
+                    }
+                    pairs.push((callee.ret_ty.clone(), (**ret).clone()));
+                }
+                if let Some(mangled) = mono.resolve_generic(function, &pairs, span) {
+                    renames.push((
+                        block_index,
+                        Rename::FunctionValue {
+                            old: function.clone(),
+                            new: mangled,
+                        },
+                    ));
+                }
+            }
         }
     }
 }
@@ -800,6 +851,14 @@ fn rename_function_values_block(block: &mut crate::BasicBlock, old: &str, new: &
             Rvalue::IterElement { collection, index } => {
                 place_rename(collection, old, new);
                 operand(index, old, new);
+            }
+            Rvalue::Closure { function, captures } => {
+                if function == old {
+                    new.clone_into(function);
+                }
+                for capture in captures {
+                    operand(capture, old, new);
+                }
             }
         }
     }
@@ -892,6 +951,14 @@ fn infer(pattern: &Ty, concrete: &Ty, generics: &[String], map: &mut HashMap<Str
             Ty::FnPointer {
                 params: a, ret: ar, ..
             },
+        )
+        | (
+            Ty::FnPointer {
+                params: p, ret: pr, ..
+            },
+            Ty::Fn {
+                params: a, ret: ar, ..
+            },
         ) => {
             for (x, y) in p.iter().zip(a.iter()) {
                 infer(x, y, generics, map);
@@ -979,8 +1046,18 @@ fn mangle_ty(ty: &Ty) -> String {
             )
         }
         Ty::TaskHandle(inner) => format!("task_{}", mangle_ty(inner)),
-        Ty::Fn { params, ret, .. } | Ty::FnPointer { params, ret, .. } => format!(
+        Ty::Fn { params, ret, .. } => format!(
             "fn_{}_to_{}",
+            params.iter().map(mangle_ty).collect::<Vec<_>>().join("_"),
+            mangle_ty(ret)
+        ),
+        Ty::FnPointer {
+            extern_c,
+            params,
+            ret,
+        } => format!(
+            "{}_{}_to_{}",
+            if *extern_c { "cfn" } else { "closure" },
             params.iter().map(mangle_ty).collect::<Vec<_>>().join("_"),
             mangle_ty(ret)
         ),
@@ -1083,6 +1160,11 @@ fn substitute_rvalue(rvalue: &mut Rvalue, substitutions: &HashMap<String, Ty>) {
         Rvalue::IterElement { collection, index } => {
             substitute_place(collection, substitutions);
             substitute_operand(index, substitutions);
+        }
+        Rvalue::Closure { captures, .. } => {
+            for capture in captures {
+                substitute_operand(capture, substitutions);
+            }
         }
     }
 }

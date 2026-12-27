@@ -5,6 +5,7 @@
 // Projects live in localStorage; nothing leaves the browser.
 import { EXAMPLES } from "./examples.js";
 
+const STUDIO_VERSION = "0.4.0";
 const MONACO_VERSION = "0.52.2";
 const MONACO_BASE = `https://cdn.jsdelivr.net/npm/monaco-editor@${MONACO_VERSION}/min/vs`;
 const LS_PROJECT = "nexa-studio:project:v1";
@@ -41,6 +42,19 @@ const I18N = {
     running: "Running", exitCode: "exit code", inMs: "in",
     redirectedRun: "has no fn main, running main.nx instead",
     diagnostics: "diagnostic(s)",
+    find: "Find (Ctrl+F) — Shift+click for replace (Ctrl+H)",
+    findPrompt: "Find text", replacePrompt: "Replace with (all occurrences)",
+    notFound: "Not found:", replacedCount: "occurrence(s) replaced",
+    langNote: "You can change this anytime from the top bar or Settings. The code editor always stays left-to-right.",
+    previewBadge: "v0.4 preview — needs the updated engine",
+    terminalPlaceholder: "type a command — try: help",
+    termUnknown: "unknown command — type `help`",
+    termNoFile: "no such file:",
+    termCatUsage: "usage: cat <file>",
+    checkOk: "check OK — no diagnostics",
+    checkFailed: "check found",
+    fmtDone: "formatted",
+    wrapOn: "Word wrap on", wrapOff: "Word wrap off",
     lnCol: (l, c) => `Ln ${l}, Col ${c}`,
   },
   ar: {
@@ -72,6 +86,19 @@ const I18N = {
     running: "دا يشتغل", exitCode: "رمز الخروج", inMs: "خلال",
     redirectedRun: "ما بيه fn main، دا نشغّل main.nx بداله",
     diagnostics: "تشخيص",
+    find: "بحث (Ctrl+F) — Shift+نقرة للاستبدال (Ctrl+H)",
+    findPrompt: "النص المطلوب", replacePrompt: "الاستبدال بـ (كل المواضع)",
+    notFound: "ما لكيناه:", replacedCount: "موضع تم استبداله",
+    langNote: "تكدر تغيّرها بأي وقت من الشريط الفوك أو الإعدادات. محرر الكود يبقى دائماً من اليسار لليمين.",
+    previewBadge: "معاينة v0.4 — يحتاج المحرك المحدّث",
+    terminalPlaceholder: "اكتب أمر — جرّب: help",
+    termUnknown: "أمر غير معروف — اكتب `help`",
+    termNoFile: "ماكو هيج ملف:",
+    termCatUsage: "الاستعمال: cat <file>",
+    checkOk: "الفحص تمام — ماكو تشخيصات",
+    checkFailed: "الفحص لكى",
+    fmtDone: "تم التنسيق",
+    wrapOn: "التفاف الأسطر مشتغل", wrapOff: "التفاف الأسطر مطفي",
     lnCol: (l, c) => `سطر ${l}، عمود ${c}`,
   },
 };
@@ -85,9 +112,11 @@ let project = loadJSON(LS_PROJECT) || {
   active: "main.nx",
   openTabs: ["main.nx"],
 };
+const savedSettings = loadJSON(LS_SETTINGS);
+const isFirstVisit = !savedSettings; // no stored settings yet -> language chooser
 let settings = Object.assign(
   { theme: "dark", fontSize: 14, lang: "en", wordWrap: false, minimap: false },
-  loadJSON(LS_SETTINGS) || {}
+  savedSettings || {}
 );
 lang = settings.lang === "ar" ? "ar" : "en";
 
@@ -117,7 +146,13 @@ function scheduleSave() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(persistProject, 400);
 }
-function persistSettings() { localStorage.setItem(LS_SETTINGS, JSON.stringify(settings)); }
+let languageChosen = !isFirstVisit;
+function persistSettings() {
+  // On first visit, wait for the language choice before writing
+  // settings, so reloading the chooser shows it again.
+  if (!languageChosen) return;
+  localStorage.setItem(LS_SETTINGS, JSON.stringify(settings));
+}
 
 const fileByName = (name) => project.files.find((f) => f.name === name);
 const activeFile = () => fileByName(project.active) || project.files[0];
@@ -147,6 +182,7 @@ const els = {};
  "examples-modal","prompt-modal","prompt-title","prompt-input","prompt-error","prompt-ok",
  "prompt-cancel","toast","file-input","btn-new-file","btn-import","btn-export","splash",
  "set-theme","set-font","set-font-val","set-lang","set-wrap","set-minimap",
+ "btn-find","btn-lang","lang-modal","terminal-log","terminal-input",
 ].forEach((id) => { els[id] = $(id); });
 
 let toastTimer = null;
@@ -369,6 +405,7 @@ function exampleCardHTML(ex) {
       <span class="ex-ico">nx</span>
       <h3>${esc(ex.title[lang] || ex.title.en)}</h3>
       <p>${esc(ex.desc[lang] || ex.desc.en)}</p>
+      ${ex.preview ? `<span class="ex-badge">${esc(t("previewBadge"))}</span>` : ""}
       <span class="ex-file">${esc(ex.file)}</span>
     </button>`;
 }
@@ -406,17 +443,25 @@ function switchPanel(name) {
   ["output", "problems", "terminal"].forEach((p) =>
     $(`panel-${p}`).classList.toggle("hidden", p !== name));
   els.panel.classList.remove("collapsed");
+  if (name === "terminal") setTimeout(() => els["terminal-input"].focus(), 0);
 }
 function panelScrollBottom() {
   const body = $("panel-body");
   body.scrollTop = body.scrollHeight;
 }
 function logLine(html) {
-  const el = els["panel-terminal"];
-  if (el.dataset.empty) { el.innerHTML = ""; delete el.dataset.empty; }
   const time = new Date().toLocaleTimeString([], { hour12: false });
-  el.innerHTML += `<div class="log-line">[${time}] ${html}</div>`;
+  els["terminal-log"].innerHTML += `<div class="log-line">[${time}] ${html}</div>`;
   if (activePanel === "terminal") panelScrollBottom();
+}
+// Raw terminal output (command echo/results), no timestamp. Caller
+// passes already-escaped HTML.
+function termPrint(html, cls = "") {
+  els["terminal-log"].innerHTML += `<div class="term-line ${cls}">${html}</div>`;
+  panelScrollBottom();
+}
+function clearTerminal() {
+  els["terminal-log"].innerHTML = "";
 }
 function renderProblems() {
   const count = diagnostics.length;
@@ -712,6 +757,20 @@ function createMonacoEditor(monaco) {
       editor.focus();
     },
     setMarkers: () => applyMarkers(monaco, models),
+    setValue(text) {
+      const model = editor.getModel();
+      if (!model || model.getValue() === text) return;
+      // Full-range edit keeps the undo stack (unlike model.setValue).
+      editor.executeEdits("nexa-studio", [{
+        range: model.getFullModelRange(), text, forceMoveMarkers: true,
+      }]);
+    },
+    find(replace) {
+      editor.focus();
+      const action = editor.getAction(
+        replace ? "editor.action.startFindReplaceAction" : "actions.find");
+      if (action) action.run();
+    },
     applySettings() {
       monaco.editor.setTheme(settings.theme === "light" ? "nexa-light" : "nexa-dark");
       editor.updateOptions({
@@ -775,7 +834,39 @@ function createFallbackEditor() {
       ta.focus(); ta.setSelectionRange(pos, pos + 1);
     },
     setMarkers() {},
-    applySettings() { ta.style.fontSize = settings.fontSize + "px"; },
+    setValue(text) {
+      if (ta.value === text) return;
+      ta.value = text;
+      scheduleSave();
+    },
+    // Plain-editor find/replace: prompt-driven, searches from the
+    // cursor and wraps; replace replaces every occurrence.
+    async find(replace) {
+      const needle = await showPrompt(t("findPrompt"), "", null);
+      if (!needle) { ta.focus(); return; }
+      if (replace) {
+        const replacement = await showPrompt(t("replacePrompt"), "", null);
+        if (replacement === null) { ta.focus(); return; }
+        const count = ta.value.split(needle).length - 1;
+        if (!count) { toast(`${t("notFound")} ${needle}`); ta.focus(); return; }
+        ta.value = ta.value.split(needle).join(replacement);
+        scheduleSave();
+        toast(`${count} ${t("replacedCount")}`);
+        ta.focus();
+        return;
+      }
+      let idx = ta.value.indexOf(needle, ta.selectionEnd);
+      if (idx === -1) idx = ta.value.indexOf(needle);
+      if (idx === -1) { toast(`${t("notFound")} ${needle}`); ta.focus(); return; }
+      ta.focus();
+      ta.setSelectionRange(idx, idx + needle.length);
+      updatePos();
+    },
+    applySettings() {
+      ta.style.fontSize = settings.fontSize + "px";
+      ta.style.whiteSpace = settings.wordWrap ? "pre-wrap" : "pre";
+      ta.style.overflowX = settings.wordWrap ? "hidden" : "auto";
+    },
     focus: () => ta.focus(),
     layout() {},
   };
@@ -832,11 +923,57 @@ async function loadCompiler() {
 }
 
 /* ------------------------------------------------------------------- run */
-async function runProgram() {
-  if (running) return;
-  if (wasmState !== "ready" || !nexa) { setWasmState(wasmState); switchPanel("terminal"); return; }
+// The current WASM ABI (wasm/nexa.js) is single-source: run(source) /
+// check(source), no project/file map and no formatter. Multi-file
+// sibling imports therefore cannot resolve in the browser yet. We
+// detect them and say so plainly (Arabic + English) instead of
+// letting a bare NX0801 be the only explanation. If a future engine
+// glue exposes runProject(files, entryName) / format(source), the
+// guarded paths below pick them up with no other change.
+function detectProjectImports(content) {
+  // Strip comments and string literals so mentions inside them do
+  // not count as imports.
+  const code = String(content)
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/\/\/[^\n]*/g, " ")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""');
+  const found = new Map(); // module -> { module, file, exists }
+  const add = (mod) => {
+    if (!mod || mod === "std" || found.has(mod)) return;
+    const file = `${mod}.nx`;
+    found.set(mod, { module: mod, file, exists: !!fileByName(file) });
+  };
+  for (const m of code.matchAll(/^\s*(?:pub\s+)?use\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:::|;)/gm)) add(m[1]);
+  // Qualified use of a sibling module without a `use` line, e.g.
+  // helper::add(...) where helper.nx is in the project.
+  for (const f of project.files) {
+    const stem = f.name.replace(/\.nx$/, "");
+    if (/^[a-z_][A-Za-z0-9_]*$/.test(stem) &&
+        new RegExp(`(?<![A-Za-z0-9_])${stem}\\s*::`).test(code)) add(stem);
+  }
+  return [...found.values()];
+}
+function multiFileNoticeHTML(imports, targetName) {
+  const list = imports.map((i) =>
+    i.exists ? `${i.file} (in project / موجود بالمشروع)` : `${i.file} (not in project / مو موجود بالمشروع)`
+  ).join(", ");
+  return `<div class="warn-line">⚠ Multi-file run is not available in the browser yet: ` +
+    `${esc(targetName)} imports ${esc(list)}, but the WASM engine compiles one file at a time ` +
+    `(only embedded std:: modules resolve), so sibling-file imports will fail below. ` +
+    `Workaround: put the code in a single file here, or run the project with the nexac CLI locally.</div>` +
+    `<div class="warn-line" dir="rtl">⚠ تشغيل المشاريع متعددة الملفات ما متوفر بالمتصفح هسه: ` +
+    `الملف ${esc(targetName)} يستورد ${esc(list)}، بس محرك WASM يترجم ملف واحد كل مرة ` +
+    `(بس وحدات std:: المدمجة تشتغل)، فاستيراد ملفات المشروع راح يفشل جوّه. ` +
+    `الحل المؤقت: خلّي الكود بملف واحد هنا، أو شغّل المشروع بأداة nexac على جهازك.</div>`;
+}
+function resolveTarget(requestedName) {
   syncActiveContent();
-  persistProject();
+  if (requestedName) {
+    const wanted = normalizeName(requestedName);
+    const file = fileByName(wanted) || fileByName(requestedName);
+    if (!file) { toast(`${t("termNoFile")} ${requestedName}`); return null; }
+    return file;
+  }
   let target = activeFile();
   if (!/\bfn\s+main\s*\(/.test(target.content)) {
     const main = fileByName("main.nx");
@@ -845,6 +982,14 @@ async function runProgram() {
       target = main;
     }
   }
+  return target;
+}
+async function runProgram(requestedName) {
+  if (running) return;
+  if (wasmState !== "ready" || !nexa) { setWasmState(wasmState); switchPanel("terminal"); return; }
+  const target = resolveTarget(requestedName);
+  if (!target) return;
+  persistProject();
   running = true;
   els["btn-run"].disabled = true;
   els["btn-run"].classList.add("running");
@@ -853,11 +998,16 @@ async function runProgram() {
   if (out.dataset.empty) { out.innerHTML = ""; delete out.dataset.empty; }
   const stamp = new Date().toLocaleTimeString([], { hour12: false });
   out.innerHTML += `<div class="run-head">$ nexac run ${esc(target.name)} <span class="run-meta">· ${stamp}</span></div>`;
+  const imports = detectProjectImports(target.content);
+  const canRunProject = typeof nexa.runProject === "function";
+  if (imports.length && !canRunProject) out.innerHTML += multiFileNoticeHTML(imports, target.name);
   panelScrollBottom();
   const started = performance.now();
   let result;
   try {
-    result = await nexa.run(target.content);
+    result = canRunProject && imports.length
+      ? await nexa.runProject(project.files.map((f) => ({ name: f.name, content: f.content })), target.name)
+      : await nexa.run(target.content);
   } catch (err) {
     result = { stdout: "", exitCode: 1, diagnostics: [{ code: "NX-STUDIO", message: String(err && err.message || err), line: 1, column: 1 }] };
   }
@@ -887,16 +1037,211 @@ async function runProgram() {
   els["btn-run"].disabled = wasmState !== "ready";
 }
 
+// Compile-only check (nexa.check): diagnostics go to the Problems
+// panel + editor markers, summary to the terminal. No execution.
+async function checkProgram(requestedName) {
+  if (wasmState !== "ready" || !nexa) {
+    termPrint(esc(t("wasmError")) + " — " + esc(t("wasmLoading")), "term-err");
+    return;
+  }
+  const target = resolveTarget(requestedName);
+  if (!target) { termPrint(`${esc(t("termNoFile"))} ${esc(requestedName || "")}`, "term-err"); return; }
+  persistProject();
+  const imports = detectProjectImports(target.content);
+  if (imports.length && typeof nexa.runProject !== "function") {
+    termPrint(multiFileNoticeHTML(imports, target.name));
+  }
+  let result;
+  try {
+    result = typeof nexa.check === "function"
+      ? await nexa.check(target.content)
+      : await nexa.run(target.content);
+  } catch (err) {
+    termPrint(esc(String(err && err.message || err)), "term-err");
+    return;
+  }
+  diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics : [];
+  diagFile = target.name;
+  renderProblems();
+  editorApi && editorApi.setMarkers();
+  if (!diagnostics.length) {
+    termPrint(`✓ ${esc(target.name)}: ${esc(t("checkOk"))}`, "term-ok");
+  } else {
+    termPrint(`${esc(target.name)}: ${esc(t("checkFailed"))} ${diagnostics.length} ${esc(t("diagnostics"))}`, "term-err");
+    for (const d of diagnostics) {
+      termPrint(`${esc(target.name)}:${d.line || 1}:${d.column || 1} ${esc(d.code || "error")}: ${esc(d.message || "")}`, "term-err");
+    }
+  }
+  logLine(`checked <b>${esc(target.name)}</b> → ${diagnostics.length} diagnostic(s)`);
+}
+// Format: the current WASM ABI has no formatter export, so say so
+// honestly (Arabic + English) and point at `nexac fmt`. If a future
+// glue exposes format(source) -> string | {stdout|formatted|code},
+// apply its result to the file/editor.
+async function fmtProgram(requestedName) {
+  const target = resolveTarget(requestedName);
+  if (!target) { termPrint(`${esc(t("termNoFile"))} ${esc(requestedName || "")}`, "term-err"); return; }
+  if (!nexa || typeof nexa.format !== "function") {
+    termPrint(`⚠ Formatting is not available in the browser engine yet (no formatter in the WASM ABI). ` +
+      `Use the CLI instead: <b>nexac fmt ${esc(target.name)}</b> — your code was not changed.`, "term-warn");
+    termPrint(`⚠ التنسيق ما متوفر بمحرك المتصفح هسه (ماكو منسّق بواجهة WASM). ` +
+      `استعمل أداة سطر الأوامر: <b>nexac fmt ${esc(target.name)}</b> — كودك ما تغيّر.`, "term-warn");
+    return;
+  }
+  try {
+    const result = await nexa.format(target.content);
+    const formatted = typeof result === "string" ? result
+      : result && (result.formatted || result.stdout || result.code);
+    if (typeof formatted !== "string") throw new Error("format() returned no source");
+    target.content = formatted;
+    if (target.name === project.active && editorApi) editorApi.setValue(formatted);
+    persistProject();
+    termPrint(`✓ ${esc(t("fmtDone"))} ${esc(target.name)}`, "term-ok");
+  } catch (err) {
+    termPrint(esc(String(err && err.message || err)), "term-err");
+  }
+}
+
+/* -------------------------------------------------------------- terminal */
+const termHistory = [];
+let termHistoryIdx = -1;
+function termHelp() {
+  const rows = lang === "ar" ? [
+    ["help", "عرض هاي القائمة"],
+    ["run [file]", "تشغيل الملف الحالي (أو ملف محدد)"],
+    ["check [file]", "فحص الترجمة بدون تشغيل"],
+    ["fmt [file]", "تنسيق الكود (إذا المحرك يدعمه)"],
+    ["ls", "قائمة ملفات المشروع"],
+    ["cat <file>", "عرض محتوى ملف"],
+    ["open <file>", "فتح ملف بالمحرر"],
+    ["version", "إصدار NEXA Studio والمحرك"],
+    ["clear", "مسح الطرفية"],
+  ] : [
+    ["help", "show this list"],
+    ["run [file]", "run the active file (or a named file)"],
+    ["check [file]", "compile-check without running"],
+    ["fmt [file]", "format code (if the engine supports it)"],
+    ["ls", "list project files"],
+    ["cat <file>", "print a file's content"],
+    ["open <file>", "open a file in the editor"],
+    ["version", "NEXA Studio + engine version"],
+    ["clear", "clear the terminal"],
+  ];
+  for (const [cmd, desc] of rows) {
+    termPrint(`  <b>${esc(cmd.padEnd(14))}</b>${esc(desc)}`);
+  }
+}
+async function execTerminal(raw) {
+  const line = String(raw || "").trim();
+  termPrint(`<span class="term-prompt">$</span> ${esc(line)}`, "term-cmd");
+  if (!line) return;
+  termHistory.push(line);
+  termHistoryIdx = termHistory.length;
+  const [cmdRaw, ...args] = line.split(/\s+/);
+  const cmd = cmdRaw.toLowerCase();
+  const arg = args[0];
+  switch (cmd) {
+    case "help":
+      termHelp();
+      break;
+    case "clear":
+      clearTerminal();
+      break;
+    case "version":
+      termPrint(`NEXA Studio <b>${STUDIO_VERSION}</b>`);
+      termPrint(`engine: ${wasmState === "ready" ? "nexac WASM ready (run/check" +
+        (typeof nexa.format === "function" ? "/fmt" : "") +
+        (typeof nexa.runProject === "function" ? ", multi-file" : ", single-file") + ")"
+        : wasmState}`);
+      break;
+    case "ls": {
+      syncActiveContent();
+      for (const f of project.files) {
+        const bytes = new Blob([f.content]).size;
+        termPrint(`${f.name === project.active ? "*" : " "} <b>${esc(f.name)}</b>  <span class="term-dim">${bytes} B</span>`);
+      }
+      break;
+    }
+    case "cat": {
+      if (!arg) { termPrint(esc(t("termCatUsage")), "term-err"); break; }
+      syncActiveContent();
+      const file = fileByName(normalizeName(arg)) || fileByName(arg);
+      if (!file) { termPrint(`${esc(t("termNoFile"))} ${esc(arg)}`, "term-err"); break; }
+      termPrint(esc(file.content.replace(/\n$/, "")), "term-cat");
+      break;
+    }
+    case "open": {
+      if (!arg) { termPrint(esc(t("termCatUsage").replace("cat", "open")), "term-err"); break; }
+      const file = fileByName(normalizeName(arg)) || fileByName(arg);
+      if (!file) { termPrint(`${esc(t("termNoFile"))} ${esc(arg)}`, "term-err"); break; }
+      openFile(file.name);
+      termPrint(`✓ ${esc(file.name)}`, "term-ok");
+      break;
+    }
+    case "run":
+      await runProgram(arg);
+      break;
+    case "check":
+      await checkProgram(arg);
+      break;
+    case "fmt":
+    case "format":
+      await fmtProgram(arg);
+      break;
+    case "echo":
+      termPrint(esc(args.join(" ")));
+      break;
+    default:
+      termPrint(`${esc(cmdRaw)}: ${esc(t("termUnknown"))}`, "term-err");
+  }
+}
+function bindTerminal() {
+  const input = els["terminal-input"];
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      const value = input.value;
+      input.value = "";
+      execTerminal(value);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (termHistoryIdx > 0) input.value = termHistory[--termHistoryIdx] || "";
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (termHistoryIdx < termHistory.length) {
+        termHistoryIdx += 1;
+        input.value = termHistory[termHistoryIdx] || "";
+      }
+    }
+  });
+  // Clicking the terminal body focuses the input (unless selecting text).
+  els["panel-terminal"].addEventListener("click", () => {
+    if (!window.getSelection || !String(window.getSelection())) input.focus();
+  });
+}
+
 /* ------------------------------------------------------- settings / i18n */
 function applyI18n() {
   document.documentElement.lang = lang;
   document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
   document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
   document.querySelectorAll("[data-i18n-title]").forEach((el) => { el.title = t(el.dataset.i18nTitle); });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => { el.placeholder = t(el.dataset.i18nPlaceholder); });
+  document.querySelectorAll("[data-studio-version]").forEach((el) => { el.textContent = `v${STUDIO_VERSION}`; });
+  els["btn-lang"].textContent = lang === "ar" ? "EN" : "العربية";
   renderFiles(); renderExamples(); renderProblems();
   if (els["panel-output"].dataset.empty) renderOutputEmpty();
   setWasmState(wasmState);
   setSavedLabel(t("saved") + " ✓");
+}
+// Single entry point for language changes: settings select, top-bar
+// toggle and the first-visit chooser all go through here. The editor
+// itself always stays LTR (dir="ltr" on #editor / output / terminal).
+function setLanguage(next) {
+  languageChosen = true;
+  lang = next === "ar" ? "ar" : "en";
+  settings.lang = lang;
+  applySettings();
+  applyI18n();
 }
 function applySettings() {
   document.body.dataset.theme = settings.theme;
@@ -932,10 +1277,21 @@ function bindEvents() {
   els["btn-export"].addEventListener("click", exportActive);
   els["btn-examples"].addEventListener("click", () => els["examples-modal"].classList.remove("hidden"));
   els["btn-settings"].addEventListener("click", () => els["settings-modal"].classList.remove("hidden"));
+  els["btn-find"].addEventListener("click", (e) => editorApi && editorApi.find(e.shiftKey));
+  els["btn-lang"].addEventListener("click", () => setLanguage(lang === "ar" ? "en" : "ar"));
+  document.querySelectorAll("[data-lang-choice]").forEach((b) =>
+    b.addEventListener("click", () => {
+      setLanguage(b.dataset.langChoice);
+      els["lang-modal"].classList.add("hidden");
+      editorApi && editorApi.focus();
+    }));
   document.querySelectorAll("[data-close-modal]").forEach((b) =>
     b.addEventListener("click", () => b.closest(".modal").classList.add("hidden")));
   document.querySelectorAll(".modal").forEach((m) =>
-    m.addEventListener("click", (e) => { if (e.target === m && m.id !== "prompt-modal") m.classList.add("hidden"); }));
+    m.addEventListener("click", (e) => {
+      // Prompt and first-visit language chooser need an explicit choice.
+      if (e.target === m && m.id !== "prompt-modal" && m.id !== "lang-modal") m.classList.add("hidden");
+    }));
   document.querySelectorAll(".panel-tab").forEach((b) =>
     b.addEventListener("click", () => switchPanel(b.dataset.panel)));
   els["btn-toggle-panel"].addEventListener("click", () => {
@@ -944,14 +1300,12 @@ function bindEvents() {
   });
   els["btn-clear-panel"].addEventListener("click", () => {
     if (activePanel === "output") renderOutputEmpty();
-    else if (activePanel === "terminal") { els["panel-terminal"].innerHTML = ""; els["panel-terminal"].dataset.empty = "1"; }
+    else if (activePanel === "terminal") { clearTerminal(); els["terminal-input"].focus(); }
     else { diagnostics = []; renderProblems(); editorApi && editorApi.setMarkers(); }
   });
   els["set-theme"].addEventListener("change", (e) => { settings.theme = e.target.value; applySettings(); });
   els["set-font"].addEventListener("input", (e) => { settings.fontSize = Number(e.target.value); applySettings(); });
-  els["set-lang"].addEventListener("change", (e) => {
-    lang = e.target.value; settings.lang = lang; applySettings(); applyI18n();
-  });
+  els["set-lang"].addEventListener("change", (e) => setLanguage(e.target.value));
   els["set-wrap"].addEventListener("change", (e) => { settings.wordWrap = e.target.checked; applySettings(); });
   els["set-minimap"].addEventListener("change", (e) => { settings.minimap = e.target.checked; applySettings(); });
 
@@ -966,10 +1320,22 @@ function bindEvents() {
       e.preventDefault(); els.panel.classList.toggle("collapsed");
       setTimeout(() => editorApi && editorApi.layout(), 240);
     }
+    else if (mod && (e.key === "f" || e.key === "F")) {
+      e.preventDefault(); editorApi && editorApi.find(false);
+    }
+    else if (mod && (e.key === "h" || e.key === "H")) {
+      e.preventDefault(); editorApi && editorApi.find(true);
+    }
+    else if (e.altKey && (e.key === "z" || e.key === "Z")) {
+      e.preventDefault();
+      settings.wordWrap = !settings.wordWrap;
+      applySettings();
+      toast(t(settings.wordWrap ? "wrapOn" : "wrapOff"));
+    }
     else if (e.key === "Escape") {
       document.querySelectorAll(".modal:not(.hidden)").forEach((m) => {
         if (m.id === "prompt-modal" && promptResolve) promptResolve(null);
-        else m.classList.add("hidden");
+        else if (m.id !== "lang-modal") m.classList.add("hidden");
       });
     }
   });
@@ -989,13 +1355,14 @@ async function init() {
   if (!project.openTabs.includes(project.active)) project.openTabs.push(project.active);
 
   bindEvents();
+  bindTerminal();
   renderFiles(); renderTabs(); renderExamples(); renderStatusFile();
   renderOutputEmpty(); renderProblems();
-  els["panel-terminal"].dataset.empty = "1";
   applySettings();
   applyI18n();
   if (window.innerWidth <= 760) setSidebar(false);
-  logLine(esc(t("terminalReady")));
+  logLine(`${esc(t("terminalReady"))} <b>v${STUDIO_VERSION}</b> — type <b>help</b>`);
+  if (isFirstVisit) els["lang-modal"].classList.remove("hidden");
 
   const splashStarted = Date.now();
   try {

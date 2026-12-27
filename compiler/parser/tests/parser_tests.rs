@@ -543,3 +543,67 @@ fn interpolated_strings_and_match_guards() {
 
     assert!(matches!(first_expr("()").kind, ExprKind::UnitLiteral));
 }
+
+#[test]
+fn closure_forms_parse() {
+    // Expression body, unannotated parameter.
+    let expr = first_expr("|x| x + 1");
+    let ExprKind::Closure(closure) = &expr.kind else {
+        panic!("expected closure, got {:?}", expr.kind)
+    };
+    assert_eq!(closure.params.len(), 1);
+    assert_eq!(closure.params[0].name.name, "x");
+    assert!(closure.params[0].ty.is_none());
+    assert!(matches!(closure.body, ClosureBody::Expr(_)));
+
+    // Annotated parameters, return type and block body.
+    let expr = first_expr("|var count: i64, step: i64| -> i64 { count += step; count }");
+    let ExprKind::Closure(closure) = &expr.kind else {
+        panic!("expected closure, got {:?}", expr.kind)
+    };
+    assert_eq!(closure.params.len(), 2);
+    assert!(closure.params[0].mutable);
+    assert!(closure.params[0].ty.is_some());
+    assert!(closure.return_type.is_some());
+    assert!(matches!(closure.body, ClosureBody::Block(_)));
+
+    // Zero parameters.
+    let expr = first_expr("|| 42");
+    let ExprKind::Closure(closure) = &expr.kind else {
+        panic!("expected closure, got {:?}", expr.kind)
+    };
+    assert_eq!(closure.params.len(), 0);
+
+    // Immediately called, and as a call argument.
+    let expr = first_expr("(|x: i64| x + 1)(2)");
+    assert!(matches!(expr.kind, ExprKind::Call { .. }));
+    let expr = first_expr("apply(|x| x * 2, 21)");
+    let ExprKind::Call { args, .. } = &expr.kind else {
+        panic!("expected call, got {:?}", expr.kind)
+    };
+    assert!(matches!(args[0].kind, ExprKind::Closure(_)));
+
+    // Bitwise and logical OR still parse as binary operators.
+    let expr = first_expr("a | b");
+    assert!(matches!(
+        expr.kind,
+        ExprKind::Binary {
+            op: BinaryOp::BitOr,
+            ..
+        }
+    ));
+    let expr = first_expr("a || b");
+    assert!(matches!(
+        expr.kind,
+        ExprKind::Binary {
+            op: BinaryOp::Or,
+            ..
+        }
+    ));
+
+    // A return type without a block body is a parse error.
+    assert_ne!(
+        codes("module m; fn f() { let g = |x| -> i64 x; }"),
+        Vec::<&str>::new()
+    );
+}

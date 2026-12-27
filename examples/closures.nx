@@ -1,0 +1,87 @@
+module main;
+
+// Closures and generic vectors (v0.4).
+//
+// Run it either way:
+//   nexac run examples/closures.nx
+//   nexac build examples/closures.nx && ./closures
+//
+// A closure is written `|params| expression` or
+// `|params| { statements }`. Parameter types are inferred from the
+// place the closure is used, or written out: `|x: i64| x + 1`.
+// Captures are by value: Copy values are copied, other values are
+// moved into the closure. A captured `var` keeps its state between
+// calls (see the counter below), but the outer variable is unchanged.
+
+use std::collections;
+use std::core;
+
+struct Greeter {
+    greet: fn(&String) -> String,
+}
+
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+    return f(x);
+}
+
+fn double(x: i64) -> i64 {
+    return x * 2;
+}
+
+fn make_adder(n: i64) -> fn(i64) -> i64 {
+    return |x| x + n;
+}
+
+fn main() -> i32 {
+    // Capture a Copy value; `base` stays usable afterwards.
+    let base = 10;
+    let add_base = |x: i64| x + base;
+    print(add_base(5));
+    print(base);
+
+    // A captured `var` persists across calls.
+    var count = 0;
+    let bump = || {
+        count += 1;
+        return count;
+    };
+    print(bump());
+    print(bump());
+    print(count);
+
+    // Pass closures to functions; a named function coerces too.
+    print(apply(|x| x * 3, 7));
+    print(apply(double, 21));
+    let add_five = make_adder(5);
+    print(add_five(37));
+
+    // Store closures in structs and vectors.
+    let greeter = Greeter {
+        greet: |name| "hello " + *name,
+    };
+    print((greeter.greet)(&"nexa"));
+    var fns: Vector<fn(i64) -> i64> = [|x| x + 100, double];
+    print((fns[0])(1));
+    print((fns[1])(2));
+
+    // Higher-order vector functions. The generic forms borrow each
+    // element; the concrete forms pass values.
+    var values: Vector<i64> = [3, 1, 4, 1, 5];
+    collections::sort(&mut values);
+    let doubled = collections::map(&values, |x| *x * 2);
+    print(collections::fold(&doubled, 0, |acc, x| acc + *x));
+    let evens = collections::filter_i64(&values, |x| x % 2 == 0);
+    print(collections::len(&evens));
+
+    // Generic Vector<T> works for move types too, and generic
+    // comparisons use the `Ord` bound.
+    var words: Vector<String> = ["pear", "fig", "banana"];
+    collections::sort(&mut words);
+    print(&words[0]);
+    let shouted = collections::map_str(&words, |w| w + "!");
+    print(&shouted[2]);
+    print(core::min(7, 3));
+    print(core::clamp(15, 0, 10));
+    print(core::max("apple", "banana"));
+    return 0;
+}

@@ -1293,6 +1293,70 @@ void nexa_vec_check(void *handle, int64_t index) {
     nexa_bounds_check(index, nexa_vec_len(handle));
 }
 
+/* Generic Vector<T> operations (v0.4): elements are opaque byte
+ * blocks of `elem_size` bytes (at least 1, even for Unit). Push/set
+ * take ownership of the element bytes; pop transfers ownership to
+ * the caller's out slot; set/drop run the element drop glue (a
+ * generated `void (*)(void *)`, or NULL for plain-data elements). */
+
+void nexa_vec_push_bytes(void *handle, int64_t elem_size, const void *value) {
+    NexaVector *vector = (NexaVector *)handle;
+    nexa_vec_reserve(vector, (size_t)elem_size);
+    memcpy((char *)vector->data + (size_t)vector->len * (size_t)elem_size,
+           value, (size_t)elem_size);
+    vector->len++;
+}
+
+void nexa_vec_pop_bytes(void *handle, int64_t elem_size, void *out) {
+    NexaVector *vector = (NexaVector *)handle;
+    if (vector->len == 0) {
+        nexa_panic("pop from an empty vector");
+    }
+    vector->len--;
+    char *slot = (char *)vector->data + (size_t)vector->len * (size_t)elem_size;
+    memcpy(out, slot, (size_t)elem_size);
+    memset(slot, 0, (size_t)elem_size);
+}
+
+void nexa_vec_set_bytes(void *handle, int64_t elem_size, int64_t index,
+                        const void *value, void (*elem_drop)(void *)) {
+    NexaVector *vector = (NexaVector *)handle;
+    nexa_bounds_check(index, vector->len);
+    char *slot = (char *)vector->data + (size_t)index * (size_t)elem_size;
+    if (elem_drop) {
+        elem_drop(slot);
+    }
+    memcpy(slot, value, (size_t)elem_size);
+}
+
+void nexa_vec_swap(void *handle, int64_t elem_size, int64_t i, int64_t j) {
+    NexaVector *vector = (NexaVector *)handle;
+    nexa_bounds_check(i, vector->len);
+    nexa_bounds_check(j, vector->len);
+    char *a = (char *)vector->data + (size_t)i * (size_t)elem_size;
+    char *b = (char *)vector->data + (size_t)j * (size_t)elem_size;
+    for (int64_t k = 0; k < elem_size; k++) {
+        char tmp = a[k];
+        a[k] = b[k];
+        b[k] = tmp;
+    }
+}
+
+void nexa_vec_drop_generic(void *handle, int64_t elem_size,
+                           void (*elem_drop)(void *)) {
+    NexaVector *vector = (NexaVector *)handle;
+    if (!vector) {
+        return;
+    }
+    if (elem_drop) {
+        for (int64_t i = 0; i < vector->len; i++) {
+            elem_drop((char *)vector->data + (size_t)i * (size_t)elem_size);
+        }
+    }
+    nexa_free_owned(vector->data);
+    nexa_free_owned(vector);
+}
+
 void *nexa_str_split(const char *text, const char *separator) {
     void *vector = nexa_vec_new();
     if (!separator || !*separator) {

@@ -119,6 +119,14 @@ void nexa_vec_sort_i64(void *vector);
 void nexa_vec_drop_i64(void *vector);
 void nexa_vec_drop_str(void *vector);
 void *nexa_vec_data(void *vector);
+/* Generic Vector<T> (v0.4): opaque elem_size-byte elements. */
+void nexa_vec_push_bytes(void *vector, int64_t elem_size, const void *value);
+void nexa_vec_pop_bytes(void *vector, int64_t elem_size, void *out);
+void nexa_vec_set_bytes(void *vector, int64_t elem_size, int64_t index,
+                        const void *value, void (*elem_drop)(void *));
+void nexa_vec_swap(void *vector, int64_t elem_size, int64_t i, int64_t j);
+void nexa_vec_drop_generic(void *vector, int64_t elem_size,
+                           void (*elem_drop)(void *));
 void nexa_vec_check(void *vector, int64_t index);
 void nexa_bounds_check(int64_t index, int64_t len);
 

@@ -312,3 +312,70 @@ fn match_binding_moves_scrutinee() {
     );
     assert!(found.contains(&"NX0301"), "{found:?}");
 }
+
+#[test]
+fn closure_capture_ownership() {
+    // Copy capture: the source stays usable.
+    clean(
+        "module m;
+         fn f() -> i64 {
+             let base = 10;
+             let add = |x: i64| x + base;
+             return add(base);
+         }",
+    );
+    // Move capture: using the source afterwards is NX0301.
+    let got = codes(
+        "module m;
+         fn f() -> String {
+             let text = \"hi\";
+             let g = || text + \"!\";
+             print(text);
+             return g();
+         }",
+    );
+    assert!(got.contains(&"NX0301"), "got {got:?}");
+    // Moving a non-Copy capture out of the environment is rejected.
+    let got = codes(
+        "module m;
+         fn f() -> String {
+             let text = \"hi\";
+             let g = || text;
+             return g();
+         }",
+    );
+    assert!(got.contains(&"NX0303"), "got {got:?}");
+    // A closure capturing a reference cannot outlive the referent.
+    let got = codes(
+        "module m;
+         fn make() -> fn() -> i64 {
+             let value = 41;
+             let reference = &value;
+             return || *reference + 1;
+         }",
+    );
+    assert!(!got.is_empty(), "reference capture escape must be rejected");
+    // Nested closure capturing a Copy value through the outer closure.
+    clean(
+        "module m;
+         fn f() -> i64 {
+             let outer = 100;
+             let inner = |x: i64| {
+                 let g = |y: i64| x + y + outer;
+                 return g(1);
+             };
+             return inner(10);
+         }",
+    );
+    // Generic function containing a closure monomorphizes.
+    let text = mir_dump(
+        "module m;
+         fn twice<T>(value: T, f: fn(T) -> T) -> T { return f(f(value)); }
+         fn main() -> i32 {
+             let factor = 3;
+             print(twice(2, |x| x * factor));
+             return 0;
+         }",
+    );
+    assert!(text.contains("closure $closure$"), "{text}");
+}

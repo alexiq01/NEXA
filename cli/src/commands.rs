@@ -46,6 +46,7 @@ Commands:
     update [dir]                 Re-resolve dependencies, rewrite nexa.lock
     tree [dir]                   Print the dependency tree
     target                       List targets and their capabilities
+    lsp [--stdio]                Language server (LSP) over stdio
     version                      Print the nexac version
 
 A file argument is a .nx file; a directory argument is a project
@@ -173,6 +174,16 @@ Usage: nexac target
 List the vm and native targets with their capabilities and limits.
 "
         }
+        "lsp" => {
+            "\
+Usage: nexac lsp [--stdio]
+
+Run the NEXA language server over stdio (JSON-RPC): diagnostics,
+hover, completion, go-to-definition and document symbols for
+editors. Point your editor's LSP client at `nexac lsp`; see
+editors/vscode/ for the VS Code extension.
+"
+        }
         "version" => {
             "\
 Usage: nexac version
@@ -209,7 +220,7 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "init" | "check" | "build" | "run" | "compile" | "test" | "fmt" | "bench" | "doc"
-        | "update" | "tree" | "target" => {
+        | "update" | "tree" | "target" | "lsp" => {
             if wants_help(rest) {
                 if let Some(help) = command_help(command) {
                     print!("{help}");
@@ -228,6 +239,7 @@ pub fn run(args: &[String]) -> i32 {
                 "doc" => cmd_doc(rest),
                 "update" => cmd_update(rest),
                 "tree" => cmd_tree(rest),
+                "lsp" => cmd_lsp(rest),
                 _ => cmd_target(rest),
             }
         }
@@ -1519,4 +1531,13 @@ both
 "
     );
     0
+}
+
+fn cmd_lsp(args: &[String]) -> i32 {
+    for arg in args {
+        if arg != "--stdio" {
+            return usage_error("lsp", &format!("unknown option `{arg}`"));
+        }
+    }
+    crate::lsp::run_stdio()
 }

@@ -1,0 +1,346 @@
+module crypto;
+
+// SHA-256 (FIPS 180-4) and HMAC-SHA-256 (RFC 2104, test vectors in
+// RFC 4231) in pure NEXA — no intrinsics beyond string/vector
+// plumbing. String inputs are hashed as their UTF-8 bytes; byte
+// vectors hold one byte (0..255) per `i64` element and an
+// out-of-range byte panics, like the encoders in `std::base64`.
+//
+// Words are kept in `i64` masked to 32 bits after every operation,
+// so results are identical on the VM (checked arithmetic) and the
+// native target (wrapping arithmetic): no intermediate ever leaves
+// the positive i64 range.
+//
+// This is a correct, straightforward implementation, not a
+// side-channel-hardened one: use `secure_equals` to compare
+// digests/MACs, and do not use SHA-256 alone to hash passwords.
+
+const MASK: i64 = 0xFFFFFFFF;
+
+// A function rather than `const String`: the native backend does
+// not emit string constants yet.
+fn hex_digits() -> String {
+    return "0123456789abcdef";
+}
+
+fn check_byte(value: i64) {
+    if value < 0 || value > 255 {
+        __nexa_panic_str(&"byte value out of range 0..255");
+    }
+}
+
+// The UTF-8 bytes of `text`, one byte per element. (Same encoding
+// as `std::base64::bytes_of`; duplicated so this module stands
+// alone.)
+fn bytes_of(text: &String) -> Vector<i64> {
+    var out: Vector<i64> = __nexa_vec_new_i64();
+    let count = __nexa_str_len(text);
+    var i: i64 = 0;
+    while i < count {
+        let cp = __nexa_str_char_at(text, i);
+        if cp < 0x80 {
+            __nexa_vec_push_i64(&mut out, cp);
+        } else if cp < 0x800 {
+            __nexa_vec_push_i64(&mut out, 0xC0 | cp >> 6);
+            __nexa_vec_push_i64(&mut out, 0x80 | (cp & 0x3F));
+        } else if cp < 0x10000 {
+            __nexa_vec_push_i64(&mut out, 0xE0 | cp >> 12);
+            __nexa_vec_push_i64(&mut out, 0x80 | (cp >> 6 & 0x3F));
+            __nexa_vec_push_i64(&mut out, 0x80 | (cp & 0x3F));
+        } else {
+            __nexa_vec_push_i64(&mut out, 0xF0 | cp >> 18);
+            __nexa_vec_push_i64(&mut out, 0x80 | (cp >> 12 & 0x3F));
+            __nexa_vec_push_i64(&mut out, 0x80 | (cp >> 6 & 0x3F));
+            __nexa_vec_push_i64(&mut out, 0x80 | (cp & 0x3F));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn hex_of_bytes(bytes: &Vector<i64>) -> String {
+    var out: String = "";
+    let count = __nexa_vec_len_i64(bytes);
+    var i: i64 = 0;
+    while i < count {
+        let byte = __nexa_vec_get_i64(bytes, i);
+        out = __nexa_str_concat(&out, &__nexa_str_substr(&hex_digits(), byte >> 4, 1));
+        out = __nexa_str_concat(&out, &__nexa_str_substr(&hex_digits(), byte & 15, 1));
+        i += 1;
+    }
+    return out;
+}
+
+fn rotr(value: i64, bits: i64) -> i64 {
+    return value >> bits | value << 32 - bits & MASK;
+}
+
+// The 64 round constants: fractional parts of the cube roots of
+// the first 64 primes (FIPS 180-4 section 4.2.2).
+fn round_constants() -> Vector<i64> {
+    var k: Vector<i64> = __nexa_vec_new_i64();
+    __nexa_vec_push_i64(&mut k, 0x428a2f98);
+    __nexa_vec_push_i64(&mut k, 0x71374491);
+    __nexa_vec_push_i64(&mut k, 0xb5c0fbcf);
+    __nexa_vec_push_i64(&mut k, 0xe9b5dba5);
+    __nexa_vec_push_i64(&mut k, 0x3956c25b);
+    __nexa_vec_push_i64(&mut k, 0x59f111f1);
+    __nexa_vec_push_i64(&mut k, 0x923f82a4);
+    __nexa_vec_push_i64(&mut k, 0xab1c5ed5);
+    __nexa_vec_push_i64(&mut k, 0xd807aa98);
+    __nexa_vec_push_i64(&mut k, 0x12835b01);
+    __nexa_vec_push_i64(&mut k, 0x243185be);
+    __nexa_vec_push_i64(&mut k, 0x550c7dc3);
+    __nexa_vec_push_i64(&mut k, 0x72be5d74);
+    __nexa_vec_push_i64(&mut k, 0x80deb1fe);
+    __nexa_vec_push_i64(&mut k, 0x9bdc06a7);
+    __nexa_vec_push_i64(&mut k, 0xc19bf174);
+    __nexa_vec_push_i64(&mut k, 0xe49b69c1);
+    __nexa_vec_push_i64(&mut k, 0xefbe4786);
+    __nexa_vec_push_i64(&mut k, 0x0fc19dc6);
+    __nexa_vec_push_i64(&mut k, 0x240ca1cc);
+    __nexa_vec_push_i64(&mut k, 0x2de92c6f);
+    __nexa_vec_push_i64(&mut k, 0x4a7484aa);
+    __nexa_vec_push_i64(&mut k, 0x5cb0a9dc);
+    __nexa_vec_push_i64(&mut k, 0x76f988da);
+    __nexa_vec_push_i64(&mut k, 0x983e5152);
+    __nexa_vec_push_i64(&mut k, 0xa831c66d);
+    __nexa_vec_push_i64(&mut k, 0xb00327c8);
+    __nexa_vec_push_i64(&mut k, 0xbf597fc7);
+    __nexa_vec_push_i64(&mut k, 0xc6e00bf3);
+    __nexa_vec_push_i64(&mut k, 0xd5a79147);
+    __nexa_vec_push_i64(&mut k, 0x06ca6351);
+    __nexa_vec_push_i64(&mut k, 0x14292967);
+    __nexa_vec_push_i64(&mut k, 0x27b70a85);
+    __nexa_vec_push_i64(&mut k, 0x2e1b2138);
+    __nexa_vec_push_i64(&mut k, 0x4d2c6dfc);
+    __nexa_vec_push_i64(&mut k, 0x53380d13);
+    __nexa_vec_push_i64(&mut k, 0x650a7354);
+    __nexa_vec_push_i64(&mut k, 0x766a0abb);
+    __nexa_vec_push_i64(&mut k, 0x81c2c92e);
+    __nexa_vec_push_i64(&mut k, 0x92722c85);
+    __nexa_vec_push_i64(&mut k, 0xa2bfe8a1);
+    __nexa_vec_push_i64(&mut k, 0xa81a664b);
+    __nexa_vec_push_i64(&mut k, 0xc24b8b70);
+    __nexa_vec_push_i64(&mut k, 0xc76c51a3);
+    __nexa_vec_push_i64(&mut k, 0xd192e819);
+    __nexa_vec_push_i64(&mut k, 0xd6990624);
+    __nexa_vec_push_i64(&mut k, 0xf40e3585);
+    __nexa_vec_push_i64(&mut k, 0x106aa070);
+    __nexa_vec_push_i64(&mut k, 0x19a4c116);
+    __nexa_vec_push_i64(&mut k, 0x1e376c08);
+    __nexa_vec_push_i64(&mut k, 0x2748774c);
+    __nexa_vec_push_i64(&mut k, 0x34b0bcb5);
+    __nexa_vec_push_i64(&mut k, 0x391c0cb3);
+    __nexa_vec_push_i64(&mut k, 0x4ed8aa4a);
+    __nexa_vec_push_i64(&mut k, 0x5b9cca4f);
+    __nexa_vec_push_i64(&mut k, 0x682e6ff3);
+    __nexa_vec_push_i64(&mut k, 0x748f82ee);
+    __nexa_vec_push_i64(&mut k, 0x78a5636f);
+    __nexa_vec_push_i64(&mut k, 0x84c87814);
+    __nexa_vec_push_i64(&mut k, 0x8cc70208);
+    __nexa_vec_push_i64(&mut k, 0x90befffa);
+    __nexa_vec_push_i64(&mut k, 0xa4506ceb);
+    __nexa_vec_push_i64(&mut k, 0xbef9a3f7);
+    __nexa_vec_push_i64(&mut k, 0xc67178f2);
+    return k;
+}
+
+// SHA-256 digest of `message` as 32 bytes.
+pub fn sha256_bytes(message: &Vector<i64>) -> Vector<i64> {
+    // Padding (FIPS 180-4 section 5.1.1): 0x80, zeros up to 56 mod
+    // 64, then the message bit length as a 64-bit big-endian value.
+    var data: Vector<i64> = __nexa_vec_new_i64();
+    let count = __nexa_vec_len_i64(message);
+    var i: i64 = 0;
+    while i < count {
+        let byte = __nexa_vec_get_i64(message, i);
+        check_byte(byte);
+        __nexa_vec_push_i64(&mut data, byte);
+        i += 1;
+    }
+    let bit_length = count * 8;
+    __nexa_vec_push_i64(&mut data, 0x80);
+    while __nexa_vec_len_i64(&data) % 64 != 56 {
+        __nexa_vec_push_i64(&mut data, 0);
+    }
+    var shift: i64 = 56;
+    while shift >= 0 {
+        __nexa_vec_push_i64(&mut data, bit_length >> shift & 0xFF);
+        shift -= 8;
+    }
+
+    // Initial hash values: fractional parts of the square roots of
+    // the first 8 primes (FIPS 180-4 section 5.3.3).
+    var state: Vector<i64> = __nexa_vec_new_i64();
+    __nexa_vec_push_i64(&mut state, 0x6a09e667);
+    __nexa_vec_push_i64(&mut state, 0xbb67ae85);
+    __nexa_vec_push_i64(&mut state, 0x3c6ef372);
+    __nexa_vec_push_i64(&mut state, 0xa54ff53a);
+    __nexa_vec_push_i64(&mut state, 0x510e527f);
+    __nexa_vec_push_i64(&mut state, 0x9b05688c);
+    __nexa_vec_push_i64(&mut state, 0x1f83d9ab);
+    __nexa_vec_push_i64(&mut state, 0x5be0cd19);
+
+    let k = round_constants();
+    let total = __nexa_vec_len_i64(&data);
+    var block: i64 = 0;
+    while block < total {
+        // Message schedule (section 6.2.2 step 1).
+        var w: Vector<i64> = __nexa_vec_new_i64();
+        var t: i64 = 0;
+        while t < 16 {
+            let at = block + t * 4;
+            let word = __nexa_vec_get_i64(&data, at) << 24 | __nexa_vec_get_i64(&data, at + 1) << 16 | __nexa_vec_get_i64(&data, at + 2) << 8 | __nexa_vec_get_i64(&data, at + 3);
+            __nexa_vec_push_i64(&mut w, word);
+            t += 1;
+        }
+        while t < 64 {
+            let w15 = __nexa_vec_get_i64(&w, t - 15);
+            let w2 = __nexa_vec_get_i64(&w, t - 2);
+            let s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ w15 >> 3;
+            let s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ w2 >> 10;
+            let word = __nexa_vec_get_i64(&w, t - 16) + s0 + __nexa_vec_get_i64(&w, t - 7) + s1 & MASK;
+            __nexa_vec_push_i64(&mut w, word);
+            t += 1;
+        }
+
+        let s0 = __nexa_vec_get_i64(&state, 0);
+        let s1 = __nexa_vec_get_i64(&state, 1);
+        let s2 = __nexa_vec_get_i64(&state, 2);
+        let s3 = __nexa_vec_get_i64(&state, 3);
+        let s4 = __nexa_vec_get_i64(&state, 4);
+        let s5 = __nexa_vec_get_i64(&state, 5);
+        let s6 = __nexa_vec_get_i64(&state, 6);
+        let s7 = __nexa_vec_get_i64(&state, 7);
+        var a = s0;
+        var b = __nexa_vec_get_i64(&state, 1);
+        var c = __nexa_vec_get_i64(&state, 2);
+        var d = __nexa_vec_get_i64(&state, 3);
+        var e = __nexa_vec_get_i64(&state, 4);
+        var f = __nexa_vec_get_i64(&state, 5);
+        var g = __nexa_vec_get_i64(&state, 6);
+        var h = __nexa_vec_get_i64(&state, 7);
+        t = 0;
+        while t < 64 {
+            let big_s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            let ch = e & f ^ (e ^ MASK & g);
+            let temp1 = h + big_s1 + ch + __nexa_vec_get_i64(&k, t) + __nexa_vec_get_i64(&w, t) & MASK;
+            let big_s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            let maj = a & b ^ (a & c) ^ (b & c);
+            let temp2 = big_s0 + maj & MASK;
+            h = g;
+            g = f;
+            f = e;
+            e = d + temp1 & MASK;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2 & MASK;
+            t += 1;
+        }
+        __nexa_vec_set_i64(&mut state, 0, s0 + a & MASK);
+        __nexa_vec_set_i64(&mut state, 1, s1 + b & MASK);
+        __nexa_vec_set_i64(&mut state, 2, s2 + c & MASK);
+        __nexa_vec_set_i64(&mut state, 3, s3 + d & MASK);
+        __nexa_vec_set_i64(&mut state, 4, s4 + e & MASK);
+        __nexa_vec_set_i64(&mut state, 5, s5 + f & MASK);
+        __nexa_vec_set_i64(&mut state, 6, s6 + g & MASK);
+        __nexa_vec_set_i64(&mut state, 7, s7 + h & MASK);
+        block += 64;
+    }
+
+    var digest: Vector<i64> = __nexa_vec_new_i64();
+    i = 0;
+    while i < 8 {
+        let word = __nexa_vec_get_i64(&state, i);
+        __nexa_vec_push_i64(&mut digest, word >> 24 & 0xFF);
+        __nexa_vec_push_i64(&mut digest, word >> 16 & 0xFF);
+        __nexa_vec_push_i64(&mut digest, word >> 8 & 0xFF);
+        __nexa_vec_push_i64(&mut digest, word & 0xFF);
+        i += 1;
+    }
+    return digest;
+}
+
+// SHA-256 of the UTF-8 bytes of `text`, as 64 lower-case hex
+// digits.
+pub fn sha256(text: &String) -> String {
+    let bytes = bytes_of(text);
+    let digest = sha256_bytes(&bytes);
+    return hex_of_bytes(&digest);
+}
+
+// HMAC-SHA-256 (RFC 2104) of `message` under `key`, as 32 bytes.
+// Keys longer than the 64-byte block are hashed first; shorter
+// keys are zero-padded.
+pub fn hmac_sha256_bytes(key: &Vector<i64>, message: &Vector<i64>) -> Vector<i64> {
+    var block_key: Vector<i64> = __nexa_vec_new_i64();
+    if __nexa_vec_len_i64(key) > 64 {
+        let hashed = sha256_bytes(key);
+        var i: i64 = 0;
+        while i < 32 {
+            __nexa_vec_push_i64(&mut block_key, __nexa_vec_get_i64(&hashed, i));
+            i += 1;
+        }
+    } else {
+        var i: i64 = 0;
+        while i < __nexa_vec_len_i64(key) {
+            let byte = __nexa_vec_get_i64(key, i);
+            check_byte(byte);
+            __nexa_vec_push_i64(&mut block_key, byte);
+            i += 1;
+        }
+    }
+    while __nexa_vec_len_i64(&block_key) < 64 {
+        __nexa_vec_push_i64(&mut block_key, 0);
+    }
+
+    var inner: Vector<i64> = __nexa_vec_new_i64();
+    var outer: Vector<i64> = __nexa_vec_new_i64();
+    var i: i64 = 0;
+    while i < 64 {
+        let byte = __nexa_vec_get_i64(&block_key, i);
+        __nexa_vec_push_i64(&mut inner, byte ^ 0x36);
+        __nexa_vec_push_i64(&mut outer, byte ^ 0x5C);
+        i += 1;
+    }
+    i = 0;
+    while i < __nexa_vec_len_i64(message) {
+        let byte = __nexa_vec_get_i64(message, i);
+        check_byte(byte);
+        __nexa_vec_push_i64(&mut inner, byte);
+        i += 1;
+    }
+    let inner_digest = sha256_bytes(&inner);
+    i = 0;
+    while i < 32 {
+        __nexa_vec_push_i64(&mut outer, __nexa_vec_get_i64(&inner_digest, i));
+        i += 1;
+    }
+    return sha256_bytes(&outer);
+}
+
+// HMAC-SHA-256 of the UTF-8 bytes of `message` under the UTF-8
+// bytes of `key`, as 64 lower-case hex digits.
+pub fn hmac_sha256(key: &String, message: &String) -> String {
+    let key_bytes = bytes_of(key);
+    let message_bytes = bytes_of(message);
+    let mac = hmac_sha256_bytes(&key_bytes, &message_bytes);
+    return hex_of_bytes(&mac);
+}
+
+// Compare two strings (typically hex digests/MACs) without an
+// early exit on the first differing character, so the comparison
+// time does not reveal where they differ. Lengths are not hidden.
+pub fn secure_equals(left: &String, right: &String) -> bool {
+    let left_len = __nexa_str_len(left);
+    let right_len = __nexa_str_len(right);
+    var diff: i64 = left_len ^ right_len;
+    var i: i64 = 0;
+    while i < left_len && i < right_len {
+        diff = diff | (__nexa_str_char_at(left, i) ^ __nexa_str_char_at(right, i));
+        i += 1;
+    }
+    return diff == 0;
+}

@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 pub const MAGIC: &[u8; 4] = b"NXBC";
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 
 /// Operand type tag carried by arithmetic/print/cast instructions so the
 /// VM applies the exact width, signedness and formatting of the source
@@ -271,6 +271,52 @@ impl AggregateKind {
     }
 }
 
+/// Generic `Vector<T>` operation (v0.4): the element type is erased;
+/// the VM operates on the runtime values directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VecOp {
+    Len,
+    Push,
+    Pop,
+    Set,
+    Swap,
+}
+
+impl VecOp {
+    #[must_use]
+    pub fn encode(self) -> u8 {
+        match self {
+            Self::Len => 0,
+            Self::Push => 1,
+            Self::Pop => 2,
+            Self::Set => 3,
+            Self::Swap => 4,
+        }
+    }
+
+    #[must_use]
+    pub fn decode(byte: u8) -> Option<Self> {
+        Some(match byte {
+            0 => Self::Len,
+            1 => Self::Push,
+            2 => Self::Pop,
+            3 => Self::Set,
+            4 => Self::Swap,
+            _ => return None,
+        })
+    }
+
+    /// Arguments the operation pops (the borrowed vector first).
+    #[must_use]
+    pub fn argc(self) -> u8 {
+        match self {
+            Self::Len | Self::Pop => 1,
+            Self::Push => 2,
+            Self::Set | Self::Swap => 3,
+        }
+    }
+}
+
 /// One stack-machine instruction. Jump operands are absolute byte
 /// offsets within the containing function's code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,6 +420,18 @@ pub enum Instruction {
     /// arguments; push its result. These back the standard library
     /// (strings, vectors, IO, filesystem, math, networking).
     Intrinsic(u16, u8),
+    /// Pop `captures` values, push a closure value for function `func`
+    /// whose environment holds the captures (v0.4 closures).
+    MakeClosure {
+        func: u16,
+        captures: u16,
+    },
+    /// Pop a plain function value, push it as a closure value with no
+    /// environment (function-item-to-closure coercion).
+    FnToClosure,
+    /// Generic `Vector<T>` operation; pops `argc` values (borrowed
+    /// vector first), pushes the result (unit for push/set/swap).
+    VectorOp(VecOp, u8),
 }
 
 impl Instruction {
@@ -412,7 +470,8 @@ impl Instruction {
             | Self::ChannelClose
             | Self::ChannelClone
             | Self::TaskCancel
-            | Self::TaskIsDone => (1, 1),
+            | Self::TaskIsDone
+            | Self::FnToClosure => (1, 1),
             Self::IndexRef
             | Self::IndexValue
             | Self::IterElement
@@ -420,11 +479,13 @@ impl Instruction {
             | Self::ChannelSend => (2, 1),
             Self::StoreRef => (2, 0),
             Self::Jump(_) | Self::Trap => (0, 0),
-            Self::Call(_, argc) | Self::Spawn(_, argc) | Self::Intrinsic(_, argc) => {
-                (argc as usize, 1)
-            }
+            Self::Call(_, argc)
+            | Self::Spawn(_, argc)
+            | Self::Intrinsic(_, argc)
+            | Self::VectorOp(_, argc) => (argc as usize, 1),
             Self::CallIndirect(argc) => (argc as usize + 1, 1),
             Self::MakeAggregate { count, .. } => (count as usize, 1),
+            Self::MakeClosure { captures, .. } => (captures as usize, 1),
         }
     }
 
@@ -436,6 +497,7 @@ impl Instruction {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn encode(self, out: &mut Vec<u8>) {
         match self {
             Self::Const(i) => {
@@ -527,6 +589,17 @@ impl Instruction {
                 out.extend_from_slice(&id.to_le_bytes());
                 out.push(argc);
             }
+            Self::MakeClosure { func, captures } => {
+                out.push(0x2E);
+                out.extend_from_slice(&func.to_le_bytes());
+                out.extend_from_slice(&captures.to_le_bytes());
+            }
+            Self::FnToClosure => out.push(0x2F),
+            Self::VectorOp(op, argc) => {
+                out.push(0x30);
+                out.push(op.encode());
+                out.push(argc);
+            }
         }
     }
 
@@ -601,6 +674,16 @@ impl Instruction {
             0x2B => Self::TaskCancel,
             0x2C => Self::TaskIsDone,
             0x2D => Self::Intrinsic(reader.u16()?, reader.u8()?),
+            0x2E => Self::MakeClosure {
+                func: reader.u16()?,
+                captures: reader.u16()?,
+            },
+            0x2F => Self::FnToClosure,
+            0x30 => Self::VectorOp(
+                VecOp::decode(reader.u8()?)
+                    .ok_or_else(|| bad(offset, "invalid vector operation"))?,
+                reader.u8()?,
+            ),
             other => return Err(bad(offset, &format!("unknown opcode 0x{other:02X}"))),
         };
         Ok((instr, reader.pos - offset))
@@ -1258,6 +1341,19 @@ fn check_indices(
                     intrinsic.params.len()
                 )),
                 Some(_) => {}
+            }
+        }
+        Instruction::MakeClosure { func, .. } => {
+            if usize::from(func) >= module.functions.len() {
+                push(format!("closure function {func} is out of range"));
+            }
+        }
+        Instruction::VectorOp(op, argc) => {
+            if argc != op.argc() {
+                push(format!(
+                    "vector operation {op:?} takes {} argument(s), got {argc}",
+                    op.argc()
+                ));
             }
         }
         Instruction::MakeAggregate { name_const, .. } => {

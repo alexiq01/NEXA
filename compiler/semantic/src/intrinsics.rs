@@ -209,3 +209,33 @@ pub fn index_of(name: &str) -> Option<u16> {
 pub fn is_reserved_name(name: &str) -> bool {
     name.starts_with("__nexa_")
 }
+
+/// Generic vector operations. Unlike the concrete table above, these
+/// are polymorphic in the element type: semantic analysis infers `T`
+/// from the `&Vector<T>` / `&mut Vector<T>` first argument, MIR keeps
+/// the reserved name as the callee, and each backend lowers it using
+/// the (monomorphized) element type of its operands. They exist so
+/// `std::collections` can offer `push<T>`/`pop<T>`/etc. for every
+/// element type, including move types and closures; the concrete
+/// `*_i64`/`*_str` intrinsics remain for compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenericVecOp {
+    Len,
+    Push,
+    Pop,
+    Set,
+    Swap,
+}
+
+/// The generic vector operation named `name`, if any.
+#[must_use]
+pub fn generic_vec_op(name: &str) -> Option<GenericVecOp> {
+    Some(match name {
+        "__nexa_vec_len" => GenericVecOp::Len,
+        "__nexa_vec_push" => GenericVecOp::Push,
+        "__nexa_vec_pop" => GenericVecOp::Pop,
+        "__nexa_vec_set" => GenericVecOp::Set,
+        "__nexa_vec_swap" => GenericVecOp::Swap,
+        _ => return None,
+    })
+}

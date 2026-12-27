@@ -29,12 +29,14 @@ Conventions:
   `&mut Vector<T>`), so calls never move the caller's value.
   Returned `String`/`Vector` values are freshly owned.
 - Generic functions/structs/enums are monomorphized per concrete
-  instantiation on both targets (since v0.2.0). The Option helpers
-  in `std::core` come in generic form (`is_some<T>`, `unwrap_or<T>`);
-  comparisons and `Vector` helpers stay concrete (`*_i64` / `*_str`)
-  because operators do not apply to a bare type parameter and the
-  vector intrinsics are per element type. `Vector<T>` for other
-  element types is not supported natively (`NX0501`).
+  instantiation on both targets (since v0.2.0). Since v0.4 a type
+  parameter may declare the builtin bounds `Ord`/`Eq`
+  (`fn min<T: Ord>(a: T, b: T) -> T`), `Vector<T>` is generic for
+  every element type on both targets, and closures
+  (`|x| expr`, `|x| { ... }`) are values of type `fn(A) -> B` that
+  capture by value. The concrete `*_i64` / `*_str` helpers remain
+  for compatibility. See `examples/closures.nx` and the known
+  limitations at the end of this document.
 - String length and indices count Unicode scalar values (chars),
   not bytes. Case conversion and trimming are ASCII-only.
 - Error strings from filesystem/networking are OS messages; their
@@ -58,6 +60,8 @@ Conventions:
 | `is_ok_str(&Result<String, String>)`, `is_err_str(...)` | variant tests |
 | `is_some<T>(&Option<T>)`, `is_none<T>(&Option<T>)` | generic variant tests |
 | `unwrap_or<T>(Option<T>, default)` | generic unwrap with default |
+| `min<T: Ord>(a, b)`, `max<T: Ord>(a, b)` | generic smaller/larger; both arguments moved in, the loser dropped |
+| `clamp<T: Ord>(value, low, high)` | generic clamp into `[low, high]` |
 
 ## std::strings
 
@@ -110,6 +114,33 @@ panic unwinds are not dropped.
 Vector literals work where a `Vector<T>` is expected:
 `var values: Vector<i64> = [10, 20, 30];` Indexing `values[i]` is
 bounds-checked on both targets (panic with index/length).
+
+Generic `Vector<T>` (v0.4, every element type including move types):
+`new<T>()`, `push<T>(&mut, value)`, `pop<T>(&mut) -> Option<T>`,
+`len<T>(&)`, `set<T>(&mut, index, value) -> bool` (drops the old
+element; out of bounds drops `value` and returns `false`),
+`swap<T>(&mut, i, j) -> bool`, `contains<T: Eq>(&, &needle)`,
+`reverse<T>(&mut)`, `sort<T: Ord>(&mut)` (ascending insertion sort,
+elements swapped never duplicated), and
+`sort_by<T>(&mut, less: fn(&T, &T) -> bool)`. There is no generic
+owned `get<T>`: it would duplicate a move-type element. Index or
+borrow an element instead.
+
+Higher-order functions (v0.4 closures). Borrowed forms pass element
+references and leave the source untouched:
+`map<T, U>(&Vector<T>, fn(&T) -> U) -> Vector<U>`,
+`fold<T, A>(&Vector<T>, init: A, fn(A, &T) -> A) -> A`,
+`for_each<T>(&Vector<T>, fn(&T))`, `any<T>`/`all<T>` with
+`fn(&T) -> bool`. Consuming forms move each element:
+`map_owned<T, U>(Vector<T>, fn(T) -> U)`,
+`filter_owned<T>(Vector<T>, fn(&T) -> bool)`,
+`fold_owned<T, A>(Vector<T>, init: A, fn(A, T) -> A)`. There is no
+borrowed generic `filter` returning `Vector<T>` (it would duplicate
+kept elements). Concrete forms pass values:
+`map_i64`/`filter_i64`/`fold_i64` with `fn(i64) -> ...` closures,
+`map_str(&Vector<String>, fn(String) -> String)` (elements
+duplicated), `filter_str` with `fn(&String) -> bool`, and
+`fold_str(&Vector<String>, init, fn(String, &String) -> String)`.
 
 ## std::io
 
@@ -181,9 +212,7 @@ and truncated at an embedded NUL (native).
 ## std::json
 
 Pure NEXA (no new intrinsics beyond the string/vector ones), both
-targets. There is no recursive `Json` value type — native
-`Vector<T>` supports only `i64`/`String` elements, so a tree type
-could not run on both targets — instead:
+targets. There is no recursive `Json` value type; instead:
 
 | Function | Meaning |
 |---|---|
@@ -222,3 +251,35 @@ following, no chunked transfer decoding, no compression
 semantics match `std::networking` (on the VM, host IO blocks the
 whole VM). Request bodies are measured in chars, so send ASCII
 bodies (JSON text is fine).
+
+## Known limitations (closures, bounds, generic vectors)
+
+- Closure parameter types must be annotated or inferable from the
+  expected `fn(A) -> B` type (`NX0228` otherwise); inference is
+  local and two closures cannot infer each other's parameters.
+- Captures are by value: a captured `var` mutated inside the closure
+  keeps its state between calls, but the outer variable never
+  changes. Non-`Copy` captures move into the closure (`NX0301` on
+  later use of the source), and moving a non-`Copy` capture out of
+  the environment is `NX0303`.
+- Closures cannot be `extern "C"` function pointers, cannot be
+  compared, cannot be cast to/from raw pointers, cannot return
+  references, and are not self-recursive (use a named `fn`).
+  `spawn` still takes a named `task fn`; pass closures as arguments.
+- Only the builtin generic bounds `Ord` and `Eq` exist (`NX0229`
+  for anything else). There is no arithmetic or `Clone` bound, so
+  generic code cannot add or clone a bare `T`.
+- No generic owned `get<T>` and no borrowed generic `filter`
+  returning `Vector<T>`; both would duplicate move-type elements.
+- Aggregate equality is VM-only (`NX0501` natively), so
+  `contains` with a struct/enum element type does not run natively.
+- A `Vector<T>` element type with no finite layout (by-value
+  recursive type) is `NX0501` natively.
+
+## crypto / base64 / datetime (v0.4.0)
+
+`std::crypto`: pure-NEXA SHA-256 (`sha256`, `sha256_bytes`) and HMAC-SHA-256 (`hmac_sha256`, `hmac_sha256_bytes`), `secure_equals`; FIPS 180-4 / RFC 4231 vectors in `examples/stdlib/crypto.nx`.
+
+`std::base64`: RFC 4648 encode/decode (strict padding), hex encode/decode, UTF-8 byte helpers; `examples/stdlib/base64.nx`.
+
+`std::datetime`: UTC `DateTime`, unix conversions, ISO-8601 parse/format, `strftime`-style `format`; no timezone database; `examples/stdlib/datetime.nx`.

@@ -16,6 +16,7 @@
 <div id="splash" aria-hidden="true">
   <img src="assets/icon-192.png" alt="" width="96" height="96">
   <div class="splash-title">NEXA <span>Studio</span></div>
+  <div class="splash-version" data-studio-version>v0.4.0</div>
   <div class="splash-bar"><i></i></div>
 </div>
 
@@ -26,8 +27,13 @@
   <div class="brand">
     <img src="assets/icon-64.png" alt="NEXA logo" width="30" height="30">
     <div class="brand-text">NEXA <span>Studio</span></div>
+    <span class="version-badge" data-studio-version title="NEXA Studio version">v0.4.0</span>
   </div>
   <div class="topbar-spacer"></div>
+  <button id="btn-find" class="icon-btn" data-i18n-title="find" title="Find (Ctrl+F) — Shift+click for replace (Ctrl+H)" aria-label="Find">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+  </button>
+  <button id="btn-lang" class="ghost-btn lang-btn" title="Interface language / لغة الواجهة" aria-label="Switch interface language">العربية</button>
   <button id="btn-examples" class="ghost-btn">
     <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
     <span data-i18n="examples">Examples</span>
@@ -107,7 +113,14 @@
       <div id="panel-body">
         <div id="panel-output" class="panel-view" dir="ltr"></div>
         <div id="panel-problems" class="panel-view hidden"></div>
-        <div id="panel-terminal" class="panel-view hidden" dir="ltr"></div>
+        <div id="panel-terminal" class="panel-view hidden" dir="ltr">
+          <div id="terminal-log"></div>
+          <div id="terminal-input-row">
+            <span class="term-prompt">$</span>
+            <input id="terminal-input" type="text" dir="ltr" autocomplete="off" autocapitalize="off" spellcheck="false"
+              data-i18n-placeholder="terminalPlaceholder" placeholder="type a command — try: help">
+          </div>
+        </div>
       </div>
     </div>
   </section>
@@ -120,6 +133,7 @@
   <span id="status-saved" class="status-item"></span>
   <span id="status-pos" class="status-item">Ln 1, Col 1</span>
   <span class="status-item hide-phone">NEXA</span>
+  <span class="status-item" data-studio-version>v0.4.0</span>
   <span class="status-item hide-phone">UTF-8</span>
 </footer>
 
@@ -129,6 +143,13 @@
       <h2 data-i18n="settings">Settings</h2>
       <button class="icon-btn" data-close-modal aria-label="Close">✕</button>
     </div>
+    <label class="setting-row setting-lang">
+      <span data-i18n="language">Interface language</span>
+      <select id="set-lang">
+        <option value="ar">العربية (عراقي)</option>
+        <option value="en">English</option>
+      </select>
+    </label>
     <label class="setting-row">
       <span data-i18n="theme">Theme</span>
       <select id="set-theme">
@@ -141,13 +162,6 @@
       <span class="range-wrap"><input id="set-font" type="range" min="11" max="22" step="1"><b id="set-font-val">14</b></span>
     </label>
     <label class="setting-row">
-      <span data-i18n="language">Interface language</span>
-      <select id="set-lang">
-        <option value="en">English</option>
-        <option value="ar">العربية (عراقي)</option>
-      </select>
-    </label>
-    <label class="setting-row">
       <span data-i18n="wordWrap">Word wrap</span>
       <input id="set-wrap" type="checkbox">
     </label>
@@ -155,7 +169,8 @@
       <span data-i18n="minimap">Minimap</span>
       <input id="set-minimap" type="checkbox">
     </label>
-    <p class="setting-note" data-i18n="settingsNote">Settings and files are stored only in this browser.</p>
+    <p class="setting-note"><span data-i18n="settingsNote">Settings and files are stored only in this browser.</span>
+      <br>NEXA Studio <span data-studio-version>v0.4.0</span></p>
   </div>
 </div>
 
@@ -179,6 +194,19 @@
     <div class="modal-actions">
       <button id="prompt-cancel" class="ghost-btn" data-i18n="cancel">Cancel</button>
       <button id="prompt-ok" class="run-btn small">OK</button>
+    </div>
+  </div>
+</div>
+
+<div id="lang-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Choose interface language">
+  <div class="modal-card glass narrow lang-card">
+    <img src="assets/icon-192.png" alt="" width="64" height="64" class="lang-logo">
+    <h2>NEXA Studio <span data-studio-version>v0.4.0</span></h2>
+    <p class="lang-sub">اختر لغة الواجهة · Choose the interface language<br>
+      <span data-i18n="langNote">You can change this anytime from the top bar or Settings. The code editor always stays left-to-right.</span></p>
+    <div class="lang-choices">
+      <button class="run-btn lang-choice" data-lang-choice="ar">العربية (عراقي)</button>
+      <button class="ghost-btn lang-choice" data-lang-choice="en">English</button>
     </div>
   </div>
 </div>

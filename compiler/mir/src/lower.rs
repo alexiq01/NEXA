@@ -668,6 +668,21 @@ impl Builder<'_> {
                     mode,
                 )
             }
+            HirExprKind::Closure { function, captures } => {
+                let operands: Vec<Operand> = captures
+                    .iter()
+                    .map(|c| self.lower_expr(c, Mode::Consume))
+                    .collect();
+                self.temp_rvalue(
+                    Rvalue::Closure {
+                        function: function.clone(),
+                        captures: operands,
+                    },
+                    expr.ty.clone(),
+                    span,
+                    mode,
+                )
+            }
             HirExprKind::Return(value) => {
                 let operand = self.lower_expr(value, Mode::Consume);
                 let ret_ty = self.locals[0].ty.clone();
