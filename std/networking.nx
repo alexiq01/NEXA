@@ -1,6 +1,7 @@
 module networking;
 
-// Blocking TCP networking. Every operation blocks the calling task
+// Blocking TCP and UDP networking, plus DNS lookup. Every operation
+// blocks the calling task
 // (on the VM it blocks the whole VM; the cooperative scheduler cannot
 // preempt host IO). `recv` returns Ok("") when the peer closes the
 // connection. Received bytes are decoded as UTF-8 lossily. Error
@@ -59,4 +60,116 @@ pub fn local_port(listener: &TcpListener) -> i64 {
 
 pub fn close_listener(listener: &TcpListener) -> bool {
     return __nexa_tcp_close(listener.handle);
+}
+
+// ------------------------------------------------------------------
+// Timeouts, binary-safe byte IO, UDP and DNS (v0.7.0).
+//
+// A timeout bounds how long `recv`/`send` (or the UDP equivalents)
+// block before returning `Err` with an OS timeout message. `0`
+// clears the timeout (block forever, the default). Timeouts apply
+// to the socket, so every later operation on it is bounded.
+
+// Bound blocking reads and writes on a TCP stream.
+pub fn set_timeout(stream: &TcpStream, milliseconds: i64) -> Result<Unit, String> {
+    return __nexa_tcp_set_timeout(stream.handle, milliseconds);
+}
+
+// Send raw bytes (one byte 0..255 per element). Unlike `send`, this
+// is binary-safe: NUL and non-UTF-8 bytes survive on both targets.
+// An element outside 0..255 is an `Err`, and nothing is sent.
+pub fn send_bytes(stream: &TcpStream, bytes: &Vector<i64>) -> Result<Unit, String> {
+    return __nexa_tcp_send_bytes(stream.handle, bytes);
+}
+
+// Read up to `max_bytes` raw bytes. Blocks like `recv`; an empty
+// vector means the peer closed the connection.
+pub fn recv_bytes(stream: &TcpStream, max_bytes: i64) -> Result<Vector<i64>, String> {
+    return __nexa_tcp_recv_bytes(stream.handle, max_bytes);
+}
+
+// ------------------------------------------------------------------
+// UDP datagrams. Binding is IPv4 on all interfaces (like `listen`);
+// `udp_send_to` resolves hostnames and tries each resolved address.
+// Datagrams larger than the `max_bytes` given to `udp_recv_from`
+// are truncated by the OS and the rest is lost, as UDP requires.
+
+pub struct UdpSocket {
+    pub handle: i64,
+}
+
+pub struct Datagram {
+    pub peer: String,
+    pub bytes: Vector<i64>,
+}
+
+// Bind a UDP socket. Port 0 picks an ephemeral port; read it back
+// with `udp_local_port`.
+pub fn udp_bind(port: i64) -> Result<UdpSocket, String> {
+    match __nexa_udp_bind(port) {
+        Ok(handle) => Ok(UdpSocket { handle: handle }),
+        Err(message) => Err(message),
+    }
+}
+
+pub fn udp_send_to(socket: &UdpSocket, host: &String, port: i64, bytes: &Vector<i64>) -> Result<Unit, String> {
+    return __nexa_udp_send_to(socket.handle, host, port, bytes);
+}
+
+// Send the UTF-8 bytes of `text` as one datagram.
+pub fn udp_send_text(socket: &UdpSocket, host: &String, port: i64, text: &String) -> Result<Unit, String> {
+    var bytes: Vector<i64> = __nexa_vec_new_i64();
+    let count = __nexa_str_len(text);
+    var i: i64 = 0;
+    while i < count {
+        let cp = __nexa_str_char_at(text, i);
+        if cp < 0x80 {
+            __nexa_vec_push_i64(&mut bytes, cp);
+        } else if cp < 0x800 {
+            __nexa_vec_push_i64(&mut bytes, 0xC0 | cp >> 6);
+            __nexa_vec_push_i64(&mut bytes, 0x80 | (cp & 0x3F));
+        } else if cp < 0x10000 {
+            __nexa_vec_push_i64(&mut bytes, 0xE0 | cp >> 12);
+            __nexa_vec_push_i64(&mut bytes, 0x80 | (cp >> 6 & 0x3F));
+            __nexa_vec_push_i64(&mut bytes, 0x80 | (cp & 0x3F));
+        } else {
+            __nexa_vec_push_i64(&mut bytes, 0xF0 | cp >> 18);
+            __nexa_vec_push_i64(&mut bytes, 0x80 | (cp >> 12 & 0x3F));
+            __nexa_vec_push_i64(&mut bytes, 0x80 | (cp >> 6 & 0x3F));
+            __nexa_vec_push_i64(&mut bytes, 0x80 | (cp & 0x3F));
+        }
+        i += 1;
+    }
+    return __nexa_udp_send_to(socket.handle, host, port, &bytes);
+}
+
+// Block until a datagram arrives. `peer` is `ip:port`
+// (`[ip]:port` for IPv6).
+pub fn udp_recv_from(socket: &UdpSocket, max_bytes: i64) -> Result<Datagram, String> {
+    var bytes: Vector<i64> = __nexa_vec_new_i64();
+    match __nexa_udp_recv_from(socket.handle, max_bytes, &mut bytes) {
+        Ok(peer) => Ok(Datagram { peer: peer, bytes: bytes }),
+        Err(message) => Err(message),
+    }
+}
+
+pub fn udp_local_port(socket: &UdpSocket) -> i64 {
+    return __nexa_udp_local_port(socket.handle);
+}
+
+// Bound blocking receives and sends on a UDP socket; 0 clears.
+pub fn udp_set_timeout(socket: &UdpSocket, milliseconds: i64) -> Result<Unit, String> {
+    return __nexa_udp_set_timeout(socket.handle, milliseconds);
+}
+
+// Close a UDP socket. Returns false when it was already closed.
+pub fn udp_close(socket: &UdpSocket) -> bool {
+    return __nexa_udp_close(socket.handle);
+}
+
+// Resolve a hostname to its IP addresses (deduplicated, resolver
+// order). An IP literal resolves to itself. `Err` when the name
+// does not resolve.
+pub fn dns_lookup(host: &String) -> Result<Vector<String>, String> {
+    return __nexa_dns_lookup(host);
 }

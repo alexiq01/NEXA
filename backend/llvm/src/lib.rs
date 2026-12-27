@@ -227,6 +227,16 @@ const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
     declare i64 @nexa_tcp_listen(i64, ptr)\n\
     declare i64 @nexa_tcp_accept(i64, ptr)\n\
     declare i64 @nexa_tcp_local_port(i64)\n\
+    declare i32 @nexa_tcp_set_timeout(i64, i64, ptr)\n\
+    declare i32 @nexa_tcp_send_bytes(i64, ptr, ptr)\n\
+    declare ptr @nexa_tcp_recv_bytes(i64, i64, ptr)\n\
+    declare i64 @nexa_udp_bind(i64, ptr)\n\
+    declare i32 @nexa_udp_send_to(i64, ptr, i64, ptr, ptr)\n\
+    declare ptr @nexa_udp_recv_from(i64, i64, ptr, ptr)\n\
+    declare i32 @nexa_udp_close(i64)\n\
+    declare i64 @nexa_udp_local_port(i64)\n\
+    declare i32 @nexa_udp_set_timeout(i64, i64, ptr)\n\
+    declare ptr @nexa_dns_lookup(ptr, ptr)\n\
     declare i32 @snprintf(ptr, i64, ptr, ...)\n";
 
 const RUNTIME_BUILTINS: [&str; 13] = [
@@ -4505,10 +4515,15 @@ impl<'a> Emitter<'a> {
                 self.line(format!("  {out} = call i32 @nexa_fs_exists(ptr {path})"));
                 self.store_bool_i32(destination, &out);
             }
-            "__nexa_tcp_close" => {
+            "__nexa_tcp_close" | "__nexa_udp_close" => {
+                let runtime = if name == "__nexa_udp_close" {
+                    "nexa_udp_close"
+                } else {
+                    "nexa_tcp_close"
+                };
                 let handle = i64_arg(self, 0);
                 let out = self.fresh();
-                self.line(format!("  {out} = call i32 @nexa_tcp_close(i64 {handle})"));
+                self.line(format!("  {out} = call i32 @{runtime}(i64 {handle})"));
                 self.store_bool_i32(destination, &out);
             }
             // -> i64
@@ -4548,12 +4563,15 @@ impl<'a> Emitter<'a> {
                 self.line(format!("  {out} = call i64 @{runtime}()"));
                 self.store_place(destination, &out);
             }
-            "__nexa_tcp_local_port" => {
+            "__nexa_tcp_local_port" | "__nexa_udp_local_port" => {
+                let runtime = if name == "__nexa_udp_local_port" {
+                    "nexa_udp_local_port"
+                } else {
+                    "nexa_tcp_local_port"
+                };
                 let handle = i64_arg(self, 0);
                 let out = self.fresh();
-                self.line(format!(
-                    "  {out} = call i64 @nexa_tcp_local_port(i64 {handle})"
-                ));
+                self.line(format!("  {out} = call i64 @{runtime}(i64 {handle})"));
                 self.store_place(destination, &out);
             }
             // void
@@ -4701,6 +4719,49 @@ impl<'a> Emitter<'a> {
                 self.line(format!("  {cmp} = icmp ne ptr {result}, null"));
                 self.build_result(destination, &cmp, &Ty::Str, &result, &error, 0);
             }
+            // Result<Vector<i64>, String> / Result<String, String> /
+            // Result<Vector<String>, String>: the runtime returns a
+            // heap pointer (vector or string) or null with the error
+            // slot set, so all three share the fs_read_file shape.
+            "__nexa_tcp_recv_bytes" => {
+                let handle = i64_arg(self, 0);
+                let max = i64_arg(self, 1);
+                let slot = self.error_slot();
+                let result = self.fresh();
+                self.line(format!(
+                    "  {result} = call ptr @nexa_tcp_recv_bytes(i64 {handle}, i64 {max}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne ptr {result}, null"));
+                self.build_result(destination, &cmp, &Ty::Str, &result, &error, 0);
+            }
+            "__nexa_udp_recv_from" => {
+                let handle = i64_arg(self, 0);
+                let max = i64_arg(self, 1);
+                let out = ptr_arg(self, 2);
+                let slot = self.error_slot();
+                let result = self.fresh();
+                self.line(format!(
+                    "  {result} = call ptr @nexa_udp_recv_from(i64 {handle}, i64 {max}, ptr {out}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne ptr {result}, null"));
+                self.build_result(destination, &cmp, &Ty::Str, &result, &error, 0);
+            }
+            "__nexa_dns_lookup" => {
+                let host = ptr_arg(self, 0);
+                let slot = self.error_slot();
+                let result = self.fresh();
+                self.line(format!(
+                    "  {result} = call ptr @nexa_dns_lookup(ptr {host}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne ptr {result}, null"));
+                self.build_result(destination, &cmp, &Ty::Str, &result, &error, 0);
+            }
             // Result<Unit, String>
             "__nexa_fs_write_file" => {
                 let path = ptr_arg(self, 0);
@@ -4728,6 +4789,52 @@ impl<'a> Emitter<'a> {
                 self.line(format!("  {cmp} = icmp ne i32 {ok}, 0"));
                 self.build_result(destination, &cmp, &Ty::Unit, "0", &error, 1);
             }
+            "__nexa_tcp_set_timeout" | "__nexa_udp_set_timeout" => {
+                let runtime = if name == "__nexa_udp_set_timeout" {
+                    "nexa_udp_set_timeout"
+                } else {
+                    "nexa_tcp_set_timeout"
+                };
+                let handle = i64_arg(self, 0);
+                let millis = i64_arg(self, 1);
+                let slot = self.error_slot();
+                let ok = self.fresh();
+                self.line(format!(
+                    "  {ok} = call i32 @{runtime}(i64 {handle}, i64 {millis}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne i32 {ok}, 0"));
+                self.build_result(destination, &cmp, &Ty::Unit, "0", &error, 1);
+            }
+            "__nexa_tcp_send_bytes" => {
+                let handle = i64_arg(self, 0);
+                let bytes = ptr_arg(self, 1);
+                let slot = self.error_slot();
+                let ok = self.fresh();
+                self.line(format!(
+                    "  {ok} = call i32 @nexa_tcp_send_bytes(i64 {handle}, ptr {bytes}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne i32 {ok}, 0"));
+                self.build_result(destination, &cmp, &Ty::Unit, "0", &error, 1);
+            }
+            "__nexa_udp_send_to" => {
+                let handle = i64_arg(self, 0);
+                let host = ptr_arg(self, 1);
+                let port = i64_arg(self, 2);
+                let bytes = ptr_arg(self, 3);
+                let slot = self.error_slot();
+                let ok = self.fresh();
+                self.line(format!(
+                    "  {ok} = call i32 @nexa_udp_send_to(i64 {handle}, ptr {host}, i64 {port}, ptr {bytes}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne i32 {ok}, 0"));
+                self.build_result(destination, &cmp, &Ty::Unit, "0", &error, 1);
+            }
             // Result<i64, String>
             "__nexa_tcp_connect" => {
                 let host = ptr_arg(self, 0);
@@ -4749,12 +4856,17 @@ impl<'a> Emitter<'a> {
                     0,
                 );
             }
-            "__nexa_tcp_listen" => {
+            "__nexa_tcp_listen" | "__nexa_udp_bind" => {
+                let runtime = if name == "__nexa_udp_bind" {
+                    "nexa_udp_bind"
+                } else {
+                    "nexa_tcp_listen"
+                };
                 let port = i64_arg(self, 0);
                 let slot = self.error_slot();
                 let handle = self.fresh();
                 self.line(format!(
-                    "  {handle} = call i64 @nexa_tcp_listen(i64 {port}, ptr {slot})"
+                    "  {handle} = call i64 @{runtime}(i64 {port}, ptr {slot})"
                 ));
                 let error = self.load_error(&slot);
                 let cmp = self.fresh();

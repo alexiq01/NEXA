@@ -909,6 +909,7 @@ void nexa_channel_release(void *handle, void (*elem_glue)(void *)) {
 #include <limits.h>
 #include <math.h>
 #if !defined(_WIN32)
+#include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -1657,7 +1658,7 @@ static int nx_socket_interrupted(void) {
 #endif
 }
 
-enum { NEXA_TCP_STREAM = 1, NEXA_TCP_LISTENER = 2 };
+enum { NEXA_TCP_STREAM = 1, NEXA_TCP_LISTENER = 2, NEXA_UDP_SOCKET = 3 };
 
 typedef struct {
     nx_socket sock;
@@ -1901,6 +1902,408 @@ int64_t nexa_tcp_local_port(int64_t handle) {
         return -1;
     }
     return ntohs(address.sin_port);
+}
+
+
+/* -- socket timeouts, binary TCP, UDP, DNS (v0.7.0) --------------- */
+
+/* SO_RCVTIMEO + SO_SNDTIMEO; 0 clears (block forever). */
+static int nx_set_socket_timeout(nx_socket sock, int64_t millis,
+                                 char **error_out) {
+    if (millis < 0) {
+        char message[64];
+        snprintf(message, sizeof(message), "invalid timeout %lld",
+                 (long long)millis);
+        *error_out = nexa_str_dup(message);
+        return 0;
+    }
+#if defined(_WIN32)
+    DWORD timeout = millis > 0xFFFFFFFFLL ? 0xFFFFFFFFu : (DWORD)millis;
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout,
+                   sizeof(timeout)) != 0 ||
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout,
+                   sizeof(timeout)) != 0) {
+#else
+    struct timeval timeout;
+    timeout.tv_sec = (time_t)(millis / 1000);
+    timeout.tv_usec = (millis % 1000) * 1000;
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                   sizeof(timeout)) != 0 ||
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                   sizeof(timeout)) != 0) {
+#endif
+        *error_out = nx_socket_error();
+        return 0;
+    }
+    return 1;
+}
+
+static int nexa_socket_set_timeout(int64_t handle, int kind, int64_t millis,
+                                   const char *what, char **error_out) {
+    nx_socket sock = nexa_tcp_socket(handle, kind);
+    if (sock == NX_INVALID_SOCKET) {
+        char message[80];
+        snprintf(message, sizeof(message), "invalid %s handle %lld", what,
+                 (long long)handle);
+        *error_out = nexa_str_dup(message);
+        return 0;
+    }
+    return nx_set_socket_timeout(sock, millis, error_out);
+}
+
+int nexa_tcp_set_timeout(int64_t handle, int64_t millis, char **error_out) {
+    return nexa_socket_set_timeout(handle, NEXA_TCP_STREAM, millis, "stream",
+                                   error_out);
+}
+
+int nexa_udp_set_timeout(int64_t handle, int64_t millis, char **error_out) {
+    return nexa_socket_set_timeout(handle, NEXA_UDP_SOCKET, millis,
+                                   "UDP socket", error_out);
+}
+
+/* Copy a Vector<i64> of bytes (0..255 each) into a fresh buffer.
+ * Returns NULL with *error_out set on an out-of-range element. */
+static unsigned char *nexa_bytes_from_vector(void *vector, size_t *len_out,
+                                             char **error_out) {
+    int64_t count = nexa_vec_len(vector);
+    unsigned char *buffer =
+        (unsigned char *)nexa_alloc(count > 0 ? count : 1);
+    for (int64_t i = 0; i < count; i++) {
+        int64_t byte = nexa_vec_get_i64(vector, i);
+        if (byte < 0 || byte > 255) {
+            char message[80];
+            snprintf(message, sizeof(message),
+                     "byte value %lld out of range 0..255", (long long)byte);
+            *error_out = nexa_str_dup(message);
+            nexa_free_owned(buffer);
+            return NULL;
+        }
+        buffer[i] = (unsigned char)byte;
+    }
+    *len_out = (size_t)count;
+    return buffer;
+}
+
+int nexa_tcp_send_bytes(int64_t handle, void *bytes, char **error_out) {
+    nx_socket sock = nexa_tcp_socket(handle, NEXA_TCP_STREAM);
+    if (sock == NX_INVALID_SOCKET) {
+        char message[64];
+        snprintf(message, sizeof(message), "invalid stream handle %lld",
+                 (long long)handle);
+        *error_out = nexa_str_dup(message);
+        return 0;
+    }
+    size_t remaining = 0;
+    unsigned char *buffer = nexa_bytes_from_vector(bytes, &remaining, error_out);
+    if (!buffer) {
+        return 0;
+    }
+    const unsigned char *cursor = buffer;
+    while (remaining > 0) {
+#if defined(_WIN32)
+        int chunk = remaining > 65536 ? 65536 : (int)remaining;
+        int sent = send(sock, (const char *)cursor, chunk, 0);
+        if (sent == SOCKET_ERROR) {
+#else
+        ssize_t sent = send(sock, cursor, remaining, 0);
+        if (sent < 0) {
+#endif
+            if (nx_socket_interrupted()) {
+                continue;
+            }
+            *error_out = nx_socket_error();
+            nexa_free_owned(buffer);
+            return 0;
+        }
+        cursor += sent;
+        remaining -= (size_t)sent;
+    }
+    nexa_free_owned(buffer);
+    return 1;
+}
+
+void *nexa_tcp_recv_bytes(int64_t handle, int64_t max, char **error_out) {
+    nx_socket sock = nexa_tcp_socket(handle, NEXA_TCP_STREAM);
+    if (sock == NX_INVALID_SOCKET) {
+        char message[64];
+        snprintf(message, sizeof(message), "invalid stream handle %lld",
+                 (long long)handle);
+        *error_out = nexa_str_dup(message);
+        return NULL;
+    }
+    if (max < 0) {
+        max = 0;
+    }
+    if (max > 16 * 1024 * 1024) {
+        max = 16 * 1024 * 1024;
+    }
+    char *buffer = (char *)nexa_alloc(max + 1);
+#if defined(_WIN32)
+    int read;
+    do {
+        read = recv(sock, buffer, (int)max, 0);
+    } while (read == SOCKET_ERROR && nx_socket_interrupted());
+    if (read == SOCKET_ERROR) {
+#else
+    ssize_t read;
+    do {
+        read = recv(sock, buffer, (size_t)max, 0);
+    } while (read < 0 && nx_socket_interrupted());
+    if (read < 0) {
+#endif
+        *error_out = nx_socket_error();
+        nexa_free_owned(buffer);
+        return NULL;
+    }
+    void *vector = nexa_vec_new();
+    for (int64_t i = 0; i < read; i++) {
+        nexa_vec_push_i64(vector, (unsigned char)buffer[i]);
+    }
+    nexa_free_owned(buffer);
+    return vector;
+}
+
+int64_t nexa_udp_bind(int64_t port, char **error_out) {
+    if (port < 0 || port > 65535) {
+        char message[64];
+        snprintf(message, sizeof(message), "invalid port %lld",
+                 (long long)port);
+        *error_out = nexa_str_dup(message);
+        return -1;
+    }
+    nx_socket_init();
+    nx_socket sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock == NX_INVALID_SOCKET) {
+        *error_out = nx_socket_error();
+        return -1;
+    }
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons((uint16_t)port);
+    if (bind(sock, (struct sockaddr *)&address, sizeof(address)) != 0) {
+        *error_out = nx_socket_error();
+        nx_socket_close(sock);
+        return -1;
+    }
+    return nexa_tcp_register(sock, NEXA_UDP_SOCKET);
+}
+
+int nexa_udp_send_to(int64_t handle, const char *host, int64_t port,
+                     void *bytes, char **error_out) {
+    nx_socket sock = nexa_tcp_socket(handle, NEXA_UDP_SOCKET);
+    if (sock == NX_INVALID_SOCKET) {
+        char message[64];
+        snprintf(message, sizeof(message), "invalid UDP socket handle %lld",
+                 (long long)handle);
+        *error_out = nexa_str_dup(message);
+        return 0;
+    }
+    if (port < 0 || port > 65535) {
+        char message[64];
+        snprintf(message, sizeof(message), "invalid port %lld",
+                 (long long)port);
+        *error_out = nexa_str_dup(message);
+        return 0;
+    }
+    size_t len = 0;
+    unsigned char *buffer = nexa_bytes_from_vector(bytes, &len, error_out);
+    if (!buffer) {
+        return 0;
+    }
+    nx_socket_init();
+    char port_text[16];
+    snprintf(port_text, sizeof(port_text), "%lld", (long long)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_family = AF_UNSPEC;
+    struct addrinfo *results = NULL;
+    int status = getaddrinfo(host ? host : "", port_text, &hints, &results);
+    if (status != 0) {
+        *error_out = nexa_str_dup(gai_strerror(status));
+        nexa_free_owned(buffer);
+        return 0;
+    }
+    int sent_ok = 0;
+    char *last_error = NULL;
+    for (struct addrinfo *entry = results; entry && !sent_ok;
+         entry = entry->ai_next) {
+#if defined(_WIN32)
+        int sent = sendto(sock, (const char *)buffer, (int)len, 0,
+                          entry->ai_addr, (nx_socklen)entry->ai_addrlen);
+        if (sent != SOCKET_ERROR) {
+#else
+        ssize_t sent = sendto(sock, buffer, len, 0, entry->ai_addr,
+                              (nx_socklen)entry->ai_addrlen);
+        if (sent >= 0) {
+#endif
+            sent_ok = 1;
+        } else {
+            nexa_free_owned(last_error);
+            last_error = nx_socket_error();
+        }
+    }
+    freeaddrinfo(results);
+    nexa_free_owned(buffer);
+    if (!sent_ok) {
+        *error_out = last_error ? last_error : nexa_str_dup("send failed");
+        return 0;
+    }
+    nexa_free_owned(last_error);
+    return 1;
+}
+
+/* Replaces `out` (a Vector<i64>) with the datagram bytes and
+ * returns the peer as an owned "ip:port" string ("[ip]:port" for
+ * IPv6, matching the VM). NULL + *error_out on failure. */
+char *nexa_udp_recv_from(int64_t handle, int64_t max, void *out,
+                         char **error_out) {
+    nx_socket sock = nexa_tcp_socket(handle, NEXA_UDP_SOCKET);
+    if (sock == NX_INVALID_SOCKET) {
+        char message[64];
+        snprintf(message, sizeof(message), "invalid UDP socket handle %lld",
+                 (long long)handle);
+        *error_out = nexa_str_dup(message);
+        return NULL;
+    }
+    if (max < 0) {
+        max = 0;
+    }
+    if (max > 16 * 1024 * 1024) {
+        max = 16 * 1024 * 1024;
+    }
+    char *buffer = (char *)nexa_alloc(max + 1);
+    struct sockaddr_storage peer;
+    nx_socklen peer_len = sizeof(peer);
+#if defined(_WIN32)
+    int read;
+    do {
+        peer_len = sizeof(peer);
+        read = recvfrom(sock, buffer, (int)max, 0,
+                        (struct sockaddr *)&peer, &peer_len);
+    } while (read == SOCKET_ERROR && nx_socket_interrupted());
+    if (read == SOCKET_ERROR) {
+#else
+    ssize_t read;
+    do {
+        peer_len = sizeof(peer);
+        read = recvfrom(sock, buffer, (size_t)max, 0,
+                        (struct sockaddr *)&peer, &peer_len);
+    } while (read < 0 && nx_socket_interrupted());
+    if (read < 0) {
+#endif
+        *error_out = nx_socket_error();
+        nexa_free_owned(buffer);
+        return NULL;
+    }
+    NexaVector *vector = (NexaVector *)out;
+    vector->len = 0;
+    for (int64_t i = 0; i < read; i++) {
+        nexa_vec_push_i64(out, (unsigned char)buffer[i]);
+    }
+    nexa_free_owned(buffer);
+    char ip[64];
+    unsigned port = 0;
+    const void *addr = NULL;
+    if (peer.ss_family == AF_INET) {
+        struct sockaddr_in *in = (struct sockaddr_in *)&peer;
+        addr = &in->sin_addr;
+        port = ntohs(in->sin_port);
+    } else if (peer.ss_family == AF_INET6) {
+        struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)&peer;
+        addr = &in6->sin6_addr;
+        port = ntohs(in6->sin6_port);
+    }
+    if (!addr || !inet_ntop(peer.ss_family, addr, ip, sizeof(ip))) {
+        snprintf(ip, sizeof(ip), "unknown");
+    }
+    char text[96];
+    if (peer.ss_family == AF_INET6) {
+        snprintf(text, sizeof(text), "[%s]:%u", ip, port);
+    } else {
+        snprintf(text, sizeof(text), "%s:%u", ip, port);
+    }
+    return nexa_str_dup(text);
+}
+
+int nexa_udp_close(int64_t handle) {
+    nx_mutex_lock(&nexa_tcp_mutex);
+    int closed = 0;
+    if (handle >= 1 && (size_t)handle <= nexa_tcp_count) {
+        NexaTcpEntry *entry = &nexa_tcp_entries[handle - 1];
+        if (entry->used && entry->kind == NEXA_UDP_SOCKET) {
+            entry->used = 0;
+            nx_socket_close(entry->sock);
+            closed = 1;
+        }
+    }
+    nx_mutex_unlock(&nexa_tcp_mutex);
+    return closed;
+}
+
+int64_t nexa_udp_local_port(int64_t handle) {
+    nx_socket sock = nexa_tcp_socket(handle, NEXA_UDP_SOCKET);
+    if (sock == NX_INVALID_SOCKET) {
+        return -1;
+    }
+    struct sockaddr_in address;
+    nx_socklen len = sizeof(address);
+    if (getsockname(sock, (struct sockaddr *)&address, &len) != 0) {
+        return -1;
+    }
+    return ntohs(address.sin_port);
+}
+
+/* All resolved IP addresses for `host`, deduplicated in resolver
+ * order, as a Vector<String>. NULL + *error_out on failure. */
+void *nexa_dns_lookup(const char *host, char **error_out) {
+    nx_socket_init();
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    struct addrinfo *results = NULL;
+    int status = getaddrinfo(host ? host : "", "0", &hints, &results);
+    if (status != 0) {
+        *error_out = nexa_str_dup(gai_strerror(status));
+        return NULL;
+    }
+    void *vector = nexa_vec_new();
+    for (struct addrinfo *entry = results; entry; entry = entry->ai_next) {
+        char ip[64];
+        const void *addr = NULL;
+        if (entry->ai_family == AF_INET) {
+            addr = &((struct sockaddr_in *)entry->ai_addr)->sin_addr;
+        } else if (entry->ai_family == AF_INET6) {
+            addr = &((struct sockaddr_in6 *)entry->ai_addr)->sin6_addr;
+        }
+        if (!addr || !inet_ntop(entry->ai_family, addr, ip, sizeof(ip))) {
+            continue;
+        }
+        int duplicate = 0;
+        for (int64_t i = 0; i < nexa_vec_len(vector); i++) {
+            NexaVector *items = (NexaVector *)vector;
+            if (strcmp(((char **)items->data)[i], ip) == 0) {
+                duplicate = 1;
+                break;
+            }
+        }
+        if (!duplicate) {
+            nexa_vec_push_str(vector, nexa_str_dup(ip));
+        }
+    }
+    freeaddrinfo(results);
+    if (nexa_vec_len(vector) == 0) {
+        char message[256];
+        snprintf(message, sizeof(message), "could not resolve %s",
+                 host ? host : "");
+        *error_out = nexa_str_dup(message);
+        nexa_vec_drop_str(vector);
+        return NULL;
+    }
+    return vector;
 }
 
 char *nexa_char_to_string(int32_t codepoint) {

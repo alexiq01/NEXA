@@ -21,6 +21,7 @@ use nexa_vm::{VmConfig, VmError};
 
 use crate::format::{format_source, item_signature, method_signature_text};
 use crate::project::{collect_nx_files, is_project_dir, resolve, Resolved};
+use crate::templates::{template_files, TEMPLATES};
 
 /// CLI version, from the workspace package version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -32,6 +33,8 @@ Usage: nexac <command> [options] [file|dir]
 
 Commands:
     init <name> [--path dir]     Scaffold a new project
+    new <name> [--template cli|web|android|desktop|apple]
+                                 Scaffold an app from a template
     check [file|dir]             Type/ownership check only
     build [--target vm|native]   Build .nxbc (vm, default) or an executable
           [-o out] [file|dir]
@@ -65,6 +68,17 @@ Exit codes: 0 ok, 1 compile/runtime error, 2 usage error.
 
 fn command_help(command: &str) -> Option<&'static str> {
     Some(match command {
+        "new" => {
+            "\
+Usage: nexac new <name> [--template cli|web|android|desktop|apple] [--path dir]
+
+Scaffold an app from an embedded template (default cli). cli and
+web projects run with nexac alone; android/desktop/apple generate
+shell projects (Kotlin/WebView, Electron, SwiftUI) whose building
+and signing need the platform toolchain — see the generated README
+and docs/targets.md. Refuses to overwrite a non-empty directory.
+"
+        }
         "init" => {
             "\
 Usage: nexac init <name> [--path dir]
@@ -232,8 +246,8 @@ Print the nexac version (also --version / -V).
 }
 
 const COMMANDS: &[&str] = &[
-    "init", "check", "build", "run", "compile", "test", "fmt", "bench", "doc", "add", "update",
-    "tree", "target", "lsp", "debug", "version", "help",
+    "init", "new", "check", "build", "run", "compile", "test", "fmt", "bench", "doc", "add",
+    "update", "tree", "target", "lsp", "debug", "version", "help",
 ];
 
 /// Closest candidate within edit distance 2 (or a prefix of one),
@@ -291,8 +305,8 @@ pub fn run(args: &[String]) -> i32 {
             println!("nexac {VERSION}");
             0
         }
-        "init" | "check" | "build" | "run" | "compile" | "test" | "fmt" | "bench" | "doc"
-        | "add" | "update" | "tree" | "target" | "lsp" | "debug" => {
+        "init" | "new" | "check" | "build" | "run" | "compile" | "test" | "fmt" | "bench"
+        | "doc" | "add" | "update" | "tree" | "target" | "lsp" | "debug" => {
             if wants_help(rest) {
                 if let Some(help) = command_help(command) {
                     print!("{help}");
@@ -301,6 +315,7 @@ pub fn run(args: &[String]) -> i32 {
             }
             match command.as_str() {
                 "init" => cmd_init(rest),
+                "new" => cmd_new(rest),
                 "check" => cmd_check(rest),
                 "build" => cmd_build(rest),
                 "run" => cmd_run(rest),
@@ -356,12 +371,14 @@ struct Opts {
     check: bool,
     path: Option<PathBuf>,
     index: Option<String>,
+    template: Option<String>,
     program_args: Vec<String>,
 }
 
 /// Parse options; `allowed` names the flags this command accepts
 /// ("target", "output", "emit", "runs", "check", "path", "index").
 /// Errors are usage errors (exit 2 at the call site).
+#[allow(clippy::too_many_lines)] // one arm per flag; splitting hurts readability
 fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
     let mut opts = Opts::default();
     let mut i = 0;
@@ -431,6 +448,9 @@ fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             "--index" if allowed.contains(&"index") => {
                 opts.index = Some(take_value("--index")?);
             }
+            "--template" if allowed.contains(&"template") => {
+                opts.template = Some(take_value("--template")?);
+            }
             _ if flag.starts_with('-') && flag != "-" => {
                 let spellings: Vec<&str> = allowed
                     .iter()
@@ -442,6 +462,7 @@ fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
                         "check" => "--check",
                         "path" => "--path",
                         "index" => "--index",
+                        "template" => "--template",
                         _ => "--help",
                     })
                     .chain(["--help"])
@@ -641,6 +662,67 @@ fn cmd_init(args: &[String]) -> i32 {
     }
     println!("created project `{name}` in {}", dir.display());
     println!("next: cd {} && nexac run", dir.display());
+    0
+}
+
+fn cmd_new(args: &[String]) -> i32 {
+    let opts = match parse_opts(args, &["path", "template"]) {
+        Ok(opts) => opts,
+        Err(message) => return usage_error("new", &message),
+    };
+    if opts.positional.len() != 1 {
+        return usage_error("new", "expected exactly one project name");
+    }
+    let name = &opts.positional[0];
+    if !valid_package_name(name) {
+        return usage_error(
+            "new",
+            &format!(
+                "invalid package name `{name}` (letters, digits, '-' and '_', starting with a letter)"
+            ),
+        );
+    }
+    let kind = opts.template.as_deref().unwrap_or("cli");
+    let Some(files) = template_files(kind, name, SUPPORTED_EDITION) else {
+        return usage_error(
+            "new",
+            &format!(
+                "unknown template `{kind}` (expected {})",
+                TEMPLATES.join("|")
+            ),
+        );
+    };
+    let dir = match &opts.path {
+        Some(path) if path.is_absolute() => path.clone(),
+        Some(path) => cwd().join(path),
+        None => cwd().join(name),
+    };
+    if dir.is_file() {
+        eprintln!("error: {} exists and is a file", dir.display());
+        return 1;
+    }
+    if dir.is_dir() && std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_some()) {
+        eprintln!(
+            "error: {} already exists and is not empty; refusing to overwrite",
+            dir.display()
+        );
+        return 1;
+    }
+    for (relative, contents) in &files {
+        let path = dir.join(relative);
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("error: cannot create {}: {e}", parent.display());
+                return 1;
+            }
+        }
+        if let Err(e) = std::fs::write(&path, contents) {
+            eprintln!("error: cannot write {}: {e}", path.display());
+            return 1;
+        }
+    }
+    println!("created {kind} app `{name}` in {}", dir.display());
+    println!("next: cd {} && nexac run   (see README.md)", dir.display());
     0
 }
 
@@ -2075,7 +2157,7 @@ both
     Enums, Option/Result and `?`, the full stdlib (std::core,
     strings, collections, io, filesystem, math, time, concurrency,
     networking, json, http, crypto, datetime, base64, regex, csv,
-    xml), multi-module programs, ownership
+    xml, web, gui), multi-module programs, ownership
     checking. f-string interpolation and match guards run on both.
     Generics are monomorphized per concrete instantiation on both
     targets; stdlib comparisons/Vector helpers use concrete types

@@ -70,7 +70,16 @@ was declared and what was actually enforced.
 |---|---|---|
 | `timeout` | Enforced: virtual sleep clock + wall clock, `NX0701` | Enforced: watchdog thread, `NX0701`, exit 124 |
 | `memory` | Enforced: cumulative heap-allocation accounting, `NX0701` | Enforced on Linux via `setrlimit(RLIMIT_AS)`; declared-not-enforced elsewhere (warning) |
-| `cpu` | Declared only: scheduler is single-threaded | Declared only: threads are not pinned |
+| `cpu: N cores` | Declared only: scheduler is single-threaded | Declared only: threads are not pinned |
+| `cpu: N instructions` | Enforced: per-task instruction budget (main included), `NX0701`; a spawned task's breach surfaces at `await` as `NX0702` | Declared only: native code has no instruction counter; `timeout` is the native CPU bound |
+
+The instruction budget counts executed bytecode instructions per
+task, so it is deterministic and target-independent in meaning, but
+it is a VM-only enforcement: the same contract on the native target
+is reported as declared-not-enforced, never silently dropped.
+`cpu: N cores` and `cpu: N instructions` are independent slots and
+may coexist in one `resource` block (bytecode format v6 carries the
+budget in the contract trailer).
 
 VM memory accounting is cumulative (never decremented), so it bounds
 total allocation over the run, not live heap size — conservative and

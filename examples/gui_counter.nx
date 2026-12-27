@@ -1,0 +1,68 @@
+module main;
+
+// std::gui counter: a localhost web UI served by NEXA itself.
+//
+// Run it, then open the printed URL in a browser:
+//   nexac run examples/gui_counter.nx
+//   nexac run examples/gui_counter.nx -- 9090   (choose the port)
+//   nexac build examples/gui_counter.nx && ./gui_counter
+//
+// The counter +/- buttons and the name input are synced into the
+// App before the handler runs; the handler only reacts to the
+// "add" and "clear" buttons and refreshes the status label. This
+// is a development UI in your browser, not native widgets — see
+// the honest limits at the top of std/gui.nx.
+
+use std::gui;
+use std::io;
+use std::strings;
+
+fn refresh(app: &mut gui::App) {
+    let count = gui::number(app, &"count");
+    gui::set_text(app, &"status", &f"Counter is {count}. Type a name and press Add.");
+}
+
+fn main() -> i32 {
+    var port: i64 = 8080;
+    if io::arg_count() > 0 {
+        match strings::parse_int(&io::arg(0)) {
+            Some(value) => {
+                port = value;
+            }
+            None => {
+                print("usage: gui_counter [port]");
+                return 2;
+            }
+        }
+    }
+
+    var app = gui::new(&"NEXA GUI counter");
+    gui::label(&mut app, &"status", &"Counter is 0. Type a name and press Add.");
+    gui::counter(&mut app, &"count", &"Count", 0);
+    gui::text_input(&mut app, &"name", &"Name", &"");
+    gui::button(&mut app, &"add", &"Add name to list");
+    gui::button(&mut app, &"clear", &"Clear list");
+    gui::list(&mut app, &"names", &"Names");
+
+    var code: i32 = 0;
+    match gui::serve(&mut app, port, |app, event| {
+        if event.id == "add" {
+            let name = strings::trim(&gui::value(app, &"name"));
+            if strings::len(&name) > 0 {
+                gui::add_item(app, &"names", &name);
+                gui::set_value(app, &"name", &"");
+            }
+        }
+        if event.id == "clear" {
+            gui::clear_list(app, &"names");
+        }
+        refresh(app);
+    }) {
+        Ok(_) => {}
+        Err(message) => {
+            print(message);
+            code = 1;
+        }
+    }
+    return code;
+}

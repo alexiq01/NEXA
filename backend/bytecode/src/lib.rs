@@ -4,7 +4,9 @@
 //! format v3 adds the `Intrinsic` instruction backing the standard
 //! library and a `Vector` aggregate kind; format v4 adds closures;
 //! format v5 adds the structured-concurrency timeout instructions
-//! `ChannelTryRecv`, `ChannelRecvTimeout` and `TaskAwaitTimeout`).
+//! `ChannelTryRecv`, `ChannelRecvTimeout` and `TaskAwaitTimeout`;
+//! format v6 adds the `cpu` instruction budget to the resource
+//! contract trailer).
 //!
 //! Layout choice: the format and the MIR-to-bytecode compiler live in
 //! `backend/bytecode` (next to `backend/llvm`, the other backend), and
@@ -32,7 +34,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 pub const MAGIC: &[u8; 4] = b"NXBC";
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 
 /// Operand type tag carried by arithmetic/print/cast instructions so the
 /// VM applies the exact width, signedness and formatting of the source
@@ -956,6 +958,7 @@ impl Module {
             self.resources.memory_bytes,
             self.resources.cpu_cores,
             self.resources.timeout_ms,
+            self.resources.cpu_instructions,
         ] {
             out.extend_from_slice(&limit.unwrap_or(u64::MAX).to_le_bytes());
         }
@@ -1037,7 +1040,7 @@ impl Module {
             });
         }
         let entry_raw = reader.u32()?;
-        let mut limits = [None, None, None];
+        let mut limits = [None, None, None, None];
         for limit in &mut limits {
             let raw = u64::from_le_bytes(reader.take(8)?.try_into().unwrap_or([0; 8]));
             *limit = (raw != u64::MAX).then_some(raw);
@@ -1054,6 +1057,7 @@ impl Module {
                 memory_bytes: limits[0],
                 cpu_cores: limits[1],
                 timeout_ms: limits[2],
+                cpu_instructions: limits[3],
             },
         })
     }

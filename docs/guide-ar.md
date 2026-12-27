@@ -472,3 +472,13 @@ fn main() -> i32 {
 
 - `std::regex` تعبيرات نمطية، `std::csv`، `std::xml` — أمثلة بـ`examples/stdlib/`.
 - إصلاحات أمان LSP/NPMX/debugger وتشخيص variant غامض بالـStudio.
+
+## جديد بـ0.7.0: ويب وتطبيقات وشبكات
+
+- `std::web` سيرفر HTTP: routing وJSON وملفات ثابتة وWebSocket؛
+  مثال `examples/web_app/` متحقق بـcurl على VM وnative.
+- `nexac new <name> --template cli|web|android|desktop|apple`
+  قوالب تطبيقات؛ كل قلب NEXA بيها يترجم، والهياكل تحتاج أدوات
+  المنصة للبناء/التوقيع (Apple يحتاج Mac، غير متحقق).
+- شبكات UDP وDNS ومهلات TCP، وواجهات `std::gui` محلية.
+- عقد `cpu: N instructions` صار مفروضاً على الـVM لكل مهمة.

@@ -1,4 +1,4 @@
-# NEXA Studio v0.5.0
+# NEXA Studio v0.6.0
 
 <p align="center"><img src="assets/logo.jpg" alt="NEXA logo" width="360"></p>
 

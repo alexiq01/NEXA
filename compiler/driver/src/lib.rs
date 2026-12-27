@@ -173,6 +173,8 @@ pub const STDLIB_MODULES: &[(&str, &str)] = &[
     ("regex", include_str!("../../../std/regex.nx")),
     ("csv", include_str!("../../../std/csv.nx")),
     ("xml", include_str!("../../../std/xml.nx")),
+    ("web", include_str!("../../../std/web.nx")),
+    ("gui", include_str!("../../../std/gui.nx")),
 ];
 
 /// Names of the standard-library modules (`std::<name>`).

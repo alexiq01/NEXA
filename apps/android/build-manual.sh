@@ -23,7 +23,7 @@ sed 's|<manifest |<manifest package="iq.daj.nexastudio" |' \
   --java "$OUT/gen" \
   -A app/src/main/assets \
   --min-sdk-version 26 --target-sdk-version 35 \
-  --version-code 3 --version-name 1.2.0 \
+  --version-code 4 --version-name 1.3.0 \
   "$OUT/compiled.zip"
 
 "$JAVA_HOME/bin/javac" -source 17 -target 17 -cp "$ANDROID_JAR" -d "$OUT/classes" \
