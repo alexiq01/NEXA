@@ -2035,7 +2035,12 @@ fn http_get_loopback_vm_and_native() {
     let requests = server.join().expect("http server");
     assert_eq!(stdout, "200 hello-http\n");
     assert!(
-        requests[0].starts_with("GET /hello HTTP/1.0\r\n"),
+        requests[0].starts_with("GET /hello HTTP/1.1\r\n"),
+        "{:?}",
+        requests[0]
+    );
+    assert!(
+        requests[0].contains("\r\nUser-Agent: nexa-http\r\n"),
         "{:?}",
         requests[0]
     );
@@ -2046,7 +2051,8 @@ fn http_get_loopback_vm_and_native() {
         let requests = server.join().expect("http server");
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(stdout, "200 hello-http\n");
-        assert!(requests[0].starts_with("GET /hello HTTP/1.0\r\n"));
+        assert!(requests[0].starts_with("GET /hello HTTP/1.1\r\n"));
+        assert!(requests[0].contains("\r\nUser-Agent: nexa-http\r\n"));
     } else {
         let _ = TcpStream::connect(("127.0.0.1", port));
         let _ = server.join();
@@ -2645,27 +2651,23 @@ fn trait_diagnostics() {
     let text = diagnostics_text(&loaded);
     assert!(text.contains("generic traits are not supported"), "{text}");
     assert!(text.contains("must take `self: &Self`"), "{text}");
-    // dyn Trait / async fn get explicit diagnostics.
+    // Bare dyn is a diagnostic; &dyn Trait and async fn are supported.
     let loaded = load(
         "module main;
          trait Area { fn area(self: &Self) -> f64; }
-         fn main() -> i32 { let x: &dyn Area = todo; return 0; }",
+         fn main() -> i32 { let x: dyn Area = todo; return 0; }",
     );
     assert!(
-        diagnostics_text(&loaded).contains("`dyn Trait` trait objects are not supported"),
+        diagnostics_text(&loaded).contains("bare `dyn Trait`"),
         "{}",
         diagnostics_text(&loaded)
     );
     let loaded = load(
         "module main;
          async fn work() -> i64 { return 1; }
-         fn main() -> i32 { return 0; }",
+         fn main() -> i32 { print(await work()); return 0; }",
     );
-    assert!(
-        diagnostics_text(&loaded).contains("`async fn` is not supported"),
-        "{}",
-        diagnostics_text(&loaded)
-    );
+    assert!(!loaded.has_errors(), "{}", diagnostics_text(&loaded));
 }
 
 #[test]
@@ -3367,4 +3369,528 @@ fn web_app_example_typechecks() {
         "web_app example diagnostics:\n{}",
         diagnostics_text(&loaded)
     );
+}
+
+// ---------------------------------------------------------------------
+// v1.0 language core: dyn Trait, async fn, recursive closures,
+// diverging match/if tail regression.
+// ---------------------------------------------------------------------
+
+#[test]
+fn differential_dyn_trait_objects() {
+    let source = include_str!("../../../examples/dyn_trait.nx");
+    assert_differential(source, "square\n9\nrect\n10\n19\n11\n12\n12\n");
+}
+
+#[test]
+fn differential_async_await() {
+    let source = include_str!("../../../examples/async_await.nx");
+    assert_differential(source, "42\n40\n10\n");
+}
+
+#[test]
+fn differential_recursive_closure() {
+    assert_differential(
+        r#"
+module main;
+fn main() -> i32 {
+    let fib: fn(i64) -> i64 = |n| {
+        if n < 2 { return n; }
+        return fib(n - 1) + fib(n - 2);
+    };
+    print(fib(15));
+    let label: String = "fact";
+    let fact: fn(i64) -> i64 = |n| {
+        if n <= 1 { return 1; }
+        return n * fact(n - 1);
+    };
+    print(label);
+    print(fact(10));
+    return 0;
+}
+"#,
+        "610\nfact\n3628800\n",
+    );
+}
+
+#[test]
+fn differential_diverging_match_and_if_tail_return() {
+    // Regression: `return 0;` inside a match arm used to generate
+    // invalid LLVM (`i64` temp stored into the `i32` return place).
+    assert_differential(
+        r"
+module main;
+fn classify(x: i64) -> i32 {
+    match x {
+        1 => { return 10; }
+        _ => { return 20; }
+    }
+}
+fn main() -> i32 {
+    let x = 1;
+    print(classify(x));
+    print(classify(9));
+    if x == 1 {
+        return 0;
+    } else {
+        return 1;
+    }
+}
+",
+        "10\n20\n",
+    );
+}
+
+#[test]
+fn dyn_and_async_diagnostics() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "module main;\ntrait Area { fn area(self: &Self) -> i64; }\nfn f(x: dyn Area) {}\nfn main() -> i32 { return 0; }",
+            "NX0104",
+        ),
+        (
+            "module main;\ntrait Bad { fn dup(self: &Self) -> Self; }\nstruct S { n: i64 }\nimpl Bad for S { fn dup(self: &Self) -> Self { return S { n: self.n }; } }\nfn f(x: &dyn Bad) {}\nfn main() -> i32 { return 0; }",
+            "NX0231",
+        ),
+        (
+            "module main;\ntrait Area { fn area(self: &Self) -> i64; }\nstruct S { n: i64 }\nfn f(x: &dyn Area) {}\nfn main() -> i32 { let s = S { n: 1 }; f(&s); return 0; }",
+            "NX0229",
+        ),
+        (
+            "module main;\nasync fn work() -> i64 { return 1; }\nfn main() -> i32 { let f = work; return 0; }",
+            "NX0217",
+        ),
+    ];
+    for (source, code) in cases {
+        let loaded = load(source);
+        let text = diagnostics_text(&loaded);
+        assert!(text.contains(code), "expected {code} in:\n{text}");
+    }
+}
+
+#[test]
+fn differential_dyn_generic_and_nested() {
+    assert_differential(
+        r"
+module main;
+trait Area { fn area(self: &Self) -> i64; }
+struct Box<T> { value: T }
+impl<T> Area for Box<T> {
+    fn area(self: &Self) -> i64 { return 7; }
+}
+struct Sq { side: i64 }
+impl Area for Sq {
+    fn area(self: &Self) -> i64 { return self.side * self.side; }
+}
+struct Holder { shape: &dyn Area }
+fn via_generic<T: Area>(x: &T) -> i64 {
+    let d: &dyn Area = x;
+    return d.area();
+}
+fn main() -> i32 {
+    let b = Box { value: 3 };
+    let d: &dyn Area = &b;
+    print(d.area());
+    let sq = Sq { side: 4 };
+    print(via_generic(&sq));
+    let holder = Holder { shape: &sq };
+    print(holder.shape.area());
+    let nested = &holder.shape;
+    print(nested.area());
+    let casted = &sq as &dyn Area;
+    print(casted.area());
+    return 0;
+}
+",
+        "7\n16\n16\n16\n16\n",
+    );
+}
+
+// ---------------------------------------------------------------------
+// std::db / std::zip / std::env / std::process / std::test
+// (v1.0.0 stdlib completion)
+// ---------------------------------------------------------------------
+
+/// The native target dlopens the system libsqlite3; the VM bundles
+/// SQLite. Differential db tests only compare native output when a
+/// system library is actually present to load.
+fn system_sqlite_available() -> bool {
+    if cfg!(windows) {
+        return true; // winsqlite3.dll ships with Windows 10+
+    }
+    [
+        "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0",
+        "/usr/lib/aarch64-linux-gnu/libsqlite3.so.0",
+        "/usr/lib/libsqlite3.so.0",
+        "/usr/lib64/libsqlite3.so.0",
+        "/usr/lib/libsqlite3.dylib",
+        "/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib",
+    ]
+    .iter()
+    .any(|path| std::path::Path::new(path).exists())
+}
+
+#[test]
+fn std_db_sqlite_crud_params_and_transactions() {
+    let source = r#"
+module main;
+use std::db;
+use std::io;
+
+fn main() -> i32 {
+    match db::open(&":memory:") {
+        Ok(database) => {
+            match db::exec0(&database, &"CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score REAL, note TEXT)") {
+                Ok(_) => io::println(&"created"),
+                Err(message) => io::eprintln(&message),
+            }
+            var alice: Vector<String> = ["Alice", "9.5"];
+            var obrien: Vector<String> = ["O'Brien'); DROP TABLE users; --", "7.25"];
+            match db::exec(&database, &"INSERT INTO users (name, score, note) VALUES (?, ?, NULL)", &alice) {
+                Ok(changed) => print(changed),
+                Err(message) => io::eprintln(&message),
+            }
+            match db::exec(&database, &"INSERT INTO users (name, score) VALUES (?, ?)", &obrien) {
+                Ok(changed) => print(changed),
+                Err(message) => io::eprintln(&message),
+            }
+            match db::last_insert_rowid(&database) {
+                Ok(rowid) => print(rowid),
+                Err(message) => io::eprintln(&message),
+            }
+            match db::query0(&database, &"SELECT id, name, score, note FROM users ORDER BY id") {
+                Ok(rows) => {
+                    print(db::row_count(&rows));
+                    print(db::column_count(&rows));
+                    io::println(&db::column_name(&rows, 1));
+                    io::println(&db::cell(&rows, 0, 1));
+                    io::println(&db::cell(&rows, 1, 1));
+                    print(db::cell_is_null(&rows, 0, 3));
+                    match db::cell_i64(&rows, 1, 0) {
+                        Some(value) => print(value),
+                        None => io::println(&"none"),
+                    }
+                    match db::cell_f64(&rows, 0, 2) {
+                        Some(value) => print(value),
+                        None => io::println(&"none"),
+                    }
+                }
+                Err(message) => io::eprintln(&message),
+            }
+            var by_id: Vector<String> = ["2"];
+            match db::query(&database, &"SELECT name FROM users WHERE id = ?", &by_id) {
+                Ok(rows) => io::println(&db::cell(&rows, 0, 0)),
+                Err(message) => io::eprintln(&message),
+            }
+            var update: Vector<String> = ["10", "Alice"];
+            match db::exec(&database, &"UPDATE users SET score = ? WHERE name = ?", &update) {
+                Ok(changed) => print(changed),
+                Err(message) => io::eprintln(&message),
+            }
+            match db::exec(&database, &"DELETE FROM users WHERE id = ?", &by_id) {
+                Ok(changed) => print(changed),
+                Err(message) => io::eprintln(&message),
+            }
+            match db::exec0(&database, &"SELEC oops") {
+                Ok(_) => io::println(&"bad sql accepted"),
+                Err(_) => io::println(&"bad sql rejected"),
+            }
+            match db::begin(&database) {
+                Ok(_) => io::println(&"begin"),
+                Err(message) => io::eprintln(&message),
+            }
+            match db::exec0(&database, &"INSERT INTO users (name) VALUES ('ghost')") {
+                Ok(_) => {
+                }
+                Err(message) => io::eprintln(&message),
+            }
+            match db::rollback(&database) {
+                Ok(_) => io::println(&"rollback"),
+                Err(message) => io::eprintln(&message),
+            }
+            match db::query0(&database, &"SELECT count(*) FROM users") {
+                Ok(rows) => io::println(&db::cell(&rows, 0, 0)),
+                Err(message) => io::eprintln(&message),
+            }
+            print(db::close(&database));
+            print(db::close(&database));
+        }
+        Err(message) => io::eprintln(&message),
+    }
+    return 0;
+}
+"#;
+    let expected = "created\n1\n1\n2\n2\n4\nname\nAlice\nO'Brien'); DROP TABLE users; --\ntrue\n2\n9.5\nO'Brien'); DROP TABLE users; --\n1\n1\nbad sql rejected\nbegin\nrollback\n1\ntrue\nfalse\n";
+    assert_eq!(run_vm(source), expected, "VM output");
+    if system_sqlite_available() {
+        if let Some((stdout, stderr, code)) = run_native(source, &[], "") {
+            assert_eq!(code, 0, "native stderr: {stderr}");
+            assert_eq!(stdout, expected, "native output");
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // embedded zip fixtures dominate
+fn std_zip_round_trip_deflate_read_and_traversal_rejection() {
+    let dir = temp_dir("zip");
+    let archive_path = escape_path_for_nexa_string(&dir.join("out.zip"));
+    let extract_dir = escape_path_for_nexa_string(&dir.join("extracted"));
+    // A deflated archive written by Python zipfile (fox.txt =
+    // "the quick brown fox..." x20, 900 bytes, plus empty.txt),
+    // embedded so the deflate reader is tested against a real
+    // external writer without a zip crate in the test harness.
+    let deflated: &[u8] = &[
+        80, 75, 3, 4, 20, 0, 0, 0, 8, 0, 219, 97, 156, 93, 30, 174, 5, 202, 55, 0, 0, 0, 132, 3, 0,
+        0, 7, 0, 0, 0, 102, 111, 120, 46, 116, 120, 116, 43, 201, 72, 85, 40, 44, 205, 76, 206, 86,
+        72, 42, 202, 47, 207, 83, 72, 203, 175, 80, 200, 42, 205, 45, 40, 86, 200, 47, 75, 45, 82,
+        40, 1, 74, 231, 36, 86, 85, 42, 164, 228, 167, 235, 129, 121, 163, 138, 71, 21, 143, 42,
+        166, 170, 98, 0, 80, 75, 3, 4, 20, 0, 0, 0, 8, 0, 219, 97, 156, 93, 0, 0, 0, 0, 2, 0, 0, 0,
+        0, 0, 0, 0, 9, 0, 0, 0, 101, 109, 112, 116, 121, 46, 116, 120, 116, 3, 0, 80, 75, 1, 2, 20,
+        3, 20, 0, 0, 0, 8, 0, 219, 97, 156, 93, 30, 174, 5, 202, 55, 0, 0, 0, 132, 3, 0, 0, 7, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 102, 111, 120, 46, 116, 120, 116, 80, 75,
+        1, 2, 20, 3, 20, 0, 0, 0, 8, 0, 219, 97, 156, 93, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 9, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 92, 0, 0, 0, 101, 109, 112, 116, 121, 46, 116, 120,
+        116, 80, 75, 5, 6, 0, 0, 0, 0, 2, 0, 2, 0, 108, 0, 0, 0, 133, 0, 0, 0, 0, 0,
+    ];
+    // A stored archive whose only entry is "../evil.txt" (zip-slip).
+    let evil: &[u8] = &[
+        80, 75, 3, 4, 20, 0, 0, 0, 0, 0, 225, 97, 156, 93, 126, 83, 4, 217, 5, 0, 0, 0, 5, 0, 0, 0,
+        11, 0, 0, 0, 46, 46, 47, 101, 118, 105, 108, 46, 116, 120, 116, 112, 119, 110, 101, 100,
+        80, 75, 1, 2, 20, 3, 20, 0, 0, 0, 0, 0, 225, 97, 156, 93, 126, 83, 4, 217, 5, 0, 0, 0, 5,
+        0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 46, 46, 47, 101, 118,
+        105, 108, 46, 116, 120, 116, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 57, 0, 0, 0, 46, 0, 0,
+        0, 0, 0,
+    ];
+    let byte_list = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let source = format!(
+        r#"
+module main;
+use std::filesystem;
+use std::io;
+use std::zip;
+
+fn main() -> i32 {{
+    var archive = zip::new_archive();
+    zip::add_text(&mut archive, &"hello.txt", &"hello zip\n");
+    zip::add_dir(&mut archive, &"sub");
+    zip::add_text(&mut archive, &"sub/nested.txt", &"nested\n");
+    match zip::write(&archive, &"{archive_path}") {{
+        Ok(_) => io::println(&"written"),
+        Err(message) => io::eprintln(&message),
+    }}
+    match zip::list(&"{archive_path}") {{
+        Ok(entries) => {{
+            var i: i64 = 0;
+            while i < __nexa_vec_len(&entries) {{
+                io::print(&entries[i].name);
+                io::print(&" ");
+                print(entries[i].size);
+                i += 1;
+            }}
+        }}
+        Err(message) => io::eprintln(&message),
+    }}
+    match zip::read_entry_text(&"{archive_path}", &"sub/nested.txt") {{
+        Ok(text) => io::print(&text),
+        Err(message) => io::eprintln(&message),
+    }}
+    match zip::extract_all(&"{archive_path}", &"{extract_dir}") {{
+        Ok(count) => print(count),
+        Err(message) => io::eprintln(&message),
+    }}
+    match filesystem::read_file(&"{extract_dir}/hello.txt") {{
+        Ok(content) => io::print(&content),
+        Err(message) => io::eprintln(&message),
+    }}
+    var deflated: Vector<i64> = [{deflated}];
+    match zip::read_entry_bytes(&deflated, &"fox.txt") {{
+        Ok(bytes) => {{
+            print(__nexa_vec_len_i64(&bytes));
+            print(zip::crc32(&bytes));
+        }}
+        Err(message) => io::eprintln(&message),
+    }}
+    match zip::read_entry_bytes(&deflated, &"empty.txt") {{
+        Ok(bytes) => print(__nexa_vec_len_i64(&bytes)),
+        Err(message) => io::eprintln(&message),
+    }}
+    var evil: Vector<i64> = [{evil}];
+    match zip::extract_all_bytes(&evil, &"{extract_dir}") {{
+        Ok(count) => print(count),
+        Err(_) => io::println(&"traversal rejected"),
+    }}
+    match zip::read_entry_text(&"{archive_path}", &"missing.txt") {{
+        Ok(_) => io::println(&"missing accepted"),
+        Err(_) => io::println(&"missing rejected"),
+    }}
+    return 0;
+}}
+"#,
+        deflated = byte_list(deflated),
+        evil = byte_list(evil),
+    );
+    let expected = "written\nhello.txt 10\nsub/ 0\nsub/nested.txt 7\nnested\n2\nhello zip\n900\n3389369886\n0\ntraversal rejected\nmissing rejected\n";
+    assert_eq!(run_vm(&source), expected, "VM output");
+    assert!(
+        !dir.join("evil.txt").exists(),
+        "zip-slip entry must not be written outside the extract dir"
+    );
+    if let Some((stdout, stderr, code)) = run_native(&source, &[], "") {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected, "native output");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn std_process_and_env_capture_exit_codes_and_round_trip() {
+    // echo/false/sleep are real executables on Unix; on Windows
+    // they are shell builtins, so this differential is Unix-only.
+    let source = r#"
+module main;
+use std::env;
+use std::io;
+use std::process;
+
+fn main() -> i32 {
+    var argv: Vector<String> = ["echo", "hello; not a shell"];
+    match process::run(&argv) {
+        Ok(output) => {
+            print(output.exit_code);
+            io::print(&output.stdout);
+            io::print(&output.stderr);
+        }
+        Err(message) => io::eprintln(&message),
+    }
+    var failing: Vector<String> = ["false"];
+    match process::run(&failing) {
+        Ok(output) => print(output.exit_code),
+        Err(message) => io::eprintln(&message),
+    }
+    var missing: Vector<String> = ["nexa-no-such-program-7f3a"];
+    match process::run(&missing) {
+        Ok(_) => io::println(&"missing accepted"),
+        Err(_) => io::println(&"missing rejected"),
+    }
+    var sleeper: Vector<String> = ["sleep", "30"];
+    match process::spawn_child(&sleeper) {
+        Ok(child) => {
+            print(process::kill(&child));
+            match process::wait(&child) {
+                Ok(output) => print(output.exit_code),
+                Err(message) => io::eprintln(&message),
+            }
+            print(process::kill(&child));
+        }
+        Err(message) => io::eprintln(&message),
+    }
+    env::set(&"NEXA_DRIVER_TEST_VAR_7F3A", &"round-trip");
+    io::println(&env::get_or(&"NEXA_DRIVER_TEST_VAR_7F3A", &"unset"));
+    env::remove(&"NEXA_DRIVER_TEST_VAR_7F3A");
+    io::println(&env::get_or(&"NEXA_DRIVER_TEST_VAR_7F3A", &"unset"));
+    print(env::os() != "");
+    print(env::arch() != "");
+    match env::cwd() {
+        Ok(_) => io::println(&"cwd ok"),
+        Err(message) => io::eprintln(&message),
+    }
+    return 0;
+}
+"#;
+    let expected =
+        "0\nhello; not a shell\n1\nmissing rejected\ntrue\n-1\nfalse\nround-trip\nunset\ntrue\ntrue\ncwd ok\n";
+    assert_eq!(run_vm(source), expected, "VM output");
+    if let Some((stdout, stderr, code)) = run_native(source, &[], "") {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, expected, "native output");
+    }
+}
+
+#[test]
+fn std_process_exit_ends_program_with_code() {
+    let source = r#"
+module main;
+use std::io;
+use std::process;
+fn main() -> i32 {
+    io::println(&"before");
+    process::exit(3);
+    io::println(&"after");
+    return 0;
+}
+"#;
+    let loaded = load(source);
+    let output = nexa_driver::run_vm(&loaded, VmConfig::default())
+        .unwrap_or_else(|e| panic!("VM run failed: {e:?}"));
+    assert_eq!(output.stdout, "before\n");
+    assert_eq!(output.exit_code, 3);
+    if let Some((stdout, _stderr, code)) = run_native(source, &[], "") {
+        assert_eq!(stdout, "before\n");
+        assert_eq!(code, 3);
+    }
+}
+
+#[test]
+fn std_test_assertions_and_failure_messages() {
+    assert_differential(
+        include_str!("../../../examples/stdlib/test.nx"),
+        "all assertions passed\n",
+    );
+    let failing = r#"
+module main;
+use std::test;
+fn main() -> i32 {
+    test::assert_eq_i64(3, 4, &"three is four");
+    return 0;
+}
+"#;
+    let loaded = load(failing);
+    match nexa_driver::run_vm(&loaded, VmConfig::default()) {
+        Ok(output) => panic!("failing assertion must not pass: {output:?}"),
+        Err(error) => {
+            let text = format!("{error:?}");
+            assert!(text.contains("three is four: expected 4, got 3"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn std_db_and_zip_examples_match() {
+    let db_expected =
+        "table created\n1\n1\nAlice score=9.5\nO'Brien score=7.25\nrolled back\nusers: 2\ntrue\n";
+    let db_source = include_str!("../../../examples/stdlib/db.nx");
+    assert_eq!(run_vm(db_source), db_expected, "VM db example");
+    if system_sqlite_available() {
+        if let Some((stdout, stderr, code)) = run_native(db_source, &[], "") {
+            assert_eq!(code, 0, "native stderr: {stderr}");
+            assert_eq!(stdout, db_expected, "native db example");
+        }
+    }
+    let dir = temp_dir("zip-example");
+    let zip_path = dir.join("example.zip");
+    let zip_source = include_str!("../../../examples/stdlib/zip.nx");
+    let config = VmConfig {
+        args: vec![zip_path.display().to_string()],
+        ..VmConfig::default()
+    };
+    let zip_expected =
+        "archive written\nhello.txt (20 bytes)\nnotes/ (0 bytes)\nnotes/todo.txt (14 bytes)\nhello from NEXA zip\n";
+    assert_eq!(
+        run_vm_config(zip_source, config),
+        zip_expected,
+        "VM zip example"
+    );
+    if let Some((stdout, stderr, code)) =
+        run_native(zip_source, &[&zip_path.display().to_string()], "")
+    {
+        assert_eq!(code, 0, "native stderr: {stderr}");
+        assert_eq!(stdout, zip_expected, "native zip example");
+    }
 }

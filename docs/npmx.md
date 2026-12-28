@@ -17,7 +17,11 @@ git repository and SHA-256 checksum; `nexac add foo@^1.2` clones
 it with the system `git`, verifies the checksum, and pins the
 exact commit in `nexa.toml`/`nexa.lock`. With no index configured,
 a registry dependency fails with `NX0905` explaining how to
-configure one. There are no workspaces or dev-dependencies yet.
+configure one. A **version solver** picks the highest version of
+each registry package satisfying every requirement (backtracking
+when the highest version's own dependencies dead-end), `nexac
+publish` writes packages into a local index, and `nexac search`
+lists it. There are no workspaces or dev-dependencies yet.
 
 ## Packages and projects
 
@@ -140,11 +144,21 @@ requirer.
 - **Diamonds deduplicate**: the same package (same directory)
   reached through several paths is one package; every requirement
   on it is recorded and checked.
-- **Conflicts are errors, never a silent pick**: two different
-  directories claiming one package name fail with `NX0903`
-  listing every requirement (`app` requires X, `wrapper` requires
-  Y). There is no version solver — a name pins exactly one
-  package.
+- **Registry versions are solved, not first-come**: before
+  anything is cloned, the solver collects registry requirements
+  from the root project, from path dependencies (manifests read in
+  place, recursively) and from index `dependencies` metadata, then
+  backtracks highest-version-first to a set satisfying *all* of
+  them. So `app` requiring `helper "^1.2"` plus `wrapper`
+  requiring `helper "<1.3"` resolves helper 1.2.0 even when 1.5.0
+  is listed — and if wrapper 2.0.0's dependencies dead-end, a
+  lower wrapper that works is chosen instead of failing.
+- **Conflicts are errors, never a silent pick**: an unsatisfiable
+  requirement set fails with `NX0903` listing every requirement
+  and the listed versions; two different directories claiming one
+  package name (path/git) fail the same way. One version per
+  package name per project remains the rule — the solver finds
+  that version.
 - **Cycles are errors** (`NX0904`) with the full chain:
   `app -> aaa -> bbb -> aaa`. A package depending on itself, or
   back on the root project, is a cycle too.
@@ -156,10 +170,15 @@ requirer.
   branch; default: the repository's `HEAD` at clone time). The
   resolved commit and, when declared, the `checksum` pin are
   verified on every resolution.
-- **Registry dependencies** select the highest index version
-  matching the constraint, then behave exactly like a git
-  dependency on that entry, with the index checksum as the pin.
-  Transitive registry dependencies use the root project's index.
+- **Registry dependencies** use the solver-chosen index version
+  (highest satisfying every requirement the solver could see),
+  then behave exactly like a git dependency on that entry, with
+  the index checksum as the pin. Transitive registry dependencies
+  use the root project's index. A registry requirement discovered
+  only after a git checkout (not in the index metadata) falls back
+  to highest-matching selection; if it contradicts the solver's
+  pick, resolution fails with `NX0903` explaining which
+  requirement was invisible and why.
 
 ## The lockfile: `nexa.lock`
 
@@ -241,7 +260,20 @@ name = "mathlib"
 version = "1.3.0"
 git = "file:///srv/repos/mathlib.git"
 checksum = "sha256:<64 hex>"
+dependencies = ["helper ^1.2", "other >=1, <2"]  # optional, for the solver
 ```
+
+The optional `dependencies` array mirrors the package's registry
+dependencies (`"name constraint"`, or a bare `"name"` for any
+version) so the solver can choose compatible versions from the
+index alone. `nexac publish` writes it automatically. Hand-written
+entries may omit it: that version is then treated as
+dependency-free by the solver, the manifest found after checkout
+remains the ground truth, and a registry dependency discovered
+only there still resolves (highest matching, conflicts
+diagnosed). Metadata that disagrees with the manifest is an index
+authoring error: keep them in sync, or publish instead of
+hand-writing.
 
 The checksum is the package checksum described under the lockfile
 (SHA-256 over `nexa.toml` + `src/**/*.nx`); publish it from the
@@ -254,7 +286,7 @@ differently from the entry checksum, `NX0911`.
 
 Where NPMX looks for the index, in order:
 
-1. `nexac add --index <path|file://...>` (add only),
+1. `--index <path|file://...>` (`add`/`publish`/`search`),
 2. the `NEXA_INDEX` environment variable,
 3. `[registry] index` in the root project's `nexa.toml`
    (relative to the project, or a `file://` URL),
@@ -304,6 +336,66 @@ package that is already a dependency replaces its entry (an
 upgrade). On any failure `nexa.toml` is left unchanged. Because
 the manifest entry is self-contained, later builds need neither
 the index nor the network — only the cache (or a re-clone).
+
+## `nexac publish` and `nexac search`
+
+```sh
+nexac publish --index ../registry/nexa-index.toml   # in a library package
+nexac publish --dry-run                             # print the entry, write nothing
+nexac search math --index ../registry/nexa-index.toml
+```
+
+`publish` packages the library in the current directory (or the
+directory argument) into a local registry: it copies `nexa.toml`
++ `src/**/*.nx` (+ `README.md` when present — exactly the
+checksum-covered sources) to `packages/<name>-<version>/` beside
+the index file, commits them there as a small git repository
+(identity pinned to `NPMX <npmx@localhost>`, never your git
+config), and appends the `[[package]]` entry with `git =
+"packages/<name>-<version>"`, `rev` = the exact commit, the source
+checksum, and `dependencies` metadata from the manifest's registry
+dependencies. Consumers then resolve it like any other index
+entry; sharing the registry directory (git, a file share) is up
+to you — there is no hosted registry to upload to.
+
+Rules: the package must declare `[package] name` and `version`
+and have `src/lib.nx`; **path dependencies cannot be published**
+(`NX0912` — publish the dependency first and depend on it as a
+registry dependency); git dependencies stay in the published
+manifest (consumers clone them) but are not solver metadata, and
+publish warns about them. Republishing the same name+version is
+refused (`NX0912`) because silently replacing a version other
+projects locked would break the checksum contract; `--force`
+replaces the entry and package directory anyway (those projects
+then fail checksum verification until they re-lock). The index is
+`--index`, else `NEXA_INDEX`, else `[registry] index` in the
+package's `nexa.toml`, else `./nexa-index.toml`, created when
+missing.
+
+`search [query]` lists the index grouped by package, newest
+version first with `(latest)` marked and solver dependencies
+shown; `query` filters names by case-insensitive substring. Exit
+1 when no index is configured or nothing matches.
+
+## The version solver
+
+Requirements are version constraints (`^`, `~`, `>=`, `<=`, `>`,
+`<`, `=`, bare = caret, wildcards, comma ranges — see the table
+above) from three places: the root project's registry
+dependencies, path dependencies' registry dependencies (read in
+place), and index entries' `dependencies` metadata. The solver
+backtracks highest-version-first, so the result is the newest
+compatible set in requirement-discovery order, deterministic for a
+given index. `nexac add` uses the same solver for its single
+package, so adding a package whose newest version needs an
+unsatisfiable dependency picks a lower version that works.
+
+Pre-release versions (`1.0.0-alpha`) and build metadata are
+rejected at parse time everywhere (manifest, constraint, index) —
+never silently ordered. When pre-releases land, the rule belongs
+in constraint matching (a pre-release only matches a constraint
+naming a pre-release of the same `major.minor.patch`); the solver
+itself needs no change.
 
 ## The git cache
 
@@ -356,16 +448,21 @@ exit code 1 (usage errors stay exit 2):
 | `NX0909` | invalid/unreadable registry index (incl. http index)|
 | `NX0910` | git clone/checkout failure or invalid git URL/rev   |
 | `NX0911` | checksum mismatch vs index/manifest pin             |
+| `NX0912` | publish refusal (duplicate, path dep, not a library)|
 
 ## Limits, honestly
 
 - No hosted registry and no network-fetched index: the index is a
-  local file. No workspaces, no dev-dependencies, no features, no
-  general version solver, no pre-release versions.
-- One version per package name per project, by construction. The
-  index picks the highest version matching a single constraint;
-  conflicting requirements from different packages are an error,
-  not a solver problem NPMX pretends to solve.
+  local file, and `publish` writes to a local directory. No
+  workspaces, no dev-dependencies, no features, no pre-release
+  versions.
+- One version per package name per project. The solver sees
+  requirements from the root project, path dependencies and index
+  metadata; a registry requirement hidden inside a git
+  dependency's manifest (no index metadata for it) is resolved
+  highest-matching after checkout and can still conflict
+  (`NX0903`, with the invisible requirement named). Publishing
+  with `nexac publish` keeps the metadata complete.
 - Git checkouts are cached and never refreshed implicitly (see
   "The git cache"); there is no `nexac update` fetch of new branch
   tips — pin a `rev`, or delete the cache entry.

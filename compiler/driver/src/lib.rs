@@ -175,6 +175,11 @@ pub const STDLIB_MODULES: &[(&str, &str)] = &[
     ("xml", include_str!("../../../std/xml.nx")),
     ("web", include_str!("../../../std/web.nx")),
     ("gui", include_str!("../../../std/gui.nx")),
+    ("db", include_str!("../../../std/db.nx")),
+    ("zip", include_str!("../../../std/zip.nx")),
+    ("env", include_str!("../../../std/env.nx")),
+    ("process", include_str!("../../../std/process.nx")),
+    ("test", include_str!("../../../std/test.nx")),
 ];
 
 /// Names of the standard-library modules (`std::<name>`).
@@ -1556,6 +1561,7 @@ impl Rewriter<'_> {
                 }
             }
             TypeKind::Unit => {}
+            TypeKind::Dyn { trait_path } => self.rewrite_path(trait_path, false),
             TypeKind::FnPointer { params, ret, .. } => {
                 for param in params {
                     self.rewrite_type(param);
@@ -1804,6 +1810,7 @@ fn shift_type(ty: &mut Type, base: u32) {
             }
         }
         TypeKind::Unit => {}
+        TypeKind::Dyn { trait_path } => shift_path(trait_path, base),
         TypeKind::FnPointer { params, ret, .. } => {
             for param in params {
                 shift_type(param, base);

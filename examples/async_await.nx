@@ -1,0 +1,29 @@
+module main;
+
+// async fn (v1.0): calling an async function spawns its task
+// eagerly and returns a Task<T> handle; `await` collects the
+// result. This is not a lazy future: work starts at the call,
+// exactly like `spawn` on a `task fn`. `await` also works inside
+// another async function.
+
+async fn double(x: i64) -> i64 {
+    sleep_ms(1);
+    return x * 2;
+}
+
+async fn quadruple(x: i64) -> i64 {
+    let handle = double(x);
+    let doubled = await handle;
+    return doubled * 2;
+}
+
+fn main() -> i32 {
+    // Direct call returns the handle; await it inline.
+    print(await double(21));
+    // Nested await inside an async fn.
+    print(await quadruple(10));
+    // spawn on an async fn is equivalent to calling it.
+    let handle = spawn double(5);
+    print(await handle);
+    return 0;
+}

@@ -14,7 +14,19 @@
 //! git = "https://example.com/mathlib.git"
 //! rev = "v1.2.0"            # optional commit/tag/branch
 //! checksum = "sha256:<64 hex digits>"
+//! dependencies = ["helper ^1.2"]  # optional registry deps, for the solver
 //! ```
+//!
+//! The optional `dependencies` array mirrors the package's
+//! registry dependencies (`"name constraint"`, or a bare `"name"`
+//! for any version) so the version solver ([`crate::solver`]) can
+//! pick a compatible set of versions from the index alone, before
+//! anything is cloned. `nexac publish` writes it automatically;
+//! hand-written entries may omit it, in which case the solver
+//! treats that version as dependency-free and the manifest found
+//! after checkout remains the ground truth (a registry dependency
+//! discovered only there still resolves, to the highest matching
+//! version, with conflicts diagnosed as before).
 //!
 //! A registry dependency (`mathlib = "^1.2"` in `nexa.toml`) is
 //! resolved against the index: the highest listed version matching
@@ -51,7 +63,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::manifest::{parse_string, strip_comment, valid_package_name};
+use crate::manifest::{parse_string, parse_string_array, strip_comment, valid_package_name};
 use crate::semver::{Constraint, Version};
 use crate::sha256::{to_hex, Sha256};
 use crate::PackageError;
@@ -68,6 +80,15 @@ pub struct ResolveOptions {
     pub index: Option<String>,
 }
 
+/// One registry dependency declared by an index entry, mirroring
+/// the package manifest so the solver can work from the index
+/// alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexDependency {
+    pub name: String,
+    pub constraint: Constraint,
+}
+
 /// One `[[package]]` entry of an index file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexEntry {
@@ -78,6 +99,9 @@ pub struct IndexEntry {
     /// `sha256:<hex>` over the package sources; verified after
     /// checkout, before the package is used.
     pub checksum: String,
+    /// Registry dependencies of this version, as declared in the
+    /// index (empty when the entry does not declare them).
+    pub dependencies: Vec<IndexDependency>,
 }
 
 /// A parsed index file.
@@ -174,6 +198,16 @@ pub fn parse_index(text: &str, source: &str) -> Result<Index, PackageError> {
                 format!("key `{}` before the first [[package]]", key.trim()),
             ));
         };
+        if key.trim() == "dependencies" {
+            if partial.dependencies.is_some() {
+                return Err(index_error(source, line_no, "duplicate key `dependencies`"));
+            }
+            partial.dependencies = Some(
+                parse_string_array(value, line_no)
+                    .map_err(|e| index_error(source, line_no, e.message))?,
+            );
+            continue;
+        }
         let slot = match key.trim() {
             "name" => &mut partial.name,
             "version" => &mut partial.version,
@@ -186,7 +220,8 @@ pub fn parse_index(text: &str, source: &str) -> Result<Index, PackageError> {
                     line_no,
                     format!(
                         "unknown key `{other}` in [[package]] \
-                         (supported: `name`, `version`, `git`, `rev`, `checksum`)"
+                         (supported: `name`, `version`, `git`, `rev`, `checksum`, \
+                         `dependencies`)"
                     ),
                 ));
             }
@@ -229,6 +264,7 @@ struct PartialEntry {
     git: Option<String>,
     rev: Option<String>,
     checksum: Option<String>,
+    dependencies: Option<Vec<String>>,
 }
 
 impl PartialEntry {
@@ -274,14 +310,85 @@ impl PartialEntry {
                 format!("checksum of `{name}` must be `sha256:` plus 64 lowercase hex digits"),
             ));
         }
+        let mut dependencies = Vec::new();
+        for text in self.dependencies.unwrap_or_default() {
+            let dependency = parse_index_dependency(&text).map_err(|message| {
+                index_error(source, line, format!("package `{name}`: {message}"))
+            })?;
+            if dependency.name == name {
+                return Err(index_error(
+                    source,
+                    line,
+                    format!("package `{name}` depends on itself"),
+                ));
+            }
+            if dependencies
+                .iter()
+                .any(|other: &IndexDependency| other.name == dependency.name)
+            {
+                return Err(index_error(
+                    source,
+                    line,
+                    format!(
+                        "package `{name}` lists dependency `{}` twice",
+                        dependency.name
+                    ),
+                ));
+            }
+            dependencies.push(dependency);
+        }
         Ok(IndexEntry {
             name,
             version,
             git,
             rev: self.rev,
             checksum,
+            dependencies,
         })
     }
+}
+
+/// Parse one `dependencies` array element: `"name constraint"` or
+/// a bare `"name"` (any version).
+fn parse_index_dependency(text: &str) -> Result<IndexDependency, String> {
+    let text = text.trim();
+    let (name, constraint_text) = match text.split_once(char::is_whitespace) {
+        Some((name, rest)) => (name, rest.trim()),
+        None => (text, "*"),
+    };
+    if !valid_package_name(name) {
+        return Err(format!("invalid dependency name `{name}` in `{text}`"));
+    }
+    let constraint = Constraint::parse(constraint_text)
+        .map_err(|message| format!("invalid constraint for dependency `{name}`: {message}"))?;
+    Ok(IndexDependency {
+        name: name.to_owned(),
+        constraint,
+    })
+}
+
+/// Render one `[[package]]` index entry, as `nexac publish`
+/// appends it. The result parses back with [`parse_index`].
+#[must_use]
+pub fn render_index_entry(entry: &IndexEntry) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("[[package]]\n");
+    let _ = writeln!(out, "name = {}", quote(&entry.name));
+    let _ = writeln!(out, "version = {}", quote(&entry.version.to_string()));
+    let _ = writeln!(out, "git = {}", quote(&entry.git));
+    if let Some(rev) = &entry.rev {
+        let _ = writeln!(out, "rev = {}", quote(rev));
+    }
+    let _ = writeln!(out, "checksum = {}", quote(&entry.checksum));
+    if !entry.dependencies.is_empty() {
+        let deps: Vec<String> = entry
+            .dependencies
+            .iter()
+            .map(|dep| quote(&format!("{} {}", dep.name, dep.constraint.raw)))
+            .collect();
+        let _ = writeln!(out, "dependencies = [{}]", deps.join(", "));
+    }
+    out
 }
 
 /// Where the index for a project comes from, in priority order:
@@ -354,7 +461,7 @@ pub fn resolve_local_git_url(url: &str, base: &Path) -> String {
     )
 }
 
-fn index_path(location: &str, root_dir: &Path) -> Result<PathBuf, PackageError> {
+pub(crate) fn index_path(location: &str, root_dir: &Path) -> Result<PathBuf, PackageError> {
     let location = location.trim();
     if let Some(rest) = location.strip_prefix("file://") {
         // file:///abs/path, file://host/abs/path (host must be empty
@@ -971,6 +1078,57 @@ mod tests {
             let error = parse_index(bad, "test-index").expect_err("rejected");
             assert_eq!(error.code, "NX0909", "{bad:?}: {error}");
         }
+    }
+
+    #[test]
+    fn parses_entry_dependencies_and_renders_roundtrip() {
+        let text = format!(
+            "[[package]]\nname = \"wrapper\"\nversion = \"1.0.0\"\n\
+             git = \"../wrapper\"\nchecksum = \"{CHECKSUM}\"\n\
+             dependencies = [\"helper ^1.2\", \"other >=1, <2\", \"any\"]\n"
+        );
+        let index = parse_index(&text, "test-index").expect("parses");
+        let entry = &index.entries[0];
+        assert_eq!(entry.dependencies.len(), 3);
+        assert_eq!(entry.dependencies[0].name, "helper");
+        assert!(entry.dependencies[0]
+            .constraint
+            .matches(Version::new(1, 5, 0)));
+        assert!(!entry.dependencies[0]
+            .constraint
+            .matches(Version::new(2, 0, 0)));
+        assert!(entry.dependencies[2]
+            .constraint
+            .matches(Version::new(9, 9, 9)));
+        let rendered = render_index_entry(entry);
+        let reparsed = parse_index(&rendered, "roundtrip").expect("rendered parses");
+        assert_eq!(reparsed.entries[0], *entry);
+    }
+
+    #[test]
+    fn rejects_bad_entry_dependencies() {
+        for deps in [
+            "[\"9bad ^1\"]",
+            "[\"helper ^\"]",
+            "[\"helper ^1\", \"helper ^2\"]",
+            "[\"wrapper ^1\"]",
+            "\"helper ^1\"",
+        ] {
+            let text = format!(
+                "[[package]]\nname = \"wrapper\"\nversion = \"1.0.0\"\n\
+                 git = \"../wrapper\"\nchecksum = \"{CHECKSUM}\"\n\
+                 dependencies = {deps}\n"
+            );
+            let error = parse_index(&text, "test-index").expect_err("rejected");
+            assert_eq!(error.code, "NX0909", "{deps}: {error}");
+        }
+        // Pre-release versions are rejected, never silently ordered.
+        let text = format!(
+            "[[package]]\nname = \"wrapper\"\nversion = \"1.0.0-alpha\"\n\
+             git = \"../wrapper\"\nchecksum = \"{CHECKSUM}\"\n"
+        );
+        let error = parse_index(&text, "test-index").expect_err("prerelease rejected");
+        assert!(error.message.contains("pre-release"), "{error}");
     }
 
     #[test]

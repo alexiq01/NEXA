@@ -163,11 +163,13 @@ fn native_memory_limit_via_setrlimit() {
         return;
     }
     // 256 MiB address-space limit; a 512 MiB malloc must fail (null).
+    // The pointer escapes into mlock so clang -O2 cannot eliminate the
+    // allocation as dead and fold is_null to false.
     let (stdout, _, exit) = compile_and_run(
         "module main;\n\
          resource system { memory: 256 MiB; }\n\
-         extern \"C\" { fn malloc(size: u64) -> *mut u8; }\n\
-         fn main() -> i32 { unsafe { let p = malloc(536870912); print(is_null(p)); } return 0; }",
+         extern \"C\" { fn malloc(size: u64) -> *mut u8; fn mlock(p: *mut u8, n: u64) -> i32; }\n\
+         fn main() -> i32 { unsafe { let p = malloc(536870912); if !is_null(p) { print(mlock(p, 4096)); } print(is_null(p)); } return 0; }",
     );
     assert_eq!(stdout, "true\n");
     assert_eq!(exit, 0);

@@ -16,8 +16,8 @@ android {
         applicationId = "iq.daj.nexastudio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 6
+        versionName = "1.5.0"
     }
     signingConfigs {
         if (hasReleaseSigning) create("release") {

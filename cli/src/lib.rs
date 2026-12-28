@@ -8,7 +8,12 @@
 //! (`nexa-npmx`, Stage 3) into driver module roots at
 //! `commands::prepare`, with `nexa.lock` generated/verified on
 //! check/build/run/test and `nexac update`/`nexac tree` managing
-//! it explicitly.
+//! it explicitly. Tooling commands: `fmt` (AST formatter,
+//! idempotent, `--check`), `test` (`#[test]` functions with
+//! harness assertion helpers, `#[should_panic]`, `--filter`),
+//! `doc` (Markdown from `///`/`//!`, single file or `--out-dir`
+//! pages), and the local-registry trio `add`/`publish`/`search`
+//! on top of the NPMX version solver.
 //!
 //! See `docs/cli.md` for the user-facing command reference and
 //! `docs/npmx.md` for packages.

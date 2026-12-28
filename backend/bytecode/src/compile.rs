@@ -213,7 +213,7 @@ impl Compiler<'_> {
             // Closures own their captured environment: move types.
             // Only thin `extern "C"` function pointers are Copy.
             Ty::FnPointer { extern_c, .. } => *extern_c,
-            Ty::Str | Ty::TaskHandle(_) | Ty::Unknown => false,
+            Ty::Str | Ty::TaskHandle(_) | Ty::Unknown | Ty::Dyn(_) => false,
             Ty::Range { element, .. } | Ty::Array { element, .. } => {
                 self.is_copy_ty(element, depth + 1)
             }
@@ -344,6 +344,36 @@ impl BodyCompiler<'_, '_> {
                 target,
                 span,
             } => self.call(func, args, destination, *target, *span),
+            Terminator::CallVirtual {
+                receiver,
+                slot,
+                params,
+                args,
+                destination,
+                target,
+                span,
+                ..
+            } => {
+                if !destination.projections.is_empty() {
+                    self.place_address(destination);
+                }
+                self.operand(receiver);
+                for (arg, param) in args
+                    .iter()
+                    .zip(params.iter().map(Some).chain(std::iter::repeat(None)))
+                {
+                    self.operand_as(arg, param, *span);
+                }
+                self.emit(
+                    Instruction::CallVirtual {
+                        slot: u16::try_from(*slot).unwrap_or(u16::MAX),
+                        argc: u8::try_from(args.len()).unwrap_or(u8::MAX),
+                    },
+                    *span,
+                );
+                self.store_destination(destination, *span);
+                self.emit_jump(Instruction::Jump, *target, *span);
+            }
             Terminator::Spawn {
                 function,
                 args,
@@ -698,7 +728,11 @@ impl BodyCompiler<'_, '_> {
                     span,
                 );
             }
-            Rvalue::Closure { function, captures } => {
+            Rvalue::Closure {
+                function,
+                captures,
+                recursive_capture,
+            } => {
                 for capture in captures {
                     self.operand(capture);
                 }
@@ -707,6 +741,8 @@ impl BodyCompiler<'_, '_> {
                         Instruction::MakeClosure {
                             func: u16::try_from(index).unwrap_or(u16::MAX),
                             captures: u16::try_from(captures.len()).unwrap_or(u16::MAX),
+                            recursive: recursive_capture
+                                .map(|i| u16::try_from(i).unwrap_or(u16::MAX)),
                         },
                         span,
                     );
@@ -716,6 +752,29 @@ impl BodyCompiler<'_, '_> {
                     let unit = self.compiler.constant(Constant::Unit);
                     self.emit(Instruction::Const(unit), span);
                 }
+            }
+            Rvalue::DynCoerce {
+                operand,
+                concrete_ty,
+                methods,
+                ..
+            } => {
+                self.operand(operand);
+                if !matches!(concrete_ty, Ty::Dyn(_)) {
+                    let mut entries: Vec<u32> = Vec::new();
+                    for method in methods {
+                        if let Some(index) = self.compiler.function_ids.get(method).copied() {
+                            entries.push(index);
+                        } else {
+                            self.compiler
+                                .unsupported(&format!("vtable method `{method}`"), span);
+                            entries.push(0);
+                        }
+                    }
+                    let vtable_const = self.compiler.constant(Constant::VTable(entries));
+                    self.emit(Instruction::MakeDyn { vtable_const }, span);
+                }
+                // Reborrow `&mut dyn` -> `&dyn`: fat pointer copy.
             }
             Rvalue::Cast { operand, to } => {
                 let from = type_tag(operand.ty());

@@ -11,5 +11,20 @@ rust-version.workspace = true
 nexa-hir = { path = "../compiler/hir" }
 nexa-source = { path = "../compiler/source" }
 
+# TLS for the VM target (rustls + ring provider, WebPKI roots for
+# certificate verification). Not built for wasm32: the browser has
+# no sockets, and the TLS module compiles to clear-error stubs
+# there (see src/tls.rs).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+rustls-pemfile = "2"
+# SQLite for the VM target (std::db): the bundled feature compiles
+# the SQLite amalgamation, so no system libsqlite3 is needed. Not
+# built for wasm32: the browser stub in src/db.rs fails clearly.
+# The native target dlopens the system libsqlite3 instead (see
+# runtime/native/nexa_runtime.c), like OpenSSL for TLS.
+rusqlite = { version = "0.32", features = ["bundled", "extra_check"] }
+
 [lints]
 workspace = true

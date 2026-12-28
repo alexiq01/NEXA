@@ -908,12 +908,20 @@ void nexa_channel_release(void *handle, void (*elem_glue)(void *)) {
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <direct.h> /* _mkdir, _getcwd, _chdir (std::env/zip) */
+#else
 #include <arpa/inet.h>
+#include <dlfcn.h>
+#include <fcntl.h>  /* open (child stdin), F_SETFD */
 #include <netdb.h>
+#include <poll.h>
+#include <signal.h> /* kill (std::process) */
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h> /* mkdir (std::zip extract) */
 #include <sys/types.h>
+#include <sys/wait.h> /* waitpid (std::process) */
 #endif
 
 static char *nexa_str_dup_range(const char *start, size_t len) {
@@ -1628,8 +1636,22 @@ static void nx_socket_close(nx_socket sock) {
 #endif
 }
 
+/* True when the last socket error was a read/write timeout. The
+ * intrinsic contract reports timeouts as exactly "timed out" on
+ * both targets so polling callers can distinguish them. */
+static int nx_socket_timed_out(void) {
+#if defined(_WIN32)
+    return WSAGetLastError() == WSAETIMEDOUT;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
 /* Last socket error as an owned string. */
 static char *nx_socket_error(void) {
+    if (nx_socket_timed_out()) {
+        return nexa_str_dup("timed out");
+    }
 #if defined(_WIN32)
     int code = WSAGetLastError();
     char buffer[256];
@@ -1658,12 +1680,21 @@ static int nx_socket_interrupted(void) {
 #endif
 }
 
-enum { NEXA_TCP_STREAM = 1, NEXA_TCP_LISTENER = 2, NEXA_UDP_SOCKET = 3 };
+enum {
+    NEXA_TCP_STREAM = 1,
+    NEXA_TCP_LISTENER = 2,
+    NEXA_UDP_SOCKET = 3,
+    NEXA_TLS_STREAM = 4,
+    NEXA_TLS_LISTENER = 5
+};
 
 typedef struct {
     nx_socket sock;
     int kind;
     int used;
+    void *ssl;     /* OpenSSL SSL* for NEXA_TLS_STREAM, else NULL */
+    void *ssl_ctx; /* OpenSSL SSL_CTX* owned by TLS entries */
+    int ws_registered;
 } NexaTcpEntry;
 
 static NexaTcpEntry *nexa_tcp_entries = NULL;
@@ -1689,6 +1720,9 @@ static int64_t nexa_tcp_register(nx_socket sock, int kind) {
     nexa_tcp_entries[index].sock = sock;
     nexa_tcp_entries[index].kind = kind;
     nexa_tcp_entries[index].used = 1;
+    nexa_tcp_entries[index].ssl = NULL;
+    nexa_tcp_entries[index].ssl_ctx = NULL;
+    nexa_tcp_entries[index].ws_registered = 0;
     nx_mutex_unlock(&nexa_tcp_mutex);
     return (int64_t)index + 1;
 }
@@ -1704,6 +1738,919 @@ static nx_socket nexa_tcp_socket(int64_t handle, int kind) {
     }
     nx_mutex_unlock(&nexa_tcp_mutex);
     return sock;
+}
+
+
+/* -- TLS, WebSocket broadcast, shared cells (v1.0.0) --------------- */
+/*
+ * TLS on the native target uses the system OpenSSL, loaded at
+ * runtime (dlopen / LoadLibrary) on first use. That keeps every
+ * native program free of a hard libssl link dependency: programs
+ * that never open a TLS connection run anywhere, and a TLS call on
+ * a machine without OpenSSL fails with a clear error instead of
+ * the executable failing to start. Verification is real by
+ * default: mode 0 verifies against the OS trust store with
+ * hostname checking, mode 2 against caller-supplied CA PEM text,
+ * and mode 1 is explicitly insecure (local testing only). The VM
+ * target implements the same contract with rustls + WebPKI roots.
+ * A failed handshake is an error, never a plaintext fallback.
+ *
+ * TLS stream handles share the TCP handle space: the tcp_send /
+ * tcp_recv / tcp_send_bytes / tcp_recv_bytes / tcp_set_timeout /
+ * tcp_close functions dispatch on the entry kind.
+ */
+
+static unsigned char *nexa_bytes_from_vector(void *vector, size_t *len_out,
+                                             char **error_out);
+static int nx_set_socket_timeout(nx_socket sock, int64_t millis,
+                                 char **error_out);
+
+/* Serializes WebSocket frame sends (owner replies and broadcasts
+ * from other threads) so frame bytes can never interleave, and
+ * guards SSL object lifetime against a concurrent close. */
+static nx_mutex nexa_ws_mutex = NX_MUTEX_INIT;
+
+typedef struct {
+    void *handle;       /* libssl */
+    void *crypto_handle; /* libcrypto (Windows symbol lookup) */
+    int loaded;
+    int failed;
+    const void *(*TLS_client_method)(void);
+    const void *(*TLS_server_method)(void);
+    void *(*SSL_CTX_new)(const void *method);
+    void (*SSL_CTX_free)(void *ctx);
+    void (*SSL_CTX_set_verify)(void *ctx, int mode, void *callback);
+    int (*SSL_CTX_set_default_verify_paths)(void *ctx);
+    void *(*SSL_CTX_get_cert_store)(void *ctx);
+    int (*SSL_CTX_use_certificate)(void *ctx, void *x509);
+    int (*SSL_CTX_use_PrivateKey)(void *ctx, void *pkey);
+    int (*SSL_CTX_check_private_key)(const void *ctx);
+    long (*SSL_CTX_ctrl)(void *ctx, int cmd, long larg, void *parg);
+    int (*SSL_CTX_set_alpn_protos)(void *ctx, const unsigned char *protos,
+                                   unsigned int protos_len);
+    void *(*SSL_new)(void *ctx);
+    void (*SSL_free)(void *ssl);
+    int (*SSL_set_fd)(void *ssl, int fd);
+    long (*SSL_ctrl)(void *ssl, int cmd, long larg, void *parg);
+    int (*SSL_set1_host)(void *ssl, const char *name);
+    int (*SSL_connect)(void *ssl);
+    int (*SSL_accept)(void *ssl);
+    int (*SSL_read)(void *ssl, void *buf, int num);
+    int (*SSL_write)(void *ssl, const void *buf, int num);
+    int (*SSL_shutdown)(void *ssl);
+    int (*SSL_get_error)(const void *ssl, int ret);
+    void *(*BIO_new_mem_buf)(const void *buf, int len);
+    int (*BIO_free)(void *bio);
+    void *(*PEM_read_bio_X509)(void *bio, void **x, void *cb, void *u);
+    void *(*PEM_read_bio_PrivateKey)(void *bio, void **x, void *cb, void *u);
+    void (*X509_free)(void *x509);
+    int (*X509_STORE_add_cert)(void *store, void *x509);
+    void (*EVP_PKEY_free)(void *pkey);
+    unsigned long (*ERR_get_error)(void);
+    void (*ERR_error_string_n)(unsigned long e, char *buf, size_t len);
+    void (*ERR_clear_error)(void);
+} NexaOpenSsl;
+
+static NexaOpenSsl nexa_openssl;
+static nx_mutex nexa_openssl_mutex = NX_MUTEX_INIT;
+
+static void *nx_library_open(const char *const *names, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+#if defined(_WIN32)
+        void *handle = (void *)LoadLibraryA(names[i]);
+#else
+        void *handle = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+#endif
+        if (handle) {
+            return handle;
+        }
+    }
+    return NULL;
+}
+
+static void *nx_library_symbol(void *handle, void *fallback,
+                               const char *name) {
+#if defined(_WIN32)
+    void *symbol = handle ? (void *)GetProcAddress((HMODULE)handle, name)
+                          : NULL;
+    if (!symbol && fallback) {
+        symbol = (void *)GetProcAddress((HMODULE)fallback, name);
+    }
+    return symbol;
+#else
+    (void)fallback; /* dlsym on libssl also searches its dependencies */
+    return handle ? dlsym(handle, name) : NULL;
+#endif
+}
+
+#define NX_SSL_SYMBOL(field, name)                                             \
+    do {                                                                       \
+        *(void **)(&nexa_openssl.field) =                                      \
+            nx_library_symbol(nexa_openssl.handle,                             \
+                              nexa_openssl.crypto_handle, name);               \
+        if (!nexa_openssl.field) {                                             \
+            ok = 0;                                                            \
+        }                                                                      \
+    } while (0)
+
+/* Load OpenSSL once. Returns 1 when usable; on failure *error_out
+ * explains what to install. */
+static int nx_openssl_load(char **error_out) {
+    nx_mutex_lock(&nexa_openssl_mutex);
+    if (nexa_openssl.loaded) {
+        nx_mutex_unlock(&nexa_openssl_mutex);
+        return 1;
+    }
+    if (nexa_openssl.failed) {
+        nx_mutex_unlock(&nexa_openssl_mutex);
+        *error_out = nexa_str_dup(
+            "TLS is not available: OpenSSL (libssl) was not found on "
+            "this system");
+        return 0;
+    }
+#if defined(_WIN32)
+    static const char *const ssl_names[] = {"libssl-3-x64.dll",
+                                            "libssl-3.dll",
+                                            "libssl-1_1-x64.dll"};
+    static const char *const crypto_names[] = {"libcrypto-3-x64.dll",
+                                               "libcrypto-3.dll",
+                                               "libcrypto-1_1-x64.dll"};
+#elif defined(__APPLE__)
+    static const char *const ssl_names[] = {
+        "libssl.3.dylib", "libssl.dylib",
+        "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libssl.3.dylib"};
+    static const char *const crypto_names[] = {"libcrypto.3.dylib"};
+#else
+    static const char *const ssl_names[] = {"libssl.so.3", "libssl.so",
+                                            "libssl.so.1.1"};
+    static const char *const crypto_names[] = {"libcrypto.so.3",
+                                               "libcrypto.so"};
+#endif
+    nexa_openssl.handle =
+        nx_library_open(ssl_names, sizeof(ssl_names) / sizeof(ssl_names[0]));
+    nexa_openssl.crypto_handle = nx_library_open(
+        crypto_names, sizeof(crypto_names) / sizeof(crypto_names[0]));
+    int ok = nexa_openssl.handle != NULL;
+    if (ok) {
+        NX_SSL_SYMBOL(TLS_client_method, "TLS_client_method");
+        NX_SSL_SYMBOL(TLS_server_method, "TLS_server_method");
+        NX_SSL_SYMBOL(SSL_CTX_new, "SSL_CTX_new");
+        NX_SSL_SYMBOL(SSL_CTX_free, "SSL_CTX_free");
+        NX_SSL_SYMBOL(SSL_CTX_set_verify, "SSL_CTX_set_verify");
+        NX_SSL_SYMBOL(SSL_CTX_set_default_verify_paths,
+                      "SSL_CTX_set_default_verify_paths");
+        NX_SSL_SYMBOL(SSL_CTX_get_cert_store, "SSL_CTX_get_cert_store");
+        NX_SSL_SYMBOL(SSL_CTX_use_certificate, "SSL_CTX_use_certificate");
+        NX_SSL_SYMBOL(SSL_CTX_use_PrivateKey, "SSL_CTX_use_PrivateKey");
+        NX_SSL_SYMBOL(SSL_CTX_check_private_key, "SSL_CTX_check_private_key");
+        NX_SSL_SYMBOL(SSL_CTX_ctrl, "SSL_CTX_ctrl");
+        NX_SSL_SYMBOL(SSL_CTX_set_alpn_protos, "SSL_CTX_set_alpn_protos");
+        NX_SSL_SYMBOL(SSL_new, "SSL_new");
+        NX_SSL_SYMBOL(SSL_free, "SSL_free");
+        NX_SSL_SYMBOL(SSL_set_fd, "SSL_set_fd");
+        NX_SSL_SYMBOL(SSL_ctrl, "SSL_ctrl");
+        NX_SSL_SYMBOL(SSL_set1_host, "SSL_set1_host");
+        NX_SSL_SYMBOL(SSL_connect, "SSL_connect");
+        NX_SSL_SYMBOL(SSL_accept, "SSL_accept");
+        NX_SSL_SYMBOL(SSL_read, "SSL_read");
+        NX_SSL_SYMBOL(SSL_write, "SSL_write");
+        NX_SSL_SYMBOL(SSL_shutdown, "SSL_shutdown");
+        NX_SSL_SYMBOL(SSL_get_error, "SSL_get_error");
+        NX_SSL_SYMBOL(BIO_new_mem_buf, "BIO_new_mem_buf");
+        NX_SSL_SYMBOL(BIO_free, "BIO_free");
+        NX_SSL_SYMBOL(PEM_read_bio_X509, "PEM_read_bio_X509");
+        NX_SSL_SYMBOL(PEM_read_bio_PrivateKey, "PEM_read_bio_PrivateKey");
+        NX_SSL_SYMBOL(X509_free, "X509_free");
+        NX_SSL_SYMBOL(X509_STORE_add_cert, "X509_STORE_add_cert");
+        NX_SSL_SYMBOL(EVP_PKEY_free, "EVP_PKEY_free");
+        NX_SSL_SYMBOL(ERR_get_error, "ERR_get_error");
+        NX_SSL_SYMBOL(ERR_error_string_n, "ERR_error_string_n");
+        NX_SSL_SYMBOL(ERR_clear_error, "ERR_clear_error");
+    }
+    if (!ok) {
+        nexa_openssl.failed = 1;
+        nx_mutex_unlock(&nexa_openssl_mutex);
+        *error_out = nexa_str_dup(
+            "TLS is not available: OpenSSL (libssl) was not found on "
+            "this system");
+        return 0;
+    }
+    nexa_openssl.loaded = 1;
+    nx_mutex_unlock(&nexa_openssl_mutex);
+    return 1;
+}
+
+#undef NX_SSL_SYMBOL
+
+/* Drain the OpenSSL error queue into an owned message. */
+static char *nx_tls_error(const char *what) {
+    unsigned long code = nexa_openssl.ERR_get_error();
+    char detail[256];
+    if (code != 0) {
+        nexa_openssl.ERR_error_string_n(code, detail, sizeof(detail));
+    } else {
+        snprintf(detail, sizeof(detail), "%s", "connection closed");
+    }
+    /* Drop any remaining queued errors so they cannot poison the
+     * next operation's message. */
+    while (nexa_openssl.ERR_get_error() != 0) {
+    }
+    char message[384];
+    snprintf(message, sizeof(message), "%s: %s", what, detail);
+    return nexa_str_dup(message);
+}
+
+/* Look up a stream entry (plain or TLS). Returns 1 and fills the
+ * outputs when the handle is a live stream. */
+static int nexa_conn_lookup(int64_t handle, nx_socket *sock_out,
+                            void **ssl_out) {
+    nx_mutex_lock(&nexa_tcp_mutex);
+    int found = 0;
+    if (handle >= 1 && (size_t)handle <= nexa_tcp_count) {
+        NexaTcpEntry *entry = &nexa_tcp_entries[handle - 1];
+        if (entry->used && (entry->kind == NEXA_TCP_STREAM ||
+                            entry->kind == NEXA_TLS_STREAM)) {
+            *sock_out = entry->sock;
+            *ssl_out = entry->ssl;
+            found = 1;
+        }
+    }
+    nx_mutex_unlock(&nexa_tcp_mutex);
+    return found;
+}
+
+static int nx_conn_send(nx_socket sock, void *ssl,
+                        const unsigned char *data, size_t len,
+                        char **error_out) {
+    size_t sent_total = 0;
+    while (sent_total < len) {
+        if (ssl) {
+            int chunk = len - sent_total > 65536
+                            ? 65536
+                            : (int)(len - sent_total);
+            nexa_openssl.ERR_clear_error();
+            int sent = nexa_openssl.SSL_write(ssl, data + sent_total, chunk);
+            if (sent <= 0) {
+                int reason = nexa_openssl.SSL_get_error(ssl, sent);
+                if ((reason == 2 || reason == 3) && nx_socket_timed_out()) {
+                    *error_out = nexa_str_dup("timed out");
+                } else {
+                    *error_out = nx_tls_error("TLS write failed");
+                }
+                return 0;
+            }
+            sent_total += (size_t)sent;
+        } else {
+#if defined(_WIN32)
+            int chunk = len - sent_total > 65536
+                            ? 65536
+                            : (int)(len - sent_total);
+            int sent = send(sock, (const char *)data + sent_total, chunk, 0);
+            if (sent == SOCKET_ERROR) {
+#else
+            ssize_t sent = send(sock, data + sent_total, len - sent_total, 0);
+            if (sent < 0) {
+#endif
+                if (nx_socket_interrupted()) {
+                    continue;
+                }
+                *error_out = nx_socket_error();
+                return 0;
+            }
+            sent_total += (size_t)sent;
+        }
+    }
+    return 1;
+}
+
+/* Returns bytes read (>= 0, 0 = EOF) or -1 with *error_out set. */
+static int64_t nx_conn_recv(nx_socket sock, void *ssl, char *buffer,
+                            size_t max, char **error_out) {
+    if (ssl) {
+        int chunk = max > 65536 ? 65536 : (int)max;
+        nexa_openssl.ERR_clear_error();
+        int read = nexa_openssl.SSL_read(ssl, buffer, chunk);
+        if (read > 0) {
+            return read;
+        }
+        int reason = nexa_openssl.SSL_get_error(ssl, read);
+        if (reason == 6) { /* SSL_ERROR_ZERO_RETURN: clean close */
+            return 0;
+        }
+        if ((reason == 2 || reason == 3) && nx_socket_timed_out()) {
+            *error_out = nexa_str_dup("timed out");
+            return -1;
+        }
+        if (reason == 5) { /* SSL_ERROR_SYSCALL */
+            unsigned long code = nexa_openssl.ERR_get_error();
+            if (code == 0) {
+                /* EOF without close_notify (curl and most HTTP
+                 * clients close this way): treat as EOF, matching
+                 * plain TCP and the VM's rustls mapping. */
+                return 0;
+            }
+            char detail[256];
+            nexa_openssl.ERR_error_string_n(code, detail, sizeof(detail));
+            while (nexa_openssl.ERR_get_error() != 0) {
+            }
+            char message[384];
+            snprintf(message, sizeof(message), "TLS read failed: %s", detail);
+            *error_out = nexa_str_dup(message);
+            return -1;
+        }
+        *error_out = nx_tls_error("TLS read failed");
+        return -1;
+    }
+#if defined(_WIN32)
+    int read;
+    do {
+        read = recv(sock, buffer, (int)max, 0);
+    } while (read == SOCKET_ERROR && nx_socket_interrupted());
+    if (read == SOCKET_ERROR) {
+#else
+    ssize_t read;
+    do {
+        read = recv(sock, buffer, max, 0);
+    } while (read < 0 && nx_socket_interrupted());
+    if (read < 0) {
+#endif
+        *error_out = nx_socket_error();
+        return -1;
+    }
+    return read;
+}
+
+/* Build a client SSL_CTX for verify mode 0/1/2 (see header note). */
+static void *nx_tls_client_ctx(int64_t mode, const char *ca_pem,
+                               char **error_out) {
+    void *ctx = nexa_openssl.SSL_CTX_new(nexa_openssl.TLS_client_method());
+    if (!ctx) {
+        *error_out = nx_tls_error("TLS setup failed");
+        return NULL;
+    }
+    static const unsigned char alpn[] = {8, 'h', 't', 't', 'p', '/',
+                                         '1', '.', '1'};
+    nexa_openssl.SSL_CTX_set_alpn_protos(ctx, alpn, sizeof(alpn));
+    if (mode == 1) {
+        return ctx; /* explicitly insecure: no verification */
+    }
+    nexa_openssl.SSL_CTX_set_verify(ctx, 0x01 /* SSL_VERIFY_PEER */, NULL);
+    if (mode == 0) {
+        if (nexa_openssl.SSL_CTX_set_default_verify_paths(ctx) != 1) {
+            *error_out = nx_tls_error(
+                "TLS setup failed: no system trust store");
+            nexa_openssl.SSL_CTX_free(ctx);
+            return NULL;
+        }
+        return ctx;
+    }
+    /* Mode 2: CA certificate(s) from PEM text. */
+    void *bio = nexa_openssl.BIO_new_mem_buf(ca_pem ? ca_pem : "",
+                                             ca_pem ? (int)strlen(ca_pem)
+                                                    : 0);
+    if (!bio) {
+        *error_out = nx_tls_error("TLS setup failed");
+        nexa_openssl.SSL_CTX_free(ctx);
+        return NULL;
+    }
+    void *store = nexa_openssl.SSL_CTX_get_cert_store(ctx);
+    int added = 0;
+    for (;;) {
+        void *cert = nexa_openssl.PEM_read_bio_X509(bio, NULL, NULL, NULL);
+        if (!cert) {
+            break;
+        }
+        if (nexa_openssl.X509_STORE_add_cert(store, cert) == 1) {
+            added++;
+        }
+        nexa_openssl.X509_free(cert);
+    }
+    nexa_openssl.BIO_free(bio);
+    while (nexa_openssl.ERR_get_error() != 0) {
+    }
+    if (added == 0) {
+        *error_out = nexa_str_dup("no CA certificate found in PEM text");
+        nexa_openssl.SSL_CTX_free(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
+int64_t nexa_tls_connect(const char *host, int64_t port, int64_t mode,
+                         const char *ca_pem, char **error_out) {
+    if (port < 0 || port > 65535) {
+        char message[64];
+        snprintf(message, sizeof(message), "invalid port %lld",
+                 (long long)port);
+        *error_out = nexa_str_dup(message);
+        return -1;
+    }
+    if (mode < 0 || mode > 2) {
+        char message[64];
+        snprintf(message, sizeof(message), "invalid TLS verify mode %lld",
+                 (long long)mode);
+        *error_out = nexa_str_dup(message);
+        return -1;
+    }
+    if (!nx_openssl_load(error_out)) {
+        return -1;
+    }
+    /* Plain TCP connect first (reuses resolution + connect). */
+    int64_t plain = nexa_tcp_connect(host, port, error_out);
+    if (plain < 0) {
+        return -1;
+    }
+    nx_socket sock = NX_INVALID_SOCKET;
+    void *unused_ssl = NULL;
+    nexa_conn_lookup(plain, &sock, &unused_ssl);
+    void *ctx = nx_tls_client_ctx(mode, ca_pem, error_out);
+    if (!ctx) {
+        nexa_tcp_close(plain);
+        return -1;
+    }
+    void *ssl = nexa_openssl.SSL_new(ctx);
+    if (!ssl || nexa_openssl.SSL_set_fd(ssl, (int)sock) != 1) {
+        *error_out = nx_tls_error("TLS setup failed");
+        if (ssl) {
+            nexa_openssl.SSL_free(ssl);
+        }
+        nexa_openssl.SSL_CTX_free(ctx);
+        nexa_tcp_close(plain);
+        return -1;
+    }
+    /* SNI + hostname verification (SSL_CTRL_SET_TLSEXT_HOSTNAME). */
+    nexa_openssl.SSL_ctrl(ssl, 55, 0, (void *)(host ? host : ""));
+    if (mode != 1) {
+        nexa_openssl.SSL_set1_host(ssl, host ? host : "");
+    }
+    char *timeout_error = NULL;
+    nx_set_socket_timeout(sock, 15000, &timeout_error);
+    nexa_free_owned(timeout_error);
+    nexa_openssl.ERR_clear_error();
+    int connected = nexa_openssl.SSL_connect(ssl);
+    nx_set_socket_timeout(sock, 0, &timeout_error);
+    nexa_free_owned(timeout_error);
+    if (connected != 1) {
+        *error_out = nx_tls_error("TLS handshake failed");
+        nexa_openssl.SSL_free(ssl);
+        nexa_openssl.SSL_CTX_free(ctx);
+        nexa_tcp_close(plain);
+        return -1;
+    }
+    /* Promote the plain entry to a TLS stream in place. */
+    nx_mutex_lock(&nexa_tcp_mutex);
+    NexaTcpEntry *entry = &nexa_tcp_entries[plain - 1];
+    entry->kind = NEXA_TLS_STREAM;
+    entry->ssl = ssl;
+    entry->ssl_ctx = ctx;
+    nx_mutex_unlock(&nexa_tcp_mutex);
+    return plain;
+}
+
+int64_t nexa_tls_listen(int64_t port, const char *cert_pem,
+                        const char *key_pem, char **error_out) {
+    if (!nx_openssl_load(error_out)) {
+        return -1;
+    }
+    void *ctx = nexa_openssl.SSL_CTX_new(nexa_openssl.TLS_server_method());
+    if (!ctx) {
+        *error_out = nx_tls_error("TLS setup failed");
+        return -1;
+    }
+    void *bio = nexa_openssl.BIO_new_mem_buf(
+        cert_pem ? cert_pem : "", cert_pem ? (int)strlen(cert_pem) : 0);
+    int certs = 0;
+    int cert_ok = 1;
+    if (bio) {
+        for (;;) {
+            void *cert = nexa_openssl.PEM_read_bio_X509(bio, NULL, NULL, NULL);
+            if (!cert) {
+                break;
+            }
+            if (certs == 0) {
+                if (nexa_openssl.SSL_CTX_use_certificate(ctx, cert) != 1) {
+                    cert_ok = 0;
+                }
+            } else if (nexa_openssl.SSL_CTX_ctrl(
+                           ctx, 14 /* SSL_CTRL_EXTRA_CHAIN_CERT */, 0,
+                           cert) != 1) {
+                cert_ok = 0;
+            }
+            /* use_certificate / extra-chain take their own
+             * reference (extra-chain consumes ours on success in
+             * OpenSSL 1.1+; freeing after a successful add would
+             * double-free, so only free the leaf / failures). */
+            if (certs == 0) {
+                nexa_openssl.X509_free(cert);
+            }
+            certs++;
+        }
+        nexa_openssl.BIO_free(bio);
+    }
+    while (nexa_openssl.ERR_get_error() != 0) {
+    }
+    if (certs == 0 || !cert_ok) {
+        *error_out = nexa_str_dup(certs == 0
+                                      ? "no certificate found in PEM text"
+                                      : "invalid certificate PEM");
+        nexa_openssl.SSL_CTX_free(ctx);
+        return -1;
+    }
+    bio = nexa_openssl.BIO_new_mem_buf(key_pem ? key_pem : "",
+                                       key_pem ? (int)strlen(key_pem) : 0);
+    void *key = bio ? nexa_openssl.PEM_read_bio_PrivateKey(bio, NULL, NULL,
+                                                           NULL)
+                    : NULL;
+    if (bio) {
+        nexa_openssl.BIO_free(bio);
+    }
+    if (!key) {
+        while (nexa_openssl.ERR_get_error() != 0) {
+        }
+        *error_out = nexa_str_dup("no private key found in PEM text");
+        nexa_openssl.SSL_CTX_free(ctx);
+        return -1;
+    }
+    int key_ok = nexa_openssl.SSL_CTX_use_PrivateKey(ctx, key) == 1 &&
+                 nexa_openssl.SSL_CTX_check_private_key(ctx) == 1;
+    nexa_openssl.EVP_PKEY_free(key);
+    if (!key_ok) {
+        *error_out =
+            nx_tls_error("invalid TLS server certificate/key");
+        nexa_openssl.SSL_CTX_free(ctx);
+        return -1;
+    }
+    int64_t plain = nexa_tcp_listen(port, error_out);
+    if (plain < 0) {
+        nexa_openssl.SSL_CTX_free(ctx);
+        return -1;
+    }
+    nx_mutex_lock(&nexa_tcp_mutex);
+    NexaTcpEntry *entry = &nexa_tcp_entries[plain - 1];
+    entry->kind = NEXA_TLS_LISTENER;
+    entry->ssl_ctx = ctx;
+    nx_mutex_unlock(&nexa_tcp_mutex);
+    return plain;
+}
+
+/* Wait up to `millis` for a connection on `sock` (negative waits
+ * forever, 0 polls once). Returns 1 ready, 0 timeout, -1 error. */
+static int nx_wait_readable(nx_socket sock, int64_t millis,
+                            char **error_out) {
+    for (;;) {
+#if defined(_WIN32)
+        fd_set readers;
+        FD_ZERO(&readers);
+        FD_SET(sock, &readers);
+        struct timeval timeout;
+        struct timeval *timeout_ptr = NULL;
+        if (millis >= 0) {
+            timeout.tv_sec = (long)(millis / 1000);
+            timeout.tv_usec = (long)(millis % 1000) * 1000;
+            timeout_ptr = &timeout;
+        }
+        int ready = select(0, &readers, NULL, NULL, timeout_ptr);
+        if (ready == SOCKET_ERROR) {
+            if (nx_socket_interrupted()) {
+                continue;
+            }
+            *error_out = nx_socket_error();
+            return -1;
+        }
+        return ready > 0 ? 1 : 0;
+#else
+        struct pollfd pfd;
+        pfd.fd = sock;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int timeout = millis < 0 ? -1
+                                 : (millis > 2147483647LL ? 2147483647
+                                                          : (int)millis);
+        int ready = poll(&pfd, 1, timeout);
+        if (ready < 0) {
+            if (nx_socket_interrupted()) {
+                continue;
+            }
+            *error_out = nx_socket_error();
+            return -1;
+        }
+        return ready > 0 ? 1 : 0;
+#endif
+    }
+}
+
+int64_t nexa_tcp_accept_timeout(int64_t handle, int64_t millis,
+                                char **error_out) {
+    nx_socket sock = nexa_tcp_socket(handle, NEXA_TCP_LISTENER);
+    if (sock == NX_INVALID_SOCKET) {
+        char message[64];
+        snprintf(message, sizeof(message), "invalid listener handle %lld",
+                 (long long)handle);
+        *error_out = nexa_str_dup(message);
+        return -1;
+    }
+    int ready = nx_wait_readable(sock, millis, error_out);
+    if (ready == 0) {
+        *error_out = nexa_str_dup("timed out");
+        return -1;
+    }
+    if (ready < 0) {
+        return -1;
+    }
+    return nexa_tcp_accept(handle, error_out);
+}
+
+int64_t nexa_tls_accept_timeout(int64_t handle, int64_t millis,
+                                char **error_out) {
+    nx_socket sock = NX_INVALID_SOCKET;
+    void *ctx = NULL;
+    nx_mutex_lock(&nexa_tcp_mutex);
+    if (handle >= 1 && (size_t)handle <= nexa_tcp_count) {
+        NexaTcpEntry *entry = &nexa_tcp_entries[handle - 1];
+        if (entry->used && entry->kind == NEXA_TLS_LISTENER) {
+            sock = entry->sock;
+            ctx = entry->ssl_ctx;
+        }
+    }
+    nx_mutex_unlock(&nexa_tcp_mutex);
+    if (sock == NX_INVALID_SOCKET || !ctx) {
+        char message[72];
+        snprintf(message, sizeof(message),
+                 "invalid TLS listener handle %lld", (long long)handle);
+        *error_out = nexa_str_dup(message);
+        return -1;
+    }
+    int ready = nx_wait_readable(sock, millis, error_out);
+    if (ready == 0) {
+        *error_out = nexa_str_dup("timed out");
+        return -1;
+    }
+    if (ready < 0) {
+        return -1;
+    }
+    nx_socket accepted;
+    do {
+        accepted = accept(sock, NULL, NULL);
+    } while (accepted == NX_INVALID_SOCKET && nx_socket_interrupted());
+    if (accepted == NX_INVALID_SOCKET) {
+        *error_out = nx_socket_error();
+        return -1;
+    }
+    void *ssl = nexa_openssl.SSL_new(ctx);
+    if (!ssl || nexa_openssl.SSL_set_fd(ssl, (int)accepted) != 1) {
+        *error_out = nx_tls_error("TLS setup failed");
+        if (ssl) {
+            nexa_openssl.SSL_free(ssl);
+        }
+        nx_socket_close(accepted);
+        return -1;
+    }
+    char *timeout_error = NULL;
+    nx_set_socket_timeout(accepted, 15000, &timeout_error);
+    nexa_free_owned(timeout_error);
+    nexa_openssl.ERR_clear_error();
+    int handshake = nexa_openssl.SSL_accept(ssl);
+    nx_set_socket_timeout(accepted, 0, &timeout_error);
+    nexa_free_owned(timeout_error);
+    if (handshake != 1) {
+        *error_out = nx_tls_error("TLS handshake failed");
+        nexa_openssl.SSL_free(ssl);
+        nx_socket_close(accepted);
+        return -1;
+    }
+    nx_mutex_lock(&nexa_tcp_mutex);
+    if (nexa_tcp_count == nexa_tcp_capacity) {
+        size_t grown = nexa_tcp_capacity ? nexa_tcp_capacity * 2 : 16;
+        NexaTcpEntry *entries = (NexaTcpEntry *)nexa_alloc_array(
+            grown, sizeof(NexaTcpEntry));
+        if (nexa_tcp_entries) {
+            memcpy(entries, nexa_tcp_entries,
+                   nexa_tcp_count * sizeof(NexaTcpEntry));
+            nexa_free_owned(nexa_tcp_entries);
+        }
+        nexa_tcp_entries = entries;
+        nexa_tcp_capacity = grown;
+    }
+    size_t index = nexa_tcp_count++;
+    nexa_tcp_entries[index].sock = accepted;
+    nexa_tcp_entries[index].kind = NEXA_TLS_STREAM;
+    nexa_tcp_entries[index].used = 1;
+    nexa_tcp_entries[index].ssl = ssl;
+    nexa_tcp_entries[index].ssl_ctx = NULL;
+    nexa_tcp_entries[index].ws_registered = 0;
+    nx_mutex_unlock(&nexa_tcp_mutex);
+    return (int64_t)index + 1;
+}
+
+/* -- WebSocket broadcast registry ---------------------------------- */
+
+int nexa_ws_register(int64_t handle) {
+    nx_mutex_lock(&nexa_tcp_mutex);
+    int registered = 0;
+    if (handle >= 1 && (size_t)handle <= nexa_tcp_count) {
+        NexaTcpEntry *entry = &nexa_tcp_entries[handle - 1];
+        if (entry->used && (entry->kind == NEXA_TCP_STREAM ||
+                            entry->kind == NEXA_TLS_STREAM)) {
+            entry->ws_registered = 1;
+            registered = 1;
+        }
+    }
+    nx_mutex_unlock(&nexa_tcp_mutex);
+    return registered;
+}
+
+int nexa_ws_unregister(int64_t handle) {
+    nx_mutex_lock(&nexa_tcp_mutex);
+    int removed = 0;
+    if (handle >= 1 && (size_t)handle <= nexa_tcp_count) {
+        NexaTcpEntry *entry = &nexa_tcp_entries[handle - 1];
+        if (entry->used && entry->ws_registered) {
+            entry->ws_registered = 0;
+            removed = 1;
+        }
+    }
+    nx_mutex_unlock(&nexa_tcp_mutex);
+    return removed;
+}
+
+/* Encode one unmasked WebSocket frame into a fresh buffer. */
+static unsigned char *nx_ws_frame(int64_t opcode,
+                                  const unsigned char *payload, size_t len,
+                                  size_t *frame_len_out) {
+    unsigned char *frame = (unsigned char *)nexa_alloc((int64_t)(len + 10));
+    size_t pos = 0;
+    frame[pos++] = (unsigned char)(0x80 | (opcode & 0x0f));
+    if (len < 126) {
+        frame[pos++] = (unsigned char)len;
+    } else if (len <= 0xffff) {
+        frame[pos++] = 126;
+        frame[pos++] = (unsigned char)(len >> 8);
+        frame[pos++] = (unsigned char)len;
+    } else {
+        frame[pos++] = 127;
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            frame[pos++] = (unsigned char)(len >> shift);
+        }
+    }
+    memcpy(frame + pos, payload, len);
+    *frame_len_out = pos + len;
+    return frame;
+}
+
+int nexa_ws_send_frame(int64_t handle, int64_t opcode, void *payload,
+                       char **error_out) {
+    if (opcode < 0 || opcode > 15) {
+        char message[64];
+        snprintf(message, sizeof(message), "invalid websocket opcode %lld",
+                 (long long)opcode);
+        *error_out = nexa_str_dup(message);
+        return 0;
+    }
+    size_t len = 0;
+    unsigned char *bytes = nexa_bytes_from_vector(payload, &len, error_out);
+    if (!bytes) {
+        return 0;
+    }
+    size_t frame_len = 0;
+    unsigned char *frame = nx_ws_frame(opcode, bytes, len, &frame_len);
+    nexa_free_owned(bytes);
+    nx_socket sock = NX_INVALID_SOCKET;
+    void *ssl = NULL;
+    nx_mutex_lock(&nexa_ws_mutex);
+    int ok;
+    if (!nexa_conn_lookup(handle, &sock, &ssl)) {
+        char message[64];
+        snprintf(message, sizeof(message), "invalid stream handle %lld",
+                 (long long)handle);
+        *error_out = nexa_str_dup(message);
+        ok = 0;
+    } else {
+        ok = nx_conn_send(sock, ssl, frame, frame_len, error_out);
+    }
+    nx_mutex_unlock(&nexa_ws_mutex);
+    nexa_free_owned(frame);
+    return ok;
+}
+
+int64_t nexa_ws_broadcast(const char *text) {
+    const char *payload = text ? text : "";
+    size_t frame_len = 0;
+    unsigned char *frame = nx_ws_frame(
+        1, (const unsigned char *)payload, strlen(payload), &frame_len);
+    int64_t delivered = 0;
+    nx_mutex_lock(&nexa_ws_mutex);
+    /* Snapshot recipients under the table mutex, then send without
+     * it; the ws mutex keeps frames atomic and SSL objects alive
+     * (close takes the same mutex before freeing). */
+    typedef struct {
+        int64_t handle;
+        nx_socket sock;
+        void *ssl;
+    } Recipient;
+    Recipient *recipients = NULL;
+    size_t count = 0;
+    nx_mutex_lock(&nexa_tcp_mutex);
+    for (size_t i = 0; i < nexa_tcp_count; i++) {
+        NexaTcpEntry *entry = &nexa_tcp_entries[i];
+        if (entry->used && entry->ws_registered) {
+            count++;
+        }
+    }
+    if (count > 0) {
+        recipients =
+            (Recipient *)nexa_alloc_array(count, sizeof(Recipient));
+        size_t pos = 0;
+        for (size_t i = 0; i < nexa_tcp_count; i++) {
+            NexaTcpEntry *entry = &nexa_tcp_entries[i];
+            if (entry->used && entry->ws_registered) {
+                recipients[pos].handle = (int64_t)i + 1;
+                recipients[pos].sock = entry->sock;
+                recipients[pos].ssl = entry->ssl;
+                pos++;
+            }
+        }
+    }
+    nx_mutex_unlock(&nexa_tcp_mutex);
+    for (size_t i = 0; i < count; i++) {
+        char *error = NULL;
+        if (nx_conn_send(recipients[i].sock, recipients[i].ssl, frame,
+                         frame_len, &error)) {
+            delivered++;
+        } else {
+            /* Prune the dead recipient. */
+            nexa_ws_unregister(recipients[i].handle);
+        }
+        nexa_free_owned(error);
+    }
+    nexa_free_owned(recipients);
+    nx_mutex_unlock(&nexa_ws_mutex);
+    nexa_free_owned(frame);
+    return delivered;
+}
+
+/* -- Shared atomic i64 cells --------------------------------------- */
+
+typedef struct {
+    int64_t value;
+    int used;
+} NexaSharedCell;
+
+static NexaSharedCell *nexa_shared_cells = NULL;
+static size_t nexa_shared_count = 0;
+static size_t nexa_shared_capacity = 0;
+static nx_mutex nexa_shared_mutex = NX_MUTEX_INIT;
+
+int64_t nexa_shared_i64_new(int64_t initial) {
+    nx_mutex_lock(&nexa_shared_mutex);
+    if (nexa_shared_count == nexa_shared_capacity) {
+        size_t grown = nexa_shared_capacity ? nexa_shared_capacity * 2 : 16;
+        NexaSharedCell *cells = (NexaSharedCell *)nexa_alloc_array(
+            grown, sizeof(NexaSharedCell));
+        if (nexa_shared_cells) {
+            memcpy(cells, nexa_shared_cells,
+                   nexa_shared_count * sizeof(NexaSharedCell));
+            nexa_free_owned(nexa_shared_cells);
+        }
+        nexa_shared_cells = cells;
+        nexa_shared_capacity = grown;
+    }
+    size_t index = nexa_shared_count++;
+    nexa_shared_cells[index].value = initial;
+    nexa_shared_cells[index].used = 1;
+    nx_mutex_unlock(&nexa_shared_mutex);
+    /* Offset by a large constant so a cell handle can never be
+     * mistaken for a stream handle in diagnostics. */
+    return (int64_t)index + 1 + (1LL << 40);
+}
+
+static NexaSharedCell *nexa_shared_cell(int64_t handle) {
+    int64_t index = handle - 1 - (1LL << 40);
+    if (index < 0 || (size_t)index >= nexa_shared_count) {
+        return NULL;
+    }
+    NexaSharedCell *cell = &nexa_shared_cells[index];
+    return cell->used ? cell : NULL;
+}
+
+int64_t nexa_shared_i64_add(int64_t handle, int64_t delta) {
+    nx_mutex_lock(&nexa_shared_mutex);
+    NexaSharedCell *cell = nexa_shared_cell(handle);
+    int64_t value = 0;
+    if (cell) {
+        cell->value += delta;
+        value = cell->value;
+    }
+    nx_mutex_unlock(&nexa_shared_mutex);
+    return value;
+}
+
+int64_t nexa_shared_i64_get(int64_t handle) {
+    nx_mutex_lock(&nexa_shared_mutex);
+    NexaSharedCell *cell = nexa_shared_cell(handle);
+    int64_t value = cell ? cell->value : 0;
+    nx_mutex_unlock(&nexa_shared_mutex);
+    return value;
 }
 
 int64_t nexa_tcp_connect(const char *host, int64_t port, char **error_out) {
@@ -1754,40 +2701,24 @@ int64_t nexa_tcp_connect(const char *host, int64_t port, char **error_out) {
 }
 
 int nexa_tcp_send(int64_t handle, const char *data, char **error_out) {
-    nx_socket sock = nexa_tcp_socket(handle, NEXA_TCP_STREAM);
-    if (sock == NX_INVALID_SOCKET) {
+    nx_socket sock = NX_INVALID_SOCKET;
+    void *ssl = NULL;
+    if (!nexa_conn_lookup(handle, &sock, &ssl)) {
         char message[64];
         snprintf(message, sizeof(message), "invalid stream handle %lld",
                  (long long)handle);
         *error_out = nexa_str_dup(message);
         return 0;
     }
-    const char *cursor = data ? data : "";
-    size_t remaining = strlen(cursor);
-    while (remaining > 0) {
-#if defined(_WIN32)
-        int chunk = remaining > 65536 ? 65536 : (int)remaining;
-        int sent = send(sock, cursor, chunk, 0);
-        if (sent == SOCKET_ERROR) {
-#else
-        ssize_t sent = send(sock, cursor, remaining, 0);
-        if (sent < 0) {
-#endif
-            if (nx_socket_interrupted()) {
-                continue;
-            }
-            *error_out = nx_socket_error();
-            return 0;
-        }
-        cursor += sent;
-        remaining -= (size_t)sent;
-    }
-    return 1;
+    const char *text = data ? data : "";
+    return nx_conn_send(sock, ssl, (const unsigned char *)text,
+                        strlen(text), error_out);
 }
 
 char *nexa_tcp_recv(int64_t handle, int64_t max, char **error_out) {
-    nx_socket sock = nexa_tcp_socket(handle, NEXA_TCP_STREAM);
-    if (sock == NX_INVALID_SOCKET) {
+    nx_socket sock = NX_INVALID_SOCKET;
+    void *ssl = NULL;
+    if (!nexa_conn_lookup(handle, &sock, &ssl)) {
         char message[64];
         snprintf(message, sizeof(message), "invalid stream handle %lld",
                  (long long)handle);
@@ -1801,20 +2732,8 @@ char *nexa_tcp_recv(int64_t handle, int64_t max, char **error_out) {
         max = 16 * 1024 * 1024;
     }
     char *buffer = (char *)nexa_alloc(max + 1);
-#if defined(_WIN32)
-    int read;
-    do {
-        read = recv(sock, buffer, (int)max, 0);
-    } while (read == SOCKET_ERROR && nx_socket_interrupted());
-    if (read == SOCKET_ERROR) {
-#else
-    ssize_t read;
-    do {
-        read = recv(sock, buffer, (size_t)max, 0);
-    } while (read < 0 && nx_socket_interrupted());
+    int64_t read = nx_conn_recv(sock, ssl, buffer, (size_t)max, error_out);
     if (read < 0) {
-#endif
-        *error_out = nx_socket_error();
         nexa_free_owned(buffer);
         return NULL;
     }
@@ -1823,17 +2742,44 @@ char *nexa_tcp_recv(int64_t handle, int64_t max, char **error_out) {
 }
 
 int nexa_tcp_close(int64_t handle) {
+    /* The ws mutex keeps a concurrent broadcast/send_frame from
+     * using the SSL object while it is freed here. */
+    nx_mutex_lock(&nexa_ws_mutex);
     nx_mutex_lock(&nexa_tcp_mutex);
     int closed = 0;
+    nx_socket sock = NX_INVALID_SOCKET;
+    void *ssl = NULL;
+    void *ssl_ctx = NULL;
     if (handle >= 1 && (size_t)handle <= nexa_tcp_count) {
         NexaTcpEntry *entry = &nexa_tcp_entries[handle - 1];
         if (entry->used) {
             entry->used = 0;
-            nx_socket_close(entry->sock);
+            entry->ws_registered = 0;
+            sock = entry->sock;
+            ssl = entry->ssl;
+            ssl_ctx = entry->ssl_ctx;
+            entry->ssl = NULL;
+            entry->ssl_ctx = NULL;
             closed = 1;
         }
     }
     nx_mutex_unlock(&nexa_tcp_mutex);
+    if (closed) {
+        if (ssl) {
+            /* Best-effort close_notify, bounded so a silent peer
+             * cannot pin the closer. */
+            char *timeout_error = NULL;
+            nx_set_socket_timeout(sock, 2000, &timeout_error);
+            nexa_free_owned(timeout_error);
+            nexa_openssl.SSL_shutdown(ssl);
+            nexa_openssl.SSL_free(ssl);
+        }
+        if (ssl_ctx) {
+            nexa_openssl.SSL_CTX_free(ssl_ctx);
+        }
+        nx_socket_close(sock);
+    }
+    nx_mutex_unlock(&nexa_ws_mutex);
     return closed;
 }
 
@@ -1894,6 +2840,9 @@ int64_t nexa_tcp_accept(int64_t handle, char **error_out) {
 int64_t nexa_tcp_local_port(int64_t handle) {
     nx_socket sock = nexa_tcp_socket(handle, NEXA_TCP_LISTENER);
     if (sock == NX_INVALID_SOCKET) {
+        sock = nexa_tcp_socket(handle, NEXA_TLS_LISTENER);
+    }
+    if (sock == NX_INVALID_SOCKET) {
         return -1;
     }
     struct sockaddr_in address;
@@ -1952,8 +2901,16 @@ static int nexa_socket_set_timeout(int64_t handle, int kind, int64_t millis,
 }
 
 int nexa_tcp_set_timeout(int64_t handle, int64_t millis, char **error_out) {
-    return nexa_socket_set_timeout(handle, NEXA_TCP_STREAM, millis, "stream",
-                                   error_out);
+    nx_socket sock = NX_INVALID_SOCKET;
+    void *ssl = NULL;
+    if (!nexa_conn_lookup(handle, &sock, &ssl)) {
+        char message[64];
+        snprintf(message, sizeof(message), "invalid stream handle %lld",
+                 (long long)handle);
+        *error_out = nexa_str_dup(message);
+        return 0;
+    }
+    return nx_set_socket_timeout(sock, millis, error_out);
 }
 
 int nexa_udp_set_timeout(int64_t handle, int64_t millis, char **error_out) {
@@ -1985,46 +2942,29 @@ static unsigned char *nexa_bytes_from_vector(void *vector, size_t *len_out,
 }
 
 int nexa_tcp_send_bytes(int64_t handle, void *bytes, char **error_out) {
-    nx_socket sock = nexa_tcp_socket(handle, NEXA_TCP_STREAM);
-    if (sock == NX_INVALID_SOCKET) {
+    nx_socket sock = NX_INVALID_SOCKET;
+    void *ssl = NULL;
+    if (!nexa_conn_lookup(handle, &sock, &ssl)) {
         char message[64];
         snprintf(message, sizeof(message), "invalid stream handle %lld",
                  (long long)handle);
         *error_out = nexa_str_dup(message);
         return 0;
     }
-    size_t remaining = 0;
-    unsigned char *buffer = nexa_bytes_from_vector(bytes, &remaining, error_out);
+    size_t len = 0;
+    unsigned char *buffer = nexa_bytes_from_vector(bytes, &len, error_out);
     if (!buffer) {
         return 0;
     }
-    const unsigned char *cursor = buffer;
-    while (remaining > 0) {
-#if defined(_WIN32)
-        int chunk = remaining > 65536 ? 65536 : (int)remaining;
-        int sent = send(sock, (const char *)cursor, chunk, 0);
-        if (sent == SOCKET_ERROR) {
-#else
-        ssize_t sent = send(sock, cursor, remaining, 0);
-        if (sent < 0) {
-#endif
-            if (nx_socket_interrupted()) {
-                continue;
-            }
-            *error_out = nx_socket_error();
-            nexa_free_owned(buffer);
-            return 0;
-        }
-        cursor += sent;
-        remaining -= (size_t)sent;
-    }
+    int ok = nx_conn_send(sock, ssl, buffer, len, error_out);
     nexa_free_owned(buffer);
-    return 1;
+    return ok;
 }
 
 void *nexa_tcp_recv_bytes(int64_t handle, int64_t max, char **error_out) {
-    nx_socket sock = nexa_tcp_socket(handle, NEXA_TCP_STREAM);
-    if (sock == NX_INVALID_SOCKET) {
+    nx_socket sock = NX_INVALID_SOCKET;
+    void *ssl = NULL;
+    if (!nexa_conn_lookup(handle, &sock, &ssl)) {
         char message[64];
         snprintf(message, sizeof(message), "invalid stream handle %lld",
                  (long long)handle);
@@ -2038,20 +2978,8 @@ void *nexa_tcp_recv_bytes(int64_t handle, int64_t max, char **error_out) {
         max = 16 * 1024 * 1024;
     }
     char *buffer = (char *)nexa_alloc(max + 1);
-#if defined(_WIN32)
-    int read;
-    do {
-        read = recv(sock, buffer, (int)max, 0);
-    } while (read == SOCKET_ERROR && nx_socket_interrupted());
-    if (read == SOCKET_ERROR) {
-#else
-    ssize_t read;
-    do {
-        read = recv(sock, buffer, (size_t)max, 0);
-    } while (read < 0 && nx_socket_interrupted());
+    int64_t read = nx_conn_recv(sock, ssl, buffer, (size_t)max, error_out);
     if (read < 0) {
-#endif
-        *error_out = nx_socket_error();
         nexa_free_owned(buffer);
         return NULL;
     }
@@ -2327,4 +3255,998 @@ char *nexa_char_to_string(int32_t codepoint) {
     }
     buffer[len] = '\0';
     return nexa_str_dup(buffer);
+}
+
+/* -- Binary filesystem, environment, processes, SQLite (v1.0.0
+ * stdlib completion) ---------------------------------------------
+ *
+ * Backs std::zip (pure NEXA over byte vectors), std::env,
+ * std::process and std::db. Semantics match the VM intrinsics
+ * (runtime/src/host.rs and runtime/src/db.rs); error message text
+ * may differ between targets where the OS provides it.
+ *
+ * Processes are executed directly from an argv array — no shell
+ * anywhere — so metacharacters in an argument are inert data.
+ * SQLite is loaded at runtime (dlopen / LoadLibrary) exactly like
+ * OpenSSL for TLS: programs that never open a database run
+ * anywhere, and db::open on a machine without libsqlite3 fails
+ * with a clear error instead of the executable failing to start.
+ * The VM links a bundled SQLite instead, so it needs no system
+ * library. Database and child handles are registry ids like the
+ * TCP handles; one handle must not be used from several tasks at
+ * the same time (the VM is single-threaded, native tasks are OS
+ * threads). */
+
+void *nexa_fs_read_bytes(const char *path, char **error_out) {
+    FILE *file = fopen(path ? path : "", "rb");
+    if (!file) {
+        *error_out = nexa_str_dup(strerror(errno));
+        return NULL;
+    }
+    void *vector = nexa_vec_new();
+    unsigned char chunk[4096];
+    for (;;) {
+        size_t read = fread(chunk, 1, sizeof(chunk), file);
+        for (size_t i = 0; i < read; i++) {
+            nexa_vec_push_i64(vector, chunk[i]);
+        }
+        if (read < sizeof(chunk)) {
+            if (ferror(file)) {
+                *error_out = nexa_str_dup(strerror(errno));
+                nexa_vec_drop_i64(vector);
+                fclose(file);
+                return NULL;
+            }
+            break;
+        }
+    }
+    fclose(file);
+    return vector;
+}
+
+int nexa_fs_write_bytes(const char *path, void *bytes, char **error_out) {
+    size_t len = 0;
+    unsigned char *buffer = nexa_bytes_from_vector(bytes, &len, error_out);
+    if (!buffer) {
+        return 0;
+    }
+    FILE *file = fopen(path ? path : "", "wb");
+    if (!file) {
+        *error_out = nexa_str_dup(strerror(errno));
+        nexa_free_owned(buffer);
+        return 0;
+    }
+    int ok = len == 0 || fwrite(buffer, 1, len, file) == len;
+    if (!ok) {
+        *error_out = nexa_str_dup(strerror(errno));
+    }
+    if (fclose(file) != 0 && ok) {
+        *error_out = nexa_str_dup(strerror(errno));
+        ok = 0;
+    }
+    nexa_free_owned(buffer);
+    return ok;
+}
+
+static int nx_mkdir_one(const char *path) {
+#if defined(_WIN32)
+    return _mkdir(path) == 0;
+#else
+    return mkdir(path, 0777) == 0;
+#endif
+}
+
+int nexa_fs_mkdir_all(const char *path, char **error_out) {
+    const char *text = path ? path : "";
+    if (!*text) {
+        *error_out = nexa_str_dup("cannot create directory with an empty path");
+        return 0;
+    }
+    char *copy = nexa_str_dup(text);
+    size_t len = strlen(copy);
+    /* Create every prefix ending at a separator, then the whole
+     * path. A prefix that already exists (directory or not) is
+     * left alone; the final existence check decides success, so
+     * mkdir_all on an existing directory succeeds like Rust's
+     * create_dir_all. */
+    for (size_t i = 1; i <= len; i++) {
+        int separator = copy[i] == '/' || copy[i] == '\\' || copy[i] == '\0';
+        if (!separator) {
+            continue;
+        }
+        char saved = copy[i];
+        copy[i] = '\0';
+        /* Skip "", "." and a Windows drive prefix like "C:". */
+        int skip = copy[0] == '\0' || strcmp(copy, ".") == 0 ||
+                   (i == 2 && copy[1] == ':');
+        if (!skip && !nx_file_exists(copy)) {
+            if (!nx_mkdir_one(copy) && !nx_file_exists(copy)) {
+                char message[512];
+                snprintf(message, sizeof(message), "cannot create directory %s: %s",
+                         copy, strerror(errno));
+                *error_out = nexa_str_dup(message);
+                nexa_free_owned(copy);
+                return 0;
+            }
+        }
+        copy[i] = saved;
+    }
+    nexa_free_owned(copy);
+    if (!nx_file_exists(text)) {
+        char message[512];
+        snprintf(message, sizeof(message), "cannot create directory %s", text);
+        *error_out = nexa_str_dup(message);
+        return 0;
+    }
+    return 1;
+}
+
+/* -- environment --------------------------------------------------- */
+
+char *nexa_env_get(const char *name, char **error_out) {
+    const char *value = name ? getenv(name) : NULL;
+    if (!value) {
+        char message[256];
+        snprintf(message, sizeof(message),
+                 "environment variable `%s` is not set", name ? name : "");
+        *error_out = nexa_str_dup(message);
+        return NULL;
+    }
+    return nexa_str_dup(value);
+}
+
+void nexa_env_set(const char *name, const char *value) {
+    if (!name || !*name || strchr(name, '=')) {
+        return;
+    }
+#if defined(_WIN32)
+    _putenv_s(name, value ? value : "");
+#else
+    setenv(name, value ? value : "", 1);
+#endif
+}
+
+void nexa_env_remove(const char *name) {
+    if (!name || !*name || strchr(name, '=')) {
+        return;
+    }
+#if defined(_WIN32)
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
+char *nexa_env_cwd(char **error_out) {
+#if defined(_WIN32)
+    char *cwd = _getcwd(NULL, 0);
+#else
+    char *cwd = getcwd(NULL, 0);
+#endif
+    if (!cwd) {
+        *error_out = nexa_str_dup(strerror(errno));
+        return NULL;
+    }
+    char *out = nexa_str_dup(cwd);
+    free(cwd); /* getcwd/_getcwd allocate with plain malloc */
+    return out;
+}
+
+int nexa_env_set_cwd(const char *path, char **error_out) {
+#if defined(_WIN32)
+    int status = _chdir(path ? path : "");
+#else
+    int status = chdir(path ? path : "");
+#endif
+    if (status != 0) {
+        *error_out = nexa_str_dup(strerror(errno));
+        return 0;
+    }
+    return 1;
+}
+
+char *nexa_env_home(char **error_out) {
+    const char *home = getenv("HOME");
+    if (!home || !*home) {
+        home = getenv("USERPROFILE");
+    }
+    if (!home || !*home) {
+        *error_out =
+            nexa_str_dup("home directory is not known (HOME/USERPROFILE unset)");
+        return NULL;
+    }
+    return nexa_str_dup(home);
+}
+
+char *nexa_env_os(void) {
+#if defined(_WIN32)
+    return nexa_str_dup("windows");
+#elif defined(__APPLE__)
+    return nexa_str_dup("macos");
+#elif defined(__ANDROID__)
+    return nexa_str_dup("android");
+#elif defined(__linux__)
+    return nexa_str_dup("linux");
+#else
+    return nexa_str_dup("unknown");
+#endif
+}
+
+char *nexa_env_arch(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    return nexa_str_dup("x86_64");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return nexa_str_dup("aarch64");
+#elif defined(__i386__) || defined(_M_IX86)
+    return nexa_str_dup("x86");
+#elif defined(__arm__) || defined(_M_ARM)
+    return nexa_str_dup("arm");
+#else
+    return nexa_str_dup("unknown");
+#endif
+}
+
+/* -- child processes ------------------------------------------------ */
+
+typedef struct {
+#if defined(_WIN32)
+    HANDLE process;
+    HANDLE stdout_read;
+    HANDLE stderr_read;
+#else
+    pid_t pid;
+    int stdout_fd;
+    int stderr_fd;
+#endif
+    int used;
+} NexaChildEntry;
+
+static NexaChildEntry *nexa_child_entries = NULL;
+static size_t nexa_child_count = 0;
+static size_t nexa_child_capacity = 0;
+static nx_mutex nexa_child_mutex = NX_MUTEX_INIT;
+
+static int64_t nexa_child_register(const NexaChildEntry *entry) {
+    nx_mutex_lock(&nexa_child_mutex);
+    if (nexa_child_count == nexa_child_capacity) {
+        size_t grown = nexa_child_capacity ? nexa_child_capacity * 2 : 16;
+        NexaChildEntry *entries = (NexaChildEntry *)nexa_alloc_array(
+            grown, sizeof(NexaChildEntry));
+        if (nexa_child_entries) {
+            memcpy(entries, nexa_child_entries,
+                   nexa_child_count * sizeof(NexaChildEntry));
+            nexa_free_owned(nexa_child_entries);
+        }
+        nexa_child_entries = entries;
+        nexa_child_capacity = grown;
+    }
+    size_t index = nexa_child_count++;
+    nexa_child_entries[index] = *entry;
+    nexa_child_entries[index].used = 1;
+    nx_mutex_unlock(&nexa_child_mutex);
+    return (int64_t)index + 1;
+}
+
+/* Take (remove) a child entry for waiting; 0 when invalid. */
+static int nexa_child_take(int64_t handle, NexaChildEntry *out) {
+    nx_mutex_lock(&nexa_child_mutex);
+    int found = 0;
+    if (handle >= 1 && (size_t)handle <= nexa_child_count) {
+        NexaChildEntry *entry = &nexa_child_entries[handle - 1];
+        if (entry->used) {
+            *out = *entry;
+            entry->used = 0;
+            found = 1;
+        }
+    }
+    nx_mutex_unlock(&nexa_child_mutex);
+    return found;
+}
+
+/* Growable capture buffer for one child output stream. */
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} NexaCapture;
+
+static void nexa_capture_append(NexaCapture *capture, const char *bytes,
+                                size_t count) {
+    if (capture->len + count + 1 > capture->cap) {
+        size_t grown = capture->cap ? capture->cap * 2 : 4096;
+        while (grown < capture->len + count + 1) {
+            grown *= 2;
+        }
+        char *data = (char *)nexa_alloc((int64_t)grown);
+        if (capture->data) {
+            memcpy(data, capture->data, capture->len);
+            nexa_free_owned(capture->data);
+        }
+        capture->data = data;
+        capture->cap = grown;
+    }
+    memcpy(capture->data + capture->len, bytes, count);
+    capture->len += count;
+    capture->data[capture->len] = '\0';
+}
+
+static void *nexa_process_result(int64_t code, NexaCapture *out,
+                                 NexaCapture *err) {
+    void *vector = nexa_vec_new();
+    nexa_vec_push_str(vector, nexa_int_to_string(code));
+    nexa_vec_push_str(vector, nexa_str_dup(out->data ? out->data : ""));
+    nexa_vec_push_str(vector, nexa_str_dup(err->data ? err->data : ""));
+    nexa_free_owned(out->data);
+    nexa_free_owned(err->data);
+    return vector;
+}
+
+#if !defined(_WIN32)
+
+int64_t nexa_process_spawn(void *argv, char **error_out) {
+    int64_t count = nexa_vec_len(argv);
+    if (count == 0) {
+        *error_out = nexa_str_dup("cannot run an empty command (argv is empty)");
+        return -1;
+    }
+    NexaVector *items = (NexaVector *)argv;
+    char **args = (char **)nexa_alloc_array((size_t)count + 1, sizeof(char *));
+    for (int64_t i = 0; i < count; i++) {
+        args[i] = ((char **)items->data)[i];
+    }
+    args[count] = NULL;
+    int stdout_pipe[2];
+    int stderr_pipe[2];
+    int error_pipe[2];
+    if (pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0 ||
+        pipe(error_pipe) != 0) {
+        *error_out = nexa_str_dup(strerror(errno));
+        nexa_free_owned(args);
+        return -1;
+    }
+    /* The error pipe's write end is close-on-exec: the parent reads
+     * EOF when exec succeeds, or the child's errno when it fails,
+     * so spawn reports "cannot run" synchronously like the VM. */
+    fcntl(error_pipe[1], F_SETFD, FD_CLOEXEC);
+    pid_t pid = fork();
+    if (pid < 0) {
+        *error_out = nexa_str_dup(strerror(errno));
+        close(stdout_pipe[0]);
+        close(stdout_pipe[1]);
+        close(stderr_pipe[0]);
+        close(stderr_pipe[1]);
+        close(error_pipe[0]);
+        close(error_pipe[1]);
+        nexa_free_owned(args);
+        return -1;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+        }
+        dup2(stdout_pipe[1], STDOUT_FILENO);
+        dup2(stderr_pipe[1], STDERR_FILENO);
+        close(stdout_pipe[0]);
+        close(stdout_pipe[1]);
+        close(stderr_pipe[0]);
+        close(stderr_pipe[1]);
+        close(error_pipe[0]);
+        execvp(args[0], args);
+        int failure = errno;
+        ssize_t written = write(error_pipe[1], &failure, sizeof(failure));
+        (void)written;
+        _exit(127);
+    }
+    close(stdout_pipe[1]);
+    close(stderr_pipe[1]);
+    close(error_pipe[1]);
+    int child_errno = 0;
+    size_t got = 0;
+    char *cursor = (char *)&child_errno;
+    while (got < sizeof(child_errno)) {
+        ssize_t read_count =
+            read(error_pipe[0], cursor + got, sizeof(child_errno) - got);
+        if (read_count <= 0) {
+            break;
+        }
+        got += (size_t)read_count;
+    }
+    close(error_pipe[0]);
+    if (got == sizeof(child_errno)) {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        close(stdout_pipe[0]);
+        close(stderr_pipe[0]);
+        char message[512];
+        snprintf(message, sizeof(message), "cannot run `%s`: %s", args[0],
+                 strerror(child_errno));
+        *error_out = nexa_str_dup(message);
+        nexa_free_owned(args);
+        return -1;
+    }
+    nexa_free_owned(args);
+    NexaChildEntry entry;
+    entry.pid = pid;
+    entry.stdout_fd = stdout_pipe[0];
+    entry.stderr_fd = stderr_pipe[0];
+    entry.used = 1;
+    return nexa_child_register(&entry);
+}
+
+void *nexa_process_wait(int64_t handle, char **error_out) {
+    NexaChildEntry entry;
+    if (!nexa_child_take(handle, &entry)) {
+        char message[80];
+        snprintf(message, sizeof(message), "invalid process handle %lld",
+                 (long long)handle);
+        *error_out = nexa_str_dup(message);
+        return NULL;
+    }
+    /* Drain both pipes concurrently with poll so a child filling
+     * one pipe buffer cannot deadlock against a parent reading the
+     * other (the VM uses reader threads for the same reason). */
+    NexaCapture out = {NULL, 0, 0};
+    NexaCapture err = {NULL, 0, 0};
+    int fds[2] = {entry.stdout_fd, entry.stderr_fd};
+    NexaCapture *captures[2] = {&out, &err};
+    int open_count = 2;
+    while (open_count > 0) {
+        struct pollfd polls[2];
+        for (int i = 0; i < 2; i++) {
+            polls[i].fd = fds[i];
+            polls[i].events = POLLIN;
+            polls[i].revents = 0;
+        }
+        int ready = poll(polls, 2, -1);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        for (int i = 0; i < 2; i++) {
+            if (fds[i] < 0 || !(polls[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+                continue;
+            }
+            char chunk[4096];
+            ssize_t read_count = read(fds[i], chunk, sizeof(chunk));
+            if (read_count > 0) {
+                nexa_capture_append(captures[i], chunk, (size_t)read_count);
+            } else {
+                close(fds[i]);
+                fds[i] = -1;
+                open_count--;
+            }
+        }
+    }
+    int status = 0;
+    while (waitpid(entry.pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    int64_t code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return nexa_process_result(code, &out, &err);
+}
+
+int nexa_process_kill(int64_t handle) {
+    nx_mutex_lock(&nexa_child_mutex);
+    int killed = 0;
+    if (handle >= 1 && (size_t)handle <= nexa_child_count) {
+        NexaChildEntry *entry = &nexa_child_entries[handle - 1];
+        if (entry->used) {
+            killed = kill(entry->pid, SIGKILL) == 0;
+        }
+    }
+    nx_mutex_unlock(&nexa_child_mutex);
+    return killed;
+}
+
+#else /* Windows */
+
+/* Quote one argument for a CreateProcess command line using the
+ * standard backslash rules (the same algorithm Rust's std uses),
+ * appending to `capture`. There is still no shell: CreateProcess
+ * parses this line back into the same argv. */
+static void nexa_win_quote(NexaCapture *capture, const char *arg) {
+    int needs_quotes = arg[0] == '\0' || strpbrk(arg, " \t\"") != NULL;
+    if (!needs_quotes) {
+        nexa_capture_append(capture, arg, strlen(arg));
+        return;
+    }
+    nexa_capture_append(capture, "\"", 1);
+    size_t backslashes = 0;
+    for (const char *p = arg; *p; p++) {
+        if (*p == '\\') {
+            backslashes++;
+            continue;
+        }
+        if (*p == '"') {
+            for (size_t i = 0; i < backslashes * 2 + 1; i++) {
+                nexa_capture_append(capture, "\\", 1);
+            }
+            nexa_capture_append(capture, "\"", 1);
+        } else {
+            for (size_t i = 0; i < backslashes; i++) {
+                nexa_capture_append(capture, "\\", 1);
+            }
+            nexa_capture_append(capture, p, 1);
+        }
+        backslashes = 0;
+    }
+    for (size_t i = 0; i < backslashes * 2; i++) {
+        nexa_capture_append(capture, "\\", 1);
+    }
+    nexa_capture_append(capture, "\"", 1);
+}
+
+int64_t nexa_process_spawn(void *argv, char **error_out) {
+    int64_t count = nexa_vec_len(argv);
+    if (count == 0) {
+        *error_out = nexa_str_dup("cannot run an empty command (argv is empty)");
+        return -1;
+    }
+    NexaVector *items = (NexaVector *)argv;
+    NexaCapture command = {NULL, 0, 0};
+    for (int64_t i = 0; i < count; i++) {
+        if (i > 0) {
+            nexa_capture_append(&command, " ", 1);
+        }
+        nexa_win_quote(&command, ((char **)items->data)[i]);
+    }
+    SECURITY_ATTRIBUTES security;
+    security.nLength = sizeof(security);
+    security.lpSecurityDescriptor = NULL;
+    security.bInheritHandle = TRUE;
+    HANDLE stdout_read = NULL;
+    HANDLE stdout_write = NULL;
+    HANDLE stderr_read = NULL;
+    HANDLE stderr_write = NULL;
+    if (!CreatePipe(&stdout_read, &stdout_write, &security, 0) ||
+        !CreatePipe(&stderr_read, &stderr_write, &security, 0)) {
+        *error_out = nexa_str_dup("cannot create pipes for child process");
+        nexa_free_owned(command.data);
+        return -1;
+    }
+    SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0);
+    HANDLE devnull = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ,
+                                 &security, OPEN_EXISTING, 0, NULL);
+    STARTUPINFOA startup;
+    memset(&startup, 0, sizeof(startup));
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = devnull;
+    startup.hStdOutput = stdout_write;
+    startup.hStdError = stderr_write;
+    PROCESS_INFORMATION info;
+    memset(&info, 0, sizeof(info));
+    BOOL started = CreateProcessA(NULL, command.data, NULL, NULL, TRUE, 0,
+                                  NULL, NULL, &startup, &info);
+    DWORD failure = started ? 0 : GetLastError();
+    CloseHandle(stdout_write);
+    CloseHandle(stderr_write);
+    if (devnull != INVALID_HANDLE_VALUE) {
+        CloseHandle(devnull);
+    }
+    if (!started) {
+        CloseHandle(stdout_read);
+        CloseHandle(stderr_read);
+        char message[512];
+        snprintf(message, sizeof(message), "cannot run `%s`: windows error %lu",
+                 ((char **)items->data)[0], (unsigned long)failure);
+        *error_out = nexa_str_dup(message);
+        nexa_free_owned(command.data);
+        return -1;
+    }
+    CloseHandle(info.hThread);
+    nexa_free_owned(command.data);
+    NexaChildEntry entry;
+    entry.process = info.hProcess;
+    entry.stdout_read = stdout_read;
+    entry.stderr_read = stderr_read;
+    entry.used = 1;
+    return nexa_child_register(&entry);
+}
+
+static void nexa_win_drain(HANDLE pipe, NexaCapture *capture, int *eof) {
+    DWORD available = 0;
+    if (!PeekNamedPipe(pipe, NULL, 0, NULL, &available, NULL)) {
+        *eof = 1;
+        return;
+    }
+    while (available > 0) {
+        char chunk[4096];
+        DWORD want = available < sizeof(chunk) ? available : sizeof(chunk);
+        DWORD read_count = 0;
+        if (!ReadFile(pipe, chunk, want, &read_count, NULL) ||
+            read_count == 0) {
+            *eof = 1;
+            return;
+        }
+        nexa_capture_append(capture, chunk, read_count);
+        available -= read_count;
+    }
+}
+
+void *nexa_process_wait(int64_t handle, char **error_out) {
+    NexaChildEntry entry;
+    if (!nexa_child_take(handle, &entry)) {
+        char message[80];
+        snprintf(message, sizeof(message), "invalid process handle %lld",
+                 (long long)handle);
+        *error_out = nexa_str_dup(message);
+        return NULL;
+    }
+    NexaCapture out = {NULL, 0, 0};
+    NexaCapture err = {NULL, 0, 0};
+    int out_eof = 0;
+    int err_eof = 0;
+    for (;;) {
+        nexa_win_drain(entry.stdout_read, &out, &out_eof);
+        nexa_win_drain(entry.stderr_read, &err, &err_eof);
+        DWORD wait = WaitForSingleObject(entry.process, 1);
+        if (wait == WAIT_OBJECT_0 && out_eof && err_eof) {
+            break;
+        }
+        if (wait == WAIT_OBJECT_0) {
+            /* Child exited; drain whatever is left, then finish
+             * even if a grandchild keeps a pipe open. */
+            nexa_win_drain(entry.stdout_read, &out, &out_eof);
+            nexa_win_drain(entry.stderr_read, &err, &err_eof);
+            break;
+        }
+    }
+    DWORD code = 0;
+    GetExitCodeProcess(entry.process, &code);
+    CloseHandle(entry.process);
+    CloseHandle(entry.stdout_read);
+    CloseHandle(entry.stderr_read);
+    return nexa_process_result((int64_t)code, &out, &err);
+}
+
+int nexa_process_kill(int64_t handle) {
+    nx_mutex_lock(&nexa_child_mutex);
+    int killed = 0;
+    if (handle >= 1 && (size_t)handle <= nexa_child_count) {
+        NexaChildEntry *entry = &nexa_child_entries[handle - 1];
+        if (entry->used) {
+            killed = TerminateProcess(entry->process, 1) != 0;
+        }
+    }
+    nx_mutex_unlock(&nexa_child_mutex);
+    return killed;
+}
+
+#endif /* Windows */
+
+void *nexa_process_run(void *argv, char **error_out) {
+    int64_t handle = nexa_process_spawn(argv, error_out);
+    if (handle < 0) {
+        return NULL;
+    }
+    return nexa_process_wait(handle, error_out);
+}
+
+void nexa_process_exit(int64_t code) {
+    fflush(stdout);
+    fflush(stderr);
+    exit((int)code);
+}
+
+/* -- SQLite (dlopen, like OpenSSL) ---------------------------------- */
+
+typedef struct {
+    void *handle;
+    int loaded;
+    int failed;
+    int (*open)(const char *filename, void **db);
+    int (*close)(void *db);
+    int (*prepare_v2)(void *db, const char *sql, int nbyte, void **stmt,
+                      const char **tail);
+    int (*bind_text)(void *stmt, int index, const char *text, int nbyte,
+                     void (*destructor)(void *));
+    int (*bind_parameter_count)(void *stmt);
+    int (*step)(void *stmt);
+    int (*column_count)(void *stmt);
+    const char *(*column_name)(void *stmt, int index);
+    int (*column_type)(void *stmt, int index);
+    const unsigned char *(*column_text)(void *stmt, int index);
+    int (*finalize)(void *stmt);
+    const char *(*errmsg)(void *db);
+    int (*changes)(void *db);
+} NexaSqlite;
+
+static NexaSqlite nexa_sqlite;
+static nx_mutex nexa_sqlite_mutex = NX_MUTEX_INIT;
+
+#define NX_SQLITE_SYMBOL(field, name)                                          \
+    do {                                                                       \
+        *(void **)(&nexa_sqlite.field) =                                       \
+            nx_library_symbol(nexa_sqlite.handle, NULL, name);                 \
+        if (!nexa_sqlite.field) {                                              \
+            ok = 0;                                                            \
+        }                                                                      \
+    } while (0)
+
+/* Load libsqlite3 once. Returns 1 when usable; on failure
+ * *error_out explains what to install. */
+static int nx_sqlite_load(char **error_out) {
+    nx_mutex_lock(&nexa_sqlite_mutex);
+    if (nexa_sqlite.loaded) {
+        nx_mutex_unlock(&nexa_sqlite_mutex);
+        return 1;
+    }
+    if (nexa_sqlite.failed) {
+        nx_mutex_unlock(&nexa_sqlite_mutex);
+        *error_out = nexa_str_dup(
+            "SQLite is not available: libsqlite3 was not found on this "
+            "system (install libsqlite3-0 / sqlite-libs, or use the VM "
+            "target, which bundles SQLite)");
+        return 0;
+    }
+#if defined(_WIN32)
+    static const char *const names[] = {"winsqlite3.dll", "sqlite3.dll"};
+#elif defined(__APPLE__)
+    static const char *const names[] = {
+        "libsqlite3.dylib", "/usr/lib/libsqlite3.dylib",
+        "/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib",
+        "/usr/local/opt/sqlite/lib/libsqlite3.dylib"};
+#else
+    static const char *const names[] = {"libsqlite3.so.0", "libsqlite3.so"};
+#endif
+    nexa_sqlite.handle =
+        nx_library_open(names, sizeof(names) / sizeof(names[0]));
+    int ok = nexa_sqlite.handle != NULL;
+    if (ok) {
+        NX_SQLITE_SYMBOL(open, "sqlite3_open");
+        NX_SQLITE_SYMBOL(close, "sqlite3_close");
+        NX_SQLITE_SYMBOL(prepare_v2, "sqlite3_prepare_v2");
+        NX_SQLITE_SYMBOL(bind_text, "sqlite3_bind_text");
+        NX_SQLITE_SYMBOL(bind_parameter_count, "sqlite3_bind_parameter_count");
+        NX_SQLITE_SYMBOL(step, "sqlite3_step");
+        NX_SQLITE_SYMBOL(column_count, "sqlite3_column_count");
+        NX_SQLITE_SYMBOL(column_name, "sqlite3_column_name");
+        NX_SQLITE_SYMBOL(column_type, "sqlite3_column_type");
+        NX_SQLITE_SYMBOL(column_text, "sqlite3_column_text");
+        NX_SQLITE_SYMBOL(finalize, "sqlite3_finalize");
+        NX_SQLITE_SYMBOL(errmsg, "sqlite3_errmsg");
+        NX_SQLITE_SYMBOL(changes, "sqlite3_changes");
+    }
+    if (!ok) {
+        nexa_sqlite.failed = 1;
+        nx_mutex_unlock(&nexa_sqlite_mutex);
+        *error_out = nexa_str_dup(
+            "SQLite is not available: libsqlite3 was not found on this "
+            "system (install libsqlite3-0 / sqlite-libs, or use the VM "
+            "target, which bundles SQLite)");
+        return 0;
+    }
+    nexa_sqlite.loaded = 1;
+    nx_mutex_unlock(&nexa_sqlite_mutex);
+    return 1;
+}
+
+#undef NX_SQLITE_SYMBOL
+
+typedef struct {
+    void *db;
+    int used;
+} NexaDbEntry;
+
+static NexaDbEntry *nexa_db_entries = NULL;
+static size_t nexa_db_count = 0;
+static size_t nexa_db_capacity = 0;
+static nx_mutex nexa_db_mutex = NX_MUTEX_INIT;
+
+int64_t nexa_db_open(const char *path, char **error_out) {
+    if (!nx_sqlite_load(error_out)) {
+        return -1;
+    }
+    void *db = NULL;
+    int status = nexa_sqlite.open(path ? path : "", &db);
+    if (status != 0) { /* SQLITE_OK */
+        *error_out =
+            nexa_str_dup(db ? nexa_sqlite.errmsg(db) : "cannot open database");
+        if (db) {
+            nexa_sqlite.close(db);
+        }
+        return -1;
+    }
+    nx_mutex_lock(&nexa_db_mutex);
+    if (nexa_db_count == nexa_db_capacity) {
+        size_t grown = nexa_db_capacity ? nexa_db_capacity * 2 : 16;
+        NexaDbEntry *entries =
+            (NexaDbEntry *)nexa_alloc_array(grown, sizeof(NexaDbEntry));
+        if (nexa_db_entries) {
+            memcpy(entries, nexa_db_entries,
+                   nexa_db_count * sizeof(NexaDbEntry));
+            nexa_free_owned(nexa_db_entries);
+        }
+        nexa_db_entries = entries;
+        nexa_db_capacity = grown;
+    }
+    size_t index = nexa_db_count++;
+    nexa_db_entries[index].db = db;
+    nexa_db_entries[index].used = 1;
+    nx_mutex_unlock(&nexa_db_mutex);
+    return (int64_t)index + 1;
+}
+
+int nexa_db_close(int64_t handle) {
+    nx_mutex_lock(&nexa_db_mutex);
+    int closed = 0;
+    if (handle >= 1 && (size_t)handle <= nexa_db_count) {
+        NexaDbEntry *entry = &nexa_db_entries[handle - 1];
+        if (entry->used) {
+            entry->used = 0;
+            nexa_sqlite.close(entry->db);
+            entry->db = NULL;
+            closed = 1;
+        }
+    }
+    nx_mutex_unlock(&nexa_db_mutex);
+    return closed;
+}
+
+static void *nexa_db_lookup(int64_t handle) {
+    nx_mutex_lock(&nexa_db_mutex);
+    void *db = NULL;
+    if (handle >= 1 && (size_t)handle <= nexa_db_count &&
+        nexa_db_entries[handle - 1].used) {
+        db = nexa_db_entries[handle - 1].db;
+    }
+    nx_mutex_unlock(&nexa_db_mutex);
+    return db;
+}
+
+/* Prepare `sql` and bind `params` (Vector<String>) as TEXT to its
+ * ? placeholders. On success returns the statement (NULL for empty
+ * SQL) and sets *tail_out past the first statement; on failure
+ * returns NULL with *error_out set and *failed_out = 1. */
+static void *nexa_db_prepare(void *db, const char *sql, void *params,
+                             const char **tail_out, int *failed_out,
+                             char **error_out) {
+    *failed_out = 0;
+    *tail_out = NULL;
+    void *stmt = NULL;
+    int status =
+        nexa_sqlite.prepare_v2(db, sql ? sql : "", -1, &stmt, tail_out);
+    if (status != 0) {
+        *error_out = nexa_str_dup(nexa_sqlite.errmsg(db));
+        *failed_out = 1;
+        return NULL;
+    }
+    if (!stmt) {
+        return NULL; /* empty / comment-only SQL */
+    }
+    int expected = nexa_sqlite.bind_parameter_count(stmt);
+    int64_t given = nexa_vec_len(params);
+    if (given != expected) {
+        char message[128];
+        snprintf(message, sizeof(message),
+                 "Wrong number of parameters passed to query. Got %lld, "
+                 "needed %d",
+                 (long long)given, expected);
+        *error_out = nexa_str_dup(message);
+        nexa_sqlite.finalize(stmt);
+        *failed_out = 1;
+        return NULL;
+    }
+    NexaVector *items = (NexaVector *)params;
+    for (int i = 0; i < expected; i++) {
+        const char *text = ((char **)items->data)[i];
+        /* SQLITE_TRANSIENT is (void (*)(void *))-1: SQLite copies
+         * the text, so the NEXA string may be freed afterwards. */
+        status = nexa_sqlite.bind_text(stmt, i + 1, text ? text : "", -1,
+                                       (void (*)(void *)) - 1);
+        if (status != 0) {
+            *error_out = nexa_str_dup(nexa_sqlite.errmsg(db));
+            nexa_sqlite.finalize(stmt);
+            *failed_out = 1;
+            return NULL;
+        }
+    }
+    return stmt;
+}
+
+int64_t nexa_db_exec(int64_t handle, const char *sql, void *params,
+                     char **error_out) {
+    void *db = nexa_db_lookup(handle);
+    if (!db) {
+        char message[80];
+        snprintf(message, sizeof(message), "invalid database handle %lld",
+                 (long long)handle);
+        *error_out = nexa_str_dup(message);
+        return -1;
+    }
+    const char *tail = NULL;
+    int failed = 0;
+    void *stmt = nexa_db_prepare(db, sql, params, &tail, &failed, error_out);
+    if (failed) {
+        return -1;
+    }
+    if (!stmt) {
+        return 0; /* empty SQL changes nothing */
+    }
+    /* One statement at a time, like the VM (rusqlite extra_check):
+     * anything past whitespace/semicolons is a second statement. */
+    if (tail) {
+        while (*tail == ' ' || *tail == '\t' || *tail == '\n' ||
+               *tail == '\r' || *tail == ';') {
+            tail++;
+        }
+        if (*tail) {
+            *error_out = nexa_str_dup("Multiple statements provided");
+            nexa_sqlite.finalize(stmt);
+            return -1;
+        }
+    }
+    if (nexa_sqlite.column_count(stmt) > 0) {
+        *error_out = nexa_str_dup(
+            "Execute returned results - did you mean to call query?");
+        nexa_sqlite.finalize(stmt);
+        return -1;
+    }
+    int status = nexa_sqlite.step(stmt);
+    int64_t changed = nexa_sqlite.changes(db);
+    nexa_sqlite.finalize(stmt);
+    if (status != 101) { /* SQLITE_DONE */
+        *error_out = nexa_str_dup(nexa_sqlite.errmsg(db));
+        return -1;
+    }
+    return changed;
+}
+
+void *nexa_db_query(int64_t handle, const char *sql, void *params,
+                    char **error_out) {
+    void *db = nexa_db_lookup(handle);
+    if (!db) {
+        char message[80];
+        snprintf(message, sizeof(message), "invalid database handle %lld",
+                 (long long)handle);
+        *error_out = nexa_str_dup(message);
+        return NULL;
+    }
+    const char *tail = NULL;
+    int failed = 0;
+    void *stmt = nexa_db_prepare(db, sql, params, &tail, &failed, error_out);
+    (void)tail; /* query runs the first statement; the rest never runs */
+    if (failed) {
+        return NULL;
+    }
+    void *vector = nexa_vec_new();
+    if (!stmt) {
+        nexa_vec_push_str(vector, nexa_str_dup("0"));
+        return vector;
+    }
+    int columns = nexa_sqlite.column_count(stmt);
+    nexa_vec_push_str(vector, nexa_int_to_string(columns));
+    for (int i = 0; i < columns; i++) {
+        const char *name = nexa_sqlite.column_name(stmt, i);
+        nexa_vec_push_str(vector, nexa_str_dup(name ? name : ""));
+    }
+    for (;;) {
+        int status = nexa_sqlite.step(stmt);
+        if (status == 101) { /* SQLITE_DONE */
+            break;
+        }
+        if (status != 100) { /* SQLITE_ROW */
+            *error_out = nexa_str_dup(nexa_sqlite.errmsg(db));
+            nexa_sqlite.finalize(stmt);
+            nexa_vec_drop_str(vector);
+            return NULL;
+        }
+        for (int i = 0; i < columns; i++) {
+            if (nexa_sqlite.column_type(stmt, i) == 5) { /* SQLITE_NULL */
+                nexa_vec_push_str(vector, nexa_str_dup("N"));
+            } else {
+                const unsigned char *text = nexa_sqlite.column_text(stmt, i);
+                nexa_vec_push_str(
+                    vector,
+                    nexa_str_concat("T", text ? (const char *)text : ""));
+            }
+        }
+    }
+    nexa_sqlite.finalize(stmt);
+    return vector;
 }

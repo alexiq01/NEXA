@@ -39,12 +39,23 @@
 //!   index is a file you control, and `nexac add` pins the chosen
 //!   package into `nexa.toml` as a git dependency with exact commit
 //!   and checksum.
+//! - **A version solver** ([`solver`]): before anything is cloned,
+//!   registry requirements from the root project, readable path
+//!   dependencies and index `dependencies` metadata are solved
+//!   together (backtracking, highest versions first), so a diamond
+//!   picks the highest version satisfying *every* constraint
+//!   instead of failing on whichever requirement was visited
+//!   second. Unsatisfiable sets fail with every conflicting
+//!   requirement listed.
+//! - **Publishing** ([`publish`]): `nexac publish` copies a library
+//!   package next to the index file as a small git repository and
+//!   appends its index entry (checksum + solver metadata);
+//!   `nexac search` lists/searches the index.
 //!
 //! What does not exist yet, and says so instead of faking it: a
-//! hosted registry or network-fetched index (`NX0909`), workspaces,
-//! dev-dependencies and a general version solver (one version per
-//! package name per project, by construction; the index picks the
-//! highest version matching one constraint).
+//! hosted registry or network-fetched index (`NX0909`), workspaces
+//! and dev-dependencies. One version per package name per project
+//! remains the rule — the solver's job is finding that version.
 //!
 //! Diagnostics use the `NX09xx` range: `NX0901` dependency not
 //! found, `NX0902` invalid manifest, `NX0903` version conflict or
@@ -54,7 +65,8 @@
 //! version or constraint, `NX0908` invalid lockfile, `NX0909`
 //! invalid/unreadable registry index, `NX0910` git clone/checkout
 //! failure, `NX0911` checksum mismatch against an index/manifest
-//! pin.
+//! pin, `NX0912` publish refusal (duplicate version, path
+//! dependency, not a library).
 //!
 //! Zero external dependencies, like the rest of the workspace:
 //! the TOML-subset parser, semver and SHA-256 are implemented here.
@@ -63,9 +75,11 @@
 
 pub mod lock;
 pub mod manifest;
+pub mod publish;
 pub mod registry;
 pub mod semver;
 pub mod sha256;
+pub mod solver;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -73,8 +87,10 @@ use std::path::{Component, Path, PathBuf};
 
 pub use lock::{ensure_lock, update_lock, LockOutcome, LockedPackage, Lockfile};
 pub use manifest::{Dependency, Manifest};
-pub use registry::{Index, IndexEntry, ResolveOptions};
+pub use publish::{publish_package, PublishOptions, Published};
+pub use registry::{Index, IndexDependency, IndexEntry, ResolveOptions};
 pub use semver::{Constraint, Version};
+pub use solver::{solve as solve_versions, Requirement};
 
 /// A package-manager failure with a stable `NX09xx` code.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,7 +334,9 @@ pub fn resolve_with_manifest_options(
         manifest_index: root_manifest.registry_index.clone(),
         index: None,
         index_tried: false,
+        solved: None,
     };
+    resolver.presolve(root_manifest, &root_name, &root_dir)?;
     if let Some(warning) = manifest::edition_warning(root_manifest) {
         resolver.warnings.push(warning);
     }
@@ -378,6 +396,10 @@ struct Resolver {
     manifest_index: Option<String>,
     index: Option<Index>,
     index_tried: bool,
+    /// Solver-chosen registry versions (see [`solver`]), computed
+    /// before visiting when registry requirements and an index are
+    /// both present.
+    solved: Option<std::collections::BTreeMap<String, Version>>,
 }
 
 /// Where one dependency entry points, before its manifest is read.
@@ -394,6 +416,58 @@ struct Located {
 }
 
 impl Resolver {
+    /// Run the version solver over every registry requirement that
+    /// is knowable before cloning: the root project's, those of
+    /// path dependencies (manifests readable in place, recursively)
+    /// and — inside the solver — the `dependencies` metadata of
+    /// index entries. Registry requirements discovered only after
+    /// a git checkout are not in this set; they fall back to
+    /// highest-matching selection with the usual conflict checks.
+    /// Best-effort by design: unreadable path manifests and
+    /// unparsable constraints are left for `visit` to diagnose
+    /// with full context, and with no index configured the
+    /// `NX0905` from `visit` stands.
+    fn presolve(
+        &mut self,
+        root_manifest: &Manifest,
+        root_name: &str,
+        root_dir: &Path,
+    ) -> Result<(), PackageError> {
+        let mut requirements = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        if !collect_registry_requirements(
+            root_manifest,
+            root_name,
+            root_dir,
+            &mut visited,
+            &mut requirements,
+            0,
+        ) || requirements.is_empty()
+        {
+            return Ok(());
+        }
+        let Some(index) = self.load_index_once()? else {
+            return Ok(());
+        };
+        self.solved = Some(solver::solve(index, &requirements)?);
+        Ok(())
+    }
+
+    /// Load the registry index once, when one is configured.
+    fn load_index_once(&mut self) -> Result<Option<&Index>, PackageError> {
+        if !self.index_tried {
+            self.index_tried = true;
+            if let Some(location) = registry::index_location(
+                &self.root_dir,
+                self.manifest_index.as_deref(),
+                &self.options,
+            ) {
+                self.index = Some(registry::load_index(&location, &self.root_dir)?);
+            }
+        }
+        Ok(self.index.as_ref())
+    }
+
     /// Resolve one dependency entry declared by `requirer` (whose
     /// package directory is `requirer_dir`). `stack` is the chain
     /// of package names from the root to `requirer`, for cycle
@@ -583,16 +657,7 @@ impl Resolver {
         requirer: &str,
         constraint: Option<&Constraint>,
     ) -> Result<(IndexEntry, PathBuf), PackageError> {
-        if !self.index_tried {
-            self.index_tried = true;
-            if let Some(location) = registry::index_location(
-                &self.root_dir,
-                self.manifest_index.as_deref(),
-                &self.options,
-            ) {
-                self.index = Some(registry::load_index(&location, &self.root_dir)?);
-            }
-        }
+        self.load_index_once()?;
         let Some(index) = &self.index else {
             return Err(PackageError::new(
                 "NX0905",
@@ -615,6 +680,42 @@ impl Resolver {
         } else {
             index.dir.clone()
         };
+        // Solver-chosen version wins over per-requirement highest:
+        // it is the one version satisfying every requirement the
+        // solver could see. A requirement discovered only now
+        // (e.g. from a git dependency's manifest) that contradicts
+        // the pick is a conflict with a precise explanation.
+        if let Some(chosen) = self
+            .solved
+            .as_ref()
+            .and_then(|solved| solved.get(&dependency.name))
+            .copied()
+        {
+            if let Some(constraint) = constraint {
+                if !constraint.matches(chosen) {
+                    return Err(PackageError::new(
+                        "NX0903",
+                        format!(
+                            "registry dependency `{}` of `{requirer}` requires \
+                             \"{constraint}\", but the version solver selected {} \
+                             {chosen} from the requirements visible in the index \
+                             metadata; this requirement was not among them (it may \
+                             come from a git dependency, or the index entry for \
+                             `{requirer}` is missing its `dependencies` metadata). \
+                             Relax the constraint or fix the index metadata",
+                            dependency.name, dependency.name
+                        ),
+                    ));
+                }
+            }
+            if let Some(entry) = index
+                .entries
+                .iter()
+                .find(|entry| entry.name == dependency.name && entry.version == chosen)
+            {
+                return Ok((entry.clone(), index_dir));
+            }
+        }
         index
             .select(&dependency.name, constraint)
             .cloned()
@@ -808,6 +909,60 @@ impl Resolver {
         stack.pop();
         result
     }
+}
+
+/// Collect registry requirements from `manifest` and, recursively,
+/// from path dependencies whose manifests can be read in place.
+/// Returns `false` when a constraint does not parse (the caller
+/// then skips solving; `visit` reports the `NX0907` properly).
+fn collect_registry_requirements(
+    manifest: &Manifest,
+    requirer: &str,
+    dir: &Path,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<solver::Requirement>,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return true;
+    }
+    for dependency in &manifest.dependencies {
+        if let Some(path) = &dependency.path {
+            let child_dir = dir.join(path);
+            let Ok(canonical_dir) = std::fs::canonicalize(&child_dir) else {
+                continue; // visit() reports NX0901 with context
+            };
+            if !visited.insert(canonical_dir.clone()) {
+                continue;
+            }
+            if let Ok(child) = manifest::load_manifest(&canonical_dir) {
+                if !collect_registry_requirements(
+                    &child,
+                    &dependency.name,
+                    &canonical_dir,
+                    visited,
+                    out,
+                    depth + 1,
+                ) {
+                    return false;
+                }
+            }
+        } else if dependency.git.is_none() {
+            let constraint = match &dependency.version {
+                Some(text) => match Constraint::parse(text) {
+                    Ok(constraint) => constraint,
+                    Err(_) => return false,
+                },
+                None => Constraint::any(),
+            };
+            out.push(solver::Requirement::new(
+                requirer,
+                dependency.name.clone(),
+                constraint,
+            ));
+        }
+    }
+    true
 }
 
 /// Registry dependencies: the checked-out package must declare the

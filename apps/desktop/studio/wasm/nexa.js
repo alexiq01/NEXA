@@ -8,6 +8,7 @@
 //   nexa_alloc(len) -> ptr          nexa_free(ptr, len)
 //   nexa_run(ptr, len) -> result    nexa_check(ptr, len) -> result
 //   nexa_run_project(ptr, len)      nexa_check_project(ptr, len)
+//   nexa_debug_project(ptr, len)    (project frame + debug trailer)
 //   nexa_free_result(ptr)           nexa_last_panic() -> result | 0
 //
 // A result buffer is a little-endian u32 byte length followed by
@@ -27,6 +28,14 @@
 //      { name: "helper.nx", content }], // for sibling modules
 //     "main.nx");
 //   const projectChecked = nexa.checkProject(files, "main.nx");
+//   const paused = nexa.debugProject(files, "main.nx", {
+//     mode: "entry", breakpoints: [{ file: "main.nx", line: 5 }] });
+//   // -> result.debug: { state: "paused"|"exited"|"error", reason,
+//   //    event, task, depth, functionIndex, function, file, line,
+//   //    column, frames: [{ function, file, line, column,
+//   //    locals: [{ name, value, param }] }] }
+//   // Advance with mode "continue" | "step" | "next", passing the
+//   // previous result.debug back as `from`.
 //
 // `loadNexa` also accepts raw bytes (Uint8Array / ArrayBuffer), which
 // is how the Node smoke test loads it from disk.
@@ -38,7 +47,13 @@
 // the embedded std:: library; runProject/checkProject also resolve
 // sibling project modules (bundled in memory by the engine, since
 // the driver loads modules from disk and a browser has no disk).
-// There is no debugger/stepping: the VM runs to completion.
+// The debugger is real but replay-based: the VM hook can only
+// continue or abort and a browser run is one synchronous call, so
+// each debugProject advance re-executes the deterministic program
+// (virtual clock, empty stdin/args, stubbed filesystem/TCP) from
+// the start and aborts at the target pause event, capturing genuine
+// frames, named locals and output there. Cost grows with progress
+// through the program; `nexac debug` is the local debugger.
 // Runs are synchronous: a long program blocks the calling thread,
 // so call from a Web Worker if the UI must stay responsive.
 
@@ -154,6 +169,18 @@ export async function loadNexa(wasmUrl) {
     checkProject(files, entry = "main.nx") {
       return callEngine("nexa_check_project", encodeProjectFrame(files, entry));
     },
+    // Debugger advance (replay-based, see header). request:
+    // { mode: "entry"|"continue"|"step"|"next",
+    //   from: previous result.debug (required except for "entry"),
+    //   breakpoints: [{ file, line }] }
+    debugProject(files, entry = "main.nx", request = {}) {
+      const frame = encodeProjectFrame(files, entry);
+      const trailer = encodeDebugTrailer(request);
+      const bytes = new Uint8Array(frame.length + trailer.length);
+      bytes.set(frame, 0);
+      bytes.set(trailer, frame.length);
+      return callEngine("nexa_debug_project", bytes);
+    },
   };
 }
 
@@ -207,6 +234,54 @@ function encodeProjectFrame(files, entry) {
     offset += chunk.length;
   }
   return frame;
+}
+
+// Debug-request trailer for nexa_debug_project, appended after the
+// project frame: u32 mode (0 entry, 1 continue, 2 step, 3 next),
+// u32 from-event/task/depth/function-index/line/from-breakpoint,
+// from-file text, u32 breakpoint count, per breakpoint file text +
+// u32 line. Text is u32 length + UTF-8, as in the project frame.
+const DEBUG_MODES = { entry: 0, continue: 1, step: 2, next: 3 };
+function encodeDebugTrailer(request) {
+  const mode = DEBUG_MODES[request.mode] ?? 0;
+  const from = request.from ?? {};
+  const breakpoints = Array.isArray(request.breakpoints)
+    ? request.breakpoints
+    : [];
+  const chunks = [];
+  let total = 0;
+  const pushU32 = (value) => {
+    const chunk = new Uint8Array(4);
+    new DataView(chunk.buffer).setUint32(0, value >>> 0, true);
+    chunks.push(chunk);
+    total += 4;
+  };
+  const pushText = (text) => {
+    const bytes = encoder.encode(String(text ?? ""));
+    pushU32(bytes.length);
+    chunks.push(bytes);
+    total += bytes.length;
+  };
+  pushU32(mode);
+  pushU32(from.event ?? 0);
+  pushU32(from.task ?? 0);
+  pushU32(from.depth ?? 0);
+  pushU32(from.functionIndex ?? 0);
+  pushU32(from.line ?? 0);
+  pushU32(from.reason === "breakpoint" ? 1 : 0);
+  pushText(from.file ?? "");
+  pushU32(breakpoints.length);
+  for (const bp of breakpoints) {
+    pushText(bp.file);
+    pushU32(bp.line ?? 0);
+  }
+  const trailer = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    trailer.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return trailer;
 }
 
 async function loadBytes(wasmUrl) {

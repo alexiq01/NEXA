@@ -1,0 +1,43 @@
+module main;
+
+// Minimal std::web server for the requests/sec benchmark in
+// benchmarks/run.py (--web). Not part of the timed core suite: it
+// serves forever until killed. Arguments: [port] [workers].
+// The request logger is replaced with a no-op so the numbers
+// measure request handling, not terminal/file printing (the log
+// line is still formatted by std::web before the logger call).
+use std::io;
+use std::strings;
+use std::web;
+
+fn build_router() -> web::Router {
+    var router = web::router();
+    web::set_logger(&mut router, |line| {});
+    web::get(&mut router, &"/", |request| web::text(&"hello from nexa\n"));
+    web::get(&mut router, &"/api/ping", |request| web::json(&"{\"ok\":true}"));
+    return router;
+}
+
+fn main() -> i32 {
+    var port: i64 = 18080;
+    match strings::parse_int(&io::arg(0)) {
+        Some(value) => {
+            port = value;
+        }
+        None => {}
+    }
+    var workers: i64 = 4;
+    match strings::parse_int(&io::arg(1)) {
+        Some(value) => {
+            workers = value;
+        }
+        None => {}
+    }
+    match web::serve_concurrent(port, build_router, workers) {
+        Ok(_) => 0,
+        Err(message) => {
+            io::eprintln(&message);
+            1
+        }
+    }
+}

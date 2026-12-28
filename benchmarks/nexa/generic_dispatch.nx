@@ -1,0 +1,49 @@
+module main;
+
+// v1.0 baseline for dyn_dispatch.nx: 1,000,000 calls through a
+// generic wrapper `area_of<T: Shape>` (monomorphized static
+// dispatch, but one extra function-call layer vs static_dispatch).
+trait Shape {
+    fn area(self: &Self) -> i64;
+}
+
+struct Square {
+    side: i64,
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+}
+
+impl Shape for Square {
+    fn area(self: &Self) -> i64 {
+        return self.side * self.side;
+    }
+}
+
+impl Shape for Rect {
+    fn area(self: &Self) -> i64 {
+        return self.w * self.h;
+    }
+}
+
+fn area_of<T: Shape>(shape: &T) -> i64 {
+    return shape.area();
+}
+
+fn main() -> i32 {
+    let square = Square { side: 3 };
+    let rect = Rect { w: 2, h: 5 };
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while i < 250000 {
+        total += area_of(&square);
+        total += area_of(&rect);
+        total += area_of(&square);
+        total += area_of(&rect);
+        i += 1;
+    }
+    print(total);
+    return 0;
+}

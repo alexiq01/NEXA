@@ -93,25 +93,52 @@ Emits a `.nxbc` file (default) or LLVM IR text. Default output is
 otherwise. `-o -` writes IR to stdout (bytecode is binary and
 refuses `-`).
 
-### `nexac test [dir]`
+### `nexac test [--filter text] [dir]`
 
 Discovers `tests/*.nx` under the project (default: current
 directory; a single `.nx` file argument also works) and runs each
-file on the VM with empty stdin. A file either:
+test on the VM with empty stdin. A file either:
 
 - defines `#[test]` functions — no arguments, returning nothing or
-  an `i32` exit code; a panic/`std::core::assert` failure or
-  non-zero return fails that test, reported by name
-  (`file::test_name`), each test in its own run; or
+  an `i32` exit code; a panic/assert failure or non-zero return
+  fails that test, reported by name (`file::test_name`), each test
+  in its own run; or
 - defines `main` returning `0` for pass.
 
 Mixing `#[test]` functions and `main` in one file is an error.
-Tests may `use std::...`, sibling modules inside `tests/`, the
-project's dependencies, and the project's own modules
-(`use <package>::<module>::...`); dependencies and `nexa.lock`
-are resolved/verified like a build. Prints per-test results and
-`test result: X passed; Y failed; Z total`; exit 1 if any fail,
-and exit 1 when no tests are found.
+`--filter text` runs only tests whose name (`file::function`, or
+the file stem for `main`-style tests) contains the text; matching
+nothing is exit 1. Tests may `use std::...`, sibling modules
+inside `tests/`, the project's dependencies, and the project's
+own modules (`use <package>::<module>::...`); dependencies and
+`nexa.lock` are resolved/verified like a build. Prints per-test
+results and `test result: X passed; Y failed; Z total`; exit 1
+if any fail, and exit 1 when no tests are found.
+
+Assertion helpers: in `#[test]` files the generated harness
+provides these with no import needed (define a function with the
+same name in the file to override one):
+
+```nexa
+assert_true(condition, &"message")
+assert_false(condition, &"message")
+assert_eq_i64(actual, expected, &"message")   // "message: expected 5, got 4"
+assert_ne_i64(actual, unexpected, &"message")
+assert_eq_str(&actual, &expected, &"message")
+```
+
+A failed assertion panics with the message plus expected/actual
+values. `std::core::assert(condition, &"message")` works too, and
+is the option in `main`-style test files (helpers are only
+injected into `#[test]` harnesses). These helpers are the stopgap
+until a real `std::test` module exists; when it lands it should
+provide the same names so test files keep working unchanged.
+
+`#[should_panic]` above a `#[test]` function passes only when the
+test panics; `#[should_panic(expected = "text")]` additionally
+requires the panic message to contain the text. A compile error
+never counts as a panic. Example: `examples/packages/app/tests/`
+(`nexac test examples/packages/app`).
 
 ### `nexac fmt [--check] [files|dir]`
 
@@ -147,13 +174,16 @@ empty, so benchmarks never block or pollute the report. A run that
 errors or exits non-zero fails the benchmark (exit 1). VM only;
 there is no native benchmarking yet.
 
-### `nexac doc [-o out.md] [file|dir]`
+### `nexac doc [-o out.md | --out-dir dir] [file|dir]`
 
 Generates Markdown from `///` doc comments and `pub` item
 signatures (functions render without bodies; structs, enums and
-traits in full; `impl` blocks list their method signatures). A
-project documents every `.nx` file under `src/`. Default output
-is stdout. Non-`pub` items are omitted.
+traits in full; `impl` blocks list their method signatures).
+`//!` lines at the top of a file become the module description.
+A project documents every `.nx` file under `src/`. Default output
+is one Markdown document on stdout; `-o` writes it to a file;
+`--out-dir dir` writes one page per module (`<module>.md`) plus
+an `index.md` linking them. Non-`pub` items are omitted.
 
 ### `nexac add <pkg>[@constraint] [--index <path|file://...>]`
 
@@ -162,8 +192,36 @@ the system `git`, verify its checksum against the index, pin it in
 `nexa.toml` as a git dependency (exact commit + checksum) and
 rewrite `nexa.lock`. A bare full version (`mathlib@1.2.0`) means
 exactly that version; no constraint adds the highest listed
-version. Run in a project directory; on failure `nexa.toml` is
-left unchanged. See [docs/npmx.md](npmx.md).
+version. Selection uses the version solver: if the highest
+matching version's own registry dependencies (index metadata)
+cannot be satisfied, a lower version that works is chosen, and
+unsatisfiable sets report every conflicting requirement. Run in a
+project directory; on failure `nexa.toml` is left unchanged. See
+[docs/npmx.md](npmx.md).
+
+### `nexac publish [--index path] [--force] [--dry-run] [dir]`
+
+Publishes the library package in `dir` (default: current
+directory) into a local registry index: copies `nexa.toml` +
+`src/**/*.nx` (+ `README.md`) to `packages/<name>-<version>/`
+beside the index file as a small git repository, and appends the
+`[[package]]` entry with the source checksum and
+registry-dependency metadata for the solver. The index comes from
+`--index`, else `NEXA_INDEX`, else `[registry] index` in the
+package's `nexa.toml`, else `./nexa-index.toml` (created when
+missing). Republishing the same name+version is refused (`NX0912`)
+unless `--force` replaces the entry; path dependencies cannot be
+published. `--dry-run` prints the entry and writes nothing. See
+[docs/npmx.md](npmx.md).
+
+### `nexac search [query] [--index path]`
+
+Lists packages in the local registry index, newest version first
+(`(latest)` marked, solver dependencies shown), optionally
+filtered to names containing `query` (case-insensitive). Index
+resolution is `--index`, else `NEXA_INDEX`, else `[registry]
+index` in `./nexa.toml`, else `./nexa-index.toml`. Exit 1 when no
+index is configured or nothing matches.
 
 ### `nexac debug [file|dir] [-- args...]`
 

@@ -14,10 +14,15 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 nexa-driver = { path = "../compiler/driver" }
+# Named for the debugger compile helper's return type.
+nexa-bytecode = { path = "../backend/bytecode" }
 # Lexer + parser are already transitive dependencies of the driver;
 # the multi-file project bundler (src/project.rs) uses them directly
 # to discover items/imports and rewrite references at token level.
 nexa-lexer = { path = "../compiler/lexer" }
+# MIR bodies (from driver::check) carry local names + declaration
+# lines for the debugger panel, in bytecode-function order.
+nexa-mir = { path = "../compiler/mir" }
 nexa-parser = { path = "../compiler/parser" }
 nexa-source = { path = "../compiler/source" }
 nexa-vm = { path = "../vm/engine" }

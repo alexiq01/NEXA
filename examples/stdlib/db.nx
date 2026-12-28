@@ -1,0 +1,70 @@
+module main;
+
+// Standard library SQLite (std::db): an in-memory database with
+// parameterized inserts (the quote in O'Brien is inert data, not
+// SQL), a query with typed cell access, and a transaction that
+// rolls back. Pass a file path to db::open instead of ":memory:"
+// for a persistent database.
+
+use std::db;
+use std::io;
+
+fn main() -> i32 {
+    match db::open(&":memory:") {
+        Ok(database) => {
+            match db::exec0(&database, &"CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score REAL)") {
+                Ok(_) => io::println(&"table created"),
+                Err(message) => io::eprintln(&message),
+            }
+            var alice: Vector<String> = ["Alice", "9.5"];
+            var obrien: Vector<String> = ["O'Brien", "7.25"];
+            match db::exec(&database, &"INSERT INTO users (name, score) VALUES (?, ?)", &alice) {
+                Ok(changed) => print(changed),
+                Err(message) => io::eprintln(&message),
+            }
+            match db::exec(&database, &"INSERT INTO users (name, score) VALUES (?, ?)", &obrien) {
+                Ok(changed) => print(changed),
+                Err(message) => io::eprintln(&message),
+            }
+            match db::query0(&database, &"SELECT id, name, score FROM users ORDER BY id") {
+                Ok(rows) => {
+                    var i: i64 = 0;
+                    while i < db::row_count(&rows) {
+                        io::print(&db::cell(&rows, i, 1));
+                        io::print(&" score=");
+                        match db::cell_f64(&rows, i, 2) {
+                            Some(score) => print(score),
+                            None => io::println(&"none"),
+                        }
+                        i += 1;
+                    }
+                }
+                Err(message) => io::eprintln(&message),
+            }
+            // A rolled-back transaction leaves no trace.
+            match db::begin(&database) {
+                Ok(_) => {}
+                Err(message) => io::eprintln(&message),
+            }
+            var ghost: Vector<String> = ["Ghost", "0"];
+            match db::exec(&database, &"INSERT INTO users (name, score) VALUES (?, ?)", &ghost) {
+                Ok(_) => {}
+                Err(message) => io::eprintln(&message),
+            }
+            match db::rollback(&database) {
+                Ok(_) => io::println(&"rolled back"),
+                Err(message) => io::eprintln(&message),
+            }
+            match db::query0(&database, &"SELECT count(*) FROM users") {
+                Ok(rows) => {
+                    io::print(&"users: ");
+                    io::println(&db::cell(&rows, 0, 0));
+                }
+                Err(message) => io::eprintln(&message),
+            }
+            print(db::close(&database));
+        }
+        Err(message) => io::eprintln(&message),
+    }
+    return 0;
+}

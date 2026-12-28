@@ -1,0 +1,87 @@
+module process;
+
+// Child processes (v1.0.0): run a command and capture its output,
+// or spawn it and wait later.
+//
+// SECURITY: there is no shell. The argument vector is an argv
+// array executed directly (execvp / CreateProcess), so shell
+// metacharacters inside an argument — `;`, `|`, `$(...)`, quotes
+// — are inert data passed to the program, never syntax. If you
+// really want a shell, ask for one explicitly and own the
+// quoting: a Vector<String> of ["sh", "-c", script] passed to process::run.
+//
+// The child's stdin is closed (it reads EOF); stdout and stderr
+// are captured as lossy UTF-8 text. A program that cannot be
+// started (not found, not executable) is an Err, never a fake
+// exit code. In the browser (NEXA Studio) run/spawn_child/wait fail
+// with "processes are not available in the browser"; exit still
+// ends the Studio run with the given code.
+//
+// On the VM, run/wait block the whole VM while the child runs
+// (like blocking networking); natively they block the calling
+// task's thread. Output is drained while waiting, so a child
+// that fills a pipe buffer cannot deadlock against its parent.
+
+pub struct Output {
+    pub exit_code: i64,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub struct Child {
+    pub handle: i64,
+}
+
+fn decode(encoded: Vector<String>) -> Output {
+    var code: i64 = -1;
+    match __nexa_str_parse_int(&encoded[0]) {
+        Some(value) => {
+            code = value;
+        }
+        None => {}
+    }
+    return Output { exit_code: code, stdout: __nexa_str_concat(&encoded[1], &""), stderr: __nexa_str_concat(&encoded[2], &"") };
+}
+
+// Run argv[0] with arguments argv[1..], wait for it to finish,
+// and capture exit code/stdout/stderr. exit_code is -1 when the
+// child was killed by a signal (POSIX).
+pub fn run(argv: &Vector<String>) -> Result<Output, String> {
+    match __nexa_process_run(argv) {
+        Ok(encoded) => Ok(decode(encoded)),
+        Err(message) => Err(message),
+    }
+}
+
+// Spawn argv[0] with arguments argv[1..] without waiting.
+// (Named spawn_child because `spawn` is a language keyword.)
+pub fn spawn_child(argv: &Vector<String>) -> Result<Child, String> {
+    match __nexa_process_spawn(argv) {
+        Ok(handle) => Ok(Child { handle: handle }),
+        Err(message) => Err(message),
+    }
+}
+
+// Wait for a spawned child and capture its output. The handle is
+// consumed: waiting twice is an Err.
+pub fn wait(child: &Child) -> Result<Output, String> {
+    match __nexa_process_wait(child.handle) {
+        Ok(encoded) => Ok(decode(encoded)),
+        Err(message) => Err(message),
+    }
+}
+
+// Kill a spawned child (SIGKILL on POSIX, TerminateProcess on
+// Windows). Returns false for an invalid/already-waited handle.
+// The child must still be waited on to collect its exit code
+// (-1 after a signal death on POSIX, 1 on Windows).
+pub fn kill(child: &Child) -> bool {
+    return __nexa_process_kill(child.handle);
+}
+
+// End the whole program now with `code`. Never returns. On the
+// VM this ends the run with that exit code (the host process is
+// not killed); natively it calls exit(code).
+pub fn exit(code: i64) {
+    __nexa_process_exit(code);
+}

@@ -59,6 +59,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 // The TCP/filesystem arms below still compile on wasm32 (std
 // provides unsupported stubs); execute_intrinsic intercepts them
 // with clear browser errors before they can run.
+use nexa_runtime::tls::{self, TlsListener, TlsStream, TlsVerify};
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::rc::Rc;
@@ -99,6 +100,10 @@ pub struct VmConfig {
     /// Maximum call-frame depth before a stack-overflow runtime error.
     pub max_call_depth: usize,
     /// Maximum executed instructions (guards against infinite loops).
+    /// Default 100M; long-running VM servers should raise it via the
+    /// `NEXA_VM_MAX_INSTRUCTIONS` environment variable (0 = unlimited)
+    /// or by setting this field. A `cpu: N instructions` resource
+    /// contract still applies per task regardless.
     pub max_instructions: u64,
     /// Program arguments visible through `std::io::args` (excluding the
     /// program name, matching the native target's `argv[1..]`).
@@ -113,7 +118,10 @@ impl Default for VmConfig {
     fn default() -> Self {
         Self {
             max_call_depth: 1024,
-            max_instructions: 100_000_000,
+            max_instructions: std::env::var("NEXA_VM_MAX_INSTRUCTIONS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map_or(100_000_000, |n| if n == 0 { u64::MAX } else { n }),
             args: Vec::new(),
             stdin: None,
         }
@@ -323,8 +331,16 @@ fn run_module_inner<'a>(
         args,
         tcp_streams: HashMap::new(),
         tcp_listeners: HashMap::new(),
+        tls_listeners: HashMap::new(),
         udp_sockets: HashMap::new(),
+        ws_registered: Vec::new(),
+        shared_i64: HashMap::new(),
         next_tcp_handle: 1,
+        databases: HashMap::new(),
+        next_db_handle: 1,
+        children: HashMap::new(),
+        next_child_handle: 1,
+        exit_code: None,
         tasks: Vec::new(),
         ready: VecDeque::new(),
         current: 0,
@@ -415,6 +431,12 @@ enum Value {
     Channel(Rc<RefCell<ChannelState>>),
     /// Task handle (scheduler task id).
     Task(u32),
+    /// Trait object `&dyn Trait`: borrowed data cell plus vtable
+    /// (function table indices in trait declaration order).
+    Dyn {
+        data: Cell,
+        vtable: Rc<Vec<u32>>,
+    },
 }
 
 fn cell(value: Value) -> Cell {
@@ -448,6 +470,7 @@ fn value_size(value: &Value, depth: usize) -> u64 {
                 .as_ref()
                 .map_or(0, |env| value_size(&env.borrow(), depth + 1))
         }
+        Value::Dyn { .. } => 32,
         Value::Channel(_) => 128,
         Value::Task(_) => 64,
         _ => 16,
@@ -591,6 +614,7 @@ fn format_value(value: &Value, depth: usize) -> String {
         Value::Str(s) => s.to_string(),
         Value::Ref(inner) => format_value(&inner.borrow(), depth + 1),
         Value::Fn(_) | Value::Closure { .. } => "<fn>".to_owned(),
+        Value::Dyn { .. } => "<dyn>".to_owned(),
         Value::Channel(_) => "<channel>".to_owned(),
         Value::Task(id) => format!("<task {id}>"),
         Value::Array(items) | Value::Vector(items) => {
@@ -680,6 +704,58 @@ enum SliceOutcome {
     MainDone(i32),
 }
 
+/// One connected stream handle: plain TCP or TLS over TCP. The
+/// `tcp_*` IO intrinsics dispatch on this, so std code does not
+/// care which kind a handle is.
+enum Conn {
+    Plain(TcpStream),
+    Tls(Box<TlsStream>),
+}
+
+impl Conn {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buffer),
+            Self::Tls(stream) => stream.read(buffer),
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.write_all(data).and_then(|()| stream.flush()),
+            Self::Tls(stream) => stream.write_all(data).and_then(|()| stream.flush()),
+        }
+    }
+
+    fn set_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream
+                .set_read_timeout(timeout)
+                .and_then(|()| stream.set_write_timeout(timeout)),
+            Self::Tls(stream) => stream.set_timeout(timeout),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self {
+            Self::Plain(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            Self::Tls(stream) => stream.shutdown(),
+        }
+    }
+}
+
+/// Intrinsic error text for a socket IO failure. A read/write
+/// timeout is exactly `"timed out"` on both targets (the contract
+/// polling callers match on); other failures keep the OS message.
+fn io_error_message(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "timed out".to_owned(),
+        _ => error.to_string(),
+    }
+}
+
 struct Vm<'a, 'h> {
     module: &'a Module,
     config: VmConfig,
@@ -687,10 +763,32 @@ struct Vm<'a, 'h> {
     stderr: String,
     stdin_lines: Option<VecDeque<String>>,
     args: Vec<String>,
-    tcp_streams: HashMap<i64, TcpStream>,
+    tcp_streams: HashMap<i64, Conn>,
     tcp_listeners: HashMap<i64, TcpListener>,
+    tls_listeners: HashMap<i64, TlsListener>,
     udp_sockets: HashMap<i64, UdpSocket>,
+    /// Stream handles registered for WebSocket broadcast, in
+    /// registration order.
+    ws_registered: Vec<i64>,
+    /// Shared atomic i64 cells by handle (see the
+    /// `__nexa_shared_i64_*` intrinsics). The VM is single-threaded,
+    /// so a plain map is the atomic; the native target uses a
+    /// mutex-guarded table with the same semantics.
+    shared_i64: HashMap<i64, i64>,
     next_tcp_handle: i64,
+    /// Open SQLite databases by handle (`std::db`); the connection
+    /// itself lives in `nexa_runtime::db` (bundled rusqlite, or a
+    /// clear-error stub on wasm32).
+    databases: HashMap<i64, nexa_runtime::db::Database>,
+    next_db_handle: i64,
+    /// Spawned child processes by handle (`std::process`).
+    children: HashMap<i64, nexa_runtime::host::ChildProcess>,
+    next_child_handle: i64,
+    /// Set by `__nexa_process_exit`: the program ends with this
+    /// code. The intrinsic unwinds with a sentinel runtime error
+    /// that `run` converts back into a normal exit, so `exit`
+    /// works from any task, not just main.
+    exit_code: Option<i32>,
     tasks: Vec<Task>,
     ready: VecDeque<usize>,
     current: usize,
@@ -1013,6 +1111,9 @@ impl Vm<'_, '_> {
                     }
                 }
                 Err(err) => {
+                    if let Some(code) = self.exit_code {
+                        return Ok(code);
+                    }
                     if current == 0 {
                         return Err(err);
                     }
@@ -1658,7 +1759,11 @@ impl Vm<'_, '_> {
                     self.account_heap(value_size(&value, 0))?;
                     self.push(value);
                 }
-                Instruction::MakeClosure { func, captures } => {
+                Instruction::MakeClosure {
+                    func,
+                    captures,
+                    recursive,
+                } => {
                     let mut fields = Vec::with_capacity(usize::from(captures));
                     for _ in 0..captures {
                         fields.push(self.pop()?);
@@ -1671,10 +1776,81 @@ impl Vm<'_, '_> {
                         variant: -1,
                         fields: fields.into_iter().map(cell).collect(),
                     }))));
-                    self.push(Value::Closure {
+                    let closure = Value::Closure {
                         func: u32::from(func),
-                        env: Some(env),
+                        env: Some(env.clone()),
+                    };
+                    if let Some(index) = recursive {
+                        // Patch the self-capture slot with the closure
+                        // itself. This creates an Rc cycle, so a
+                        // recursive closure's environment is not
+                        // reclaimed when it goes out of scope (known
+                        // VM limitation; depth guards keep accounting
+                        // and formatting finite).
+                        let slot = match &*env.borrow() {
+                            Value::Aggregate(agg) => {
+                                agg.borrow().fields.get(usize::from(index)).cloned()
+                            }
+                            _ => None,
+                        };
+                        match slot {
+                            Some(slot) => *slot.borrow_mut() = closure.clone(),
+                            None => {
+                                return Err(self.error("recursive capture index is out of range"));
+                            }
+                        }
+                    }
+                    self.push(closure);
+                }
+                Instruction::MakeDyn { vtable_const } => {
+                    let data = self.pop()?;
+                    let Some(Constant::VTable(entries)) =
+                        self.module.constants.get(vtable_const as usize)
+                    else {
+                        return Err(self.error("MakeDyn constant is not a vtable"));
+                    };
+                    let entries = entries.clone();
+                    let Value::Ref(data_cell) = data else {
+                        return Err(self.error("trait object data is not a reference"));
+                    };
+                    self.push(Value::Dyn {
+                        data: data_cell,
+                        vtable: Rc::new(entries),
                     });
+                }
+                Instruction::CallVirtual { slot, argc } => {
+                    let args = self.pop_args(argc)?;
+                    let receiver = self.pop()?;
+                    // Receiver may arrive behind a reference (e.g.
+                    // stored in a struct field and borrowed).
+                    let receiver = self.deref_value(&receiver)?;
+                    match receiver {
+                        Value::Dyn { data, vtable } => {
+                            let function =
+                                vtable.get(usize::from(slot)).copied().ok_or_else(|| {
+                                    self.error(format!("vtable slot {slot} is out of range"))
+                                })?;
+                            let arity = self
+                                .module
+                                .functions
+                                .get(function as usize)
+                                .map(|f| f.arity);
+                            if arity != Some(u16::from(argc) + 1) {
+                                return Err(self.error(format!(
+                                    "virtual call passes {} argument(s) but the method takes {}",
+                                    argc,
+                                    arity.map_or(0, |a| a.saturating_sub(1))
+                                )));
+                            }
+                            let mut full_args = Vec::with_capacity(args.len() + 1);
+                            full_args.push(Value::Ref(data));
+                            full_args.extend(args);
+                            self.push_frame(function as usize, full_args)?;
+                        }
+                        _ => {
+                            return Err(self.error("virtual call on a non-trait-object value"));
+                        }
+                    }
                 }
                 Instruction::FnToClosure => {
                     let value = self.pop()?;
@@ -1842,6 +2018,9 @@ impl Vm<'_, '_> {
             Some(Constant::Bool(value)) => Ok(Value::Bool(*value)),
             Some(Constant::Unit) => Ok(Value::Unit),
             Some(Constant::Function(function)) => Ok(Value::Fn(*function)),
+            Some(Constant::VTable(_)) => {
+                Err(self.error("vtable constant cannot be loaded as a value"))
+            }
             None => Err(self.error(format!("constant index {index} is out of range"))),
         }
     }
@@ -2262,6 +2441,17 @@ impl Vm<'_, '_> {
         }
     }
 
+    /// A `&Vector<String>` argument as owned strings (db
+    /// parameters, process argv).
+    fn intrinsic_str_vec(&self, value: &Value) -> Result<Vec<String>, RuntimeError> {
+        let items = self.intrinsic_vector(value)?;
+        let mut values = Vec::new();
+        for item in items.borrow().iter() {
+            values.push(self.intrinsic_str(&item.borrow())?);
+        }
+        Ok(values)
+    }
+
     fn tcp_handle(&mut self) -> i64 {
         let handle = self.next_tcp_handle;
         self.next_tcp_handle += 1;
@@ -2286,9 +2476,29 @@ impl Vm<'_, '_> {
         #[cfg(target_arch = "wasm32")]
         {
             let stub = match intrinsic.name {
-                "__nexa_fs_read_file" | "__nexa_fs_write_file" => {
+                "__nexa_fs_read_file"
+                | "__nexa_fs_write_file"
+                | "__nexa_fs_read_bytes"
+                | "__nexa_fs_write_bytes"
+                | "__nexa_fs_mkdir_all" => {
                     Some(make_err("filesystem is not available in the browser"))
                 }
+                "__nexa_db_open" | "__nexa_db_exec" | "__nexa_db_query" => {
+                    Some(make_err("database is not available in the browser"))
+                }
+                "__nexa_db_close" | "__nexa_process_kill" => Some(Value::Bool(false)),
+                "__nexa_env_get" | "__nexa_env_cwd" | "__nexa_env_set_cwd" | "__nexa_env_home" => {
+                    Some(make_err("environment is not available in the browser"))
+                }
+                // Setting/removing is a no-op (there is no
+                // environment); env_get still reports unset.
+                "__nexa_env_set" | "__nexa_env_remove" => Some(Value::Unit),
+                "__nexa_process_run" | "__nexa_process_spawn" | "__nexa_process_wait" => {
+                    Some(make_err("processes are not available in the browser"))
+                }
+                // env_os/env_arch and process_exit work in the
+                // browser too (os/arch report wasm/wasm32; exit
+                // ends the Studio run with the given code).
                 "__nexa_fs_exists" => {
                     return Err(self.error(
                         "filesystem is not available in the browser (std::filesystem::exists)",
@@ -2306,7 +2516,12 @@ impl Vm<'_, '_> {
                 | "__nexa_udp_send_to"
                 | "__nexa_udp_recv_from"
                 | "__nexa_udp_set_timeout"
-                | "__nexa_dns_lookup" => {
+                | "__nexa_dns_lookup"
+                | "__nexa_tls_connect"
+                | "__nexa_tls_listen"
+                | "__nexa_tcp_accept_timeout"
+                | "__nexa_tls_accept_timeout"
+                | "__nexa_ws_send_frame" => {
                     Some(make_err("networking is not available in the browser"))
                 }
                 // Handles can never exist in the browser (connect and
@@ -2314,6 +2529,11 @@ impl Vm<'_, '_> {
                 // invalid-handle answers.
                 "__nexa_tcp_close" | "__nexa_udp_close" => Some(Value::Bool(false)),
                 "__nexa_tcp_local_port" | "__nexa_udp_local_port" => Some(Value::Int(-1)),
+                // No WebSocket can exist in the browser, so the
+                // broadcast registry stays empty; shared i64 cells
+                // are pure VM state and work normally below.
+                "__nexa_ws_register" | "__nexa_ws_unregister" => Some(Value::Bool(false)),
+                "__nexa_ws_broadcast" => Some(Value::Int(0)),
                 "__nexa_now_ms" => Some(Value::Int(i128::from(self.virtual_now_ms))),
                 _ => None,
             };
@@ -2568,7 +2788,7 @@ impl Vm<'_, '_> {
                 match tcp_connect(&host, port) {
                     Ok(stream) => {
                         let handle = self.tcp_handle();
-                        self.tcp_streams.insert(handle, stream);
+                        self.tcp_streams.insert(handle, Conn::Plain(stream));
                         make_ok(Value::Int(i128::from(handle)))
                     }
                     Err(message) => make_err(&message),
@@ -2577,13 +2797,10 @@ impl Vm<'_, '_> {
             "__nexa_tcp_send" => {
                 let handle = self.intrinsic_i64(arg(0)?)?;
                 let data = self.intrinsic_str(arg(1)?)?;
-                match self.tcp_stream_clone(handle) {
-                    Ok(mut stream) => match stream
-                        .write_all(data.as_bytes())
-                        .and_then(|()| stream.flush())
-                    {
+                match self.conn_mut(handle) {
+                    Ok(conn) => match conn.write_all(data.as_bytes()) {
                         Ok(()) => make_ok(Value::Unit),
-                        Err(error) => make_err(&error.to_string()),
+                        Err(error) => make_err(&io_error_message(&error)),
                     },
                     Err(message) => make_err(&message),
                 }
@@ -2591,16 +2808,16 @@ impl Vm<'_, '_> {
             "__nexa_tcp_recv" => {
                 let handle = self.intrinsic_i64(arg(0)?)?;
                 let max = self.intrinsic_i64(arg(1)?)?;
-                match self.tcp_stream_clone(handle) {
-                    Ok(mut stream) => {
+                match self.conn_mut(handle) {
+                    Ok(conn) => {
                         let capacity = usize::try_from(max.clamp(0, 16 * 1024 * 1024)).unwrap_or(0);
                         let mut buffer = vec![0u8; capacity];
-                        match stream.read(&mut buffer) {
+                        match conn.read(&mut buffer) {
                             Ok(read) => {
                                 buffer.truncate(read);
                                 make_ok(make_string(&String::from_utf8_lossy(&buffer)))
                             }
-                            Err(error) => make_err(&error.to_string()),
+                            Err(error) => make_err(&io_error_message(&error)),
                         }
                     }
                     Err(message) => make_err(&message),
@@ -2608,11 +2825,17 @@ impl Vm<'_, '_> {
             }
             "__nexa_tcp_close" => {
                 let handle = self.intrinsic_i64(arg(0)?)?;
-                if let Some(stream) = self.tcp_streams.remove(&handle) {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                self.ws_registered
+                    .retain(|registered| *registered != handle);
+                if let Some(mut conn) = self.tcp_streams.remove(&handle) {
+                    conn.shutdown();
+                    Value::Bool(true)
+                } else if self.tcp_listeners.remove(&handle).is_some()
+                    || self.tls_listeners.remove(&handle).is_some()
+                {
                     Value::Bool(true)
                 } else {
-                    Value::Bool(self.tcp_listeners.remove(&handle).is_some())
+                    Value::Bool(false)
                 }
             }
             "__nexa_tcp_listen" => {
@@ -2638,22 +2861,58 @@ impl Vm<'_, '_> {
                         return Ok(make_err(&format!("invalid listener handle {handle}")));
                     }
                 };
-                match listener.and_then(|listener| listener.accept()) {
+                // A previous accept_timeout may have left the
+                // listener nonblocking; plain accept blocks.
+                let accepted = listener.and_then(|listener| {
+                    listener.set_nonblocking(false)?;
+                    listener.accept()
+                });
+                match accepted {
                     Ok((stream, _peer)) => {
                         let stream_handle = self.tcp_handle();
-                        self.tcp_streams.insert(stream_handle, stream);
+                        self.tcp_streams.insert(stream_handle, Conn::Plain(stream));
                         make_ok(Value::Int(i128::from(stream_handle)))
                     }
-                    Err(error) => make_err(&error.to_string()),
+                    Err(error) => make_err(&io_error_message(&error)),
+                }
+            }
+            "__nexa_tcp_accept_timeout" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let millis = self.intrinsic_i64(arg(1)?)?;
+                let listener = match self.tcp_listeners.get(&handle) {
+                    Some(listener) => listener.try_clone(),
+                    None => {
+                        return Ok(make_err(&format!("invalid listener handle {handle}")));
+                    }
+                };
+                let accepted = listener
+                    .map_err(|error| error.to_string())
+                    .and_then(|listener| {
+                        listener
+                            .set_nonblocking(true)
+                            .map_err(|error| error.to_string())?;
+                        tls::accept_tcp_timeout(&listener, millis)
+                    });
+                match accepted {
+                    Ok(stream) => {
+                        let stream_handle = self.tcp_handle();
+                        self.tcp_streams.insert(stream_handle, Conn::Plain(stream));
+                        make_ok(Value::Int(i128::from(stream_handle)))
+                    }
+                    Err(message) => make_err(&message),
                 }
             }
             "__nexa_tcp_local_port" => {
                 let handle = self.intrinsic_i64(arg(0)?)?;
-                let port = self
-                    .tcp_listeners
-                    .get(&handle)
-                    .and_then(|listener| listener.local_addr().ok())
-                    .map_or(-1, |addr| i128::from(addr.port()));
+                let port = if let Some(listener) = self.tcp_listeners.get(&handle) {
+                    listener
+                        .local_addr()
+                        .map_or(-1, |addr| i128::from(addr.port()))
+                } else if let Some(listener) = self.tls_listeners.get(&handle) {
+                    i128::from(listener.local_port())
+                } else {
+                    -1
+                };
                 Value::Int(port)
             }
             "__nexa_tcp_set_timeout" => {
@@ -2661,13 +2920,10 @@ impl Vm<'_, '_> {
                 let millis = self.intrinsic_i64(arg(1)?)?;
                 match socket_timeout(millis) {
                     Err(message) => make_err(&message),
-                    Ok(timeout) => match self.tcp_stream_clone(handle) {
-                        Ok(stream) => match stream
-                            .set_read_timeout(timeout)
-                            .and_then(|()| stream.set_write_timeout(timeout))
-                        {
+                    Ok(timeout) => match self.conn_mut(handle) {
+                        Ok(conn) => match conn.set_timeout(timeout) {
                             Ok(()) => make_ok(Value::Unit),
-                            Err(error) => make_err(&error.to_string()),
+                            Err(error) => make_err(&io_error_message(&error)),
                         },
                         Err(message) => make_err(&message),
                     },
@@ -2679,33 +2935,161 @@ impl Vm<'_, '_> {
                     Ok(bytes) => bytes,
                     Err(message) => return Ok(make_err(&message)),
                 };
-                match self.tcp_stream_clone(handle) {
-                    Ok(mut stream) => {
-                        match stream.write_all(&bytes).and_then(|()| stream.flush()) {
-                            Ok(()) => make_ok(Value::Unit),
-                            Err(error) => make_err(&error.to_string()),
-                        }
-                    }
+                match self.conn_mut(handle) {
+                    Ok(conn) => match conn.write_all(&bytes) {
+                        Ok(()) => make_ok(Value::Unit),
+                        Err(error) => make_err(&io_error_message(&error)),
+                    },
                     Err(message) => make_err(&message),
                 }
             }
             "__nexa_tcp_recv_bytes" => {
                 let handle = self.intrinsic_i64(arg(0)?)?;
                 let max = self.intrinsic_i64(arg(1)?)?;
-                match self.tcp_stream_clone(handle) {
-                    Ok(mut stream) => {
+                match self.conn_mut(handle) {
+                    Ok(conn) => {
                         let capacity = usize::try_from(max.clamp(0, 16 * 1024 * 1024)).unwrap_or(0);
                         let mut buffer = vec![0u8; capacity];
-                        match stream.read(&mut buffer) {
+                        match conn.read(&mut buffer) {
                             Ok(read) => {
                                 buffer.truncate(read);
                                 make_ok(make_byte_vector(&buffer))
                             }
-                            Err(error) => make_err(&error.to_string()),
+                            Err(error) => make_err(&io_error_message(&error)),
                         }
                     }
                     Err(message) => make_err(&message),
                 }
+            }
+            // -- TLS (blocking; handles share the TCP space) -----------
+            "__nexa_tls_connect" => {
+                let host = self.intrinsic_str(arg(0)?)?;
+                let port = self.intrinsic_i64(arg(1)?)?;
+                let mode = self.intrinsic_i64(arg(2)?)?;
+                let ca_pem = self.intrinsic_str(arg(3)?)?;
+                let connected = TlsVerify::from_mode(mode)
+                    .and_then(|verify| tls::tls_connect(&host, port, verify, &ca_pem));
+                match connected {
+                    Ok(stream) => {
+                        let handle = self.tcp_handle();
+                        self.tcp_streams.insert(handle, Conn::Tls(Box::new(stream)));
+                        make_ok(Value::Int(i128::from(handle)))
+                    }
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_tls_listen" => {
+                let port = self.intrinsic_i64(arg(0)?)?;
+                let cert_pem = self.intrinsic_str(arg(1)?)?;
+                let key_pem = self.intrinsic_str(arg(2)?)?;
+                match tls::tls_listen(port, &cert_pem, &key_pem) {
+                    Ok(listener) => {
+                        let handle = self.tcp_handle();
+                        self.tls_listeners.insert(handle, listener);
+                        make_ok(Value::Int(i128::from(handle)))
+                    }
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_tls_accept_timeout" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let millis = self.intrinsic_i64(arg(1)?)?;
+                let accepted = match self.tls_listeners.get(&handle) {
+                    Some(listener) => listener.accept_timeout(millis),
+                    None => Err(format!("invalid TLS listener handle {handle}")),
+                };
+                match accepted {
+                    Ok(stream) => {
+                        let stream_handle = self.tcp_handle();
+                        self.tcp_streams
+                            .insert(stream_handle, Conn::Tls(Box::new(stream)));
+                        make_ok(Value::Int(i128::from(stream_handle)))
+                    }
+                    Err(message) => make_err(&message),
+                }
+            }
+            // -- WebSocket broadcast registry --------------------------
+            "__nexa_ws_register" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                if self.tcp_streams.contains_key(&handle) {
+                    if !self.ws_registered.contains(&handle) {
+                        self.ws_registered.push(handle);
+                    }
+                    Value::Bool(true)
+                } else {
+                    Value::Bool(false)
+                }
+            }
+            "__nexa_ws_unregister" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let before = self.ws_registered.len();
+                self.ws_registered
+                    .retain(|registered| *registered != handle);
+                Value::Bool(self.ws_registered.len() != before)
+            }
+            "__nexa_ws_broadcast" => {
+                let text = self.intrinsic_str(arg(0)?)?;
+                let frame = tls::encode_ws_frame(1, text.as_bytes());
+                let mut delivered: i128 = 0;
+                let mut dead: Vec<i64> = Vec::new();
+                for handle in self.ws_registered.clone() {
+                    let sent = match self.tcp_streams.get_mut(&handle) {
+                        Some(conn) => conn.write_all(&frame).is_ok(),
+                        None => false,
+                    };
+                    if sent {
+                        delivered += 1;
+                    } else {
+                        dead.push(handle);
+                    }
+                }
+                self.ws_registered
+                    .retain(|registered| !dead.contains(registered));
+                Value::Int(delivered)
+            }
+            "__nexa_ws_send_frame" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let opcode = self.intrinsic_i64(arg(1)?)?;
+                let payload = match self.intrinsic_bytes(arg(2)?) {
+                    Ok(bytes) => bytes,
+                    Err(message) => return Ok(make_err(&message)),
+                };
+                if !(0..=15).contains(&opcode) {
+                    return Ok(make_err(&format!("invalid websocket opcode {opcode}")));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let frame = tls::encode_ws_frame(opcode as u8, &payload);
+                match self.conn_mut(handle) {
+                    Ok(conn) => match conn.write_all(&frame) {
+                        Ok(()) => make_ok(Value::Unit),
+                        Err(error) => make_err(&io_error_message(&error)),
+                    },
+                    Err(message) => make_err(&message),
+                }
+            }
+            // -- Shared atomic i64 cells -------------------------------
+            "__nexa_shared_i64_new" => {
+                let initial = self.intrinsic_i64(arg(0)?)?;
+                let handle = self.tcp_handle();
+                self.shared_i64.insert(handle, initial);
+                Value::Int(i128::from(handle))
+            }
+            "__nexa_shared_i64_add" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let delta = self.intrinsic_i64(arg(1)?)?;
+                match self.shared_i64.get_mut(&handle) {
+                    Some(cell) => {
+                        *cell = cell.wrapping_add(delta);
+                        Value::Int(i128::from(*cell))
+                    }
+                    None => Value::Int(0),
+                }
+            }
+            "__nexa_shared_i64_get" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                Value::Int(i128::from(
+                    self.shared_i64.get(&handle).copied().unwrap_or(0),
+                ))
             }
             // -- UDP / DNS (blocking) ------------------------------------
             "__nexa_udp_bind" => {
@@ -2827,6 +3211,152 @@ impl Vm<'_, '_> {
                     Err(error) => make_err(&error.to_string()),
                 }
             }
+            // -- binary filesystem (std::zip backing) ------------------
+            "__nexa_fs_read_bytes" => {
+                let path = self.intrinsic_str(arg(0)?)?;
+                match std::fs::read(&path) {
+                    Ok(bytes) => make_ok(make_byte_vector(&bytes)),
+                    Err(error) => make_err(&error.to_string()),
+                }
+            }
+            "__nexa_fs_write_bytes" => {
+                let path = self.intrinsic_str(arg(0)?)?;
+                match self.intrinsic_bytes(arg(1)?) {
+                    Ok(bytes) => match std::fs::write(&path, bytes) {
+                        Ok(()) => make_ok(Value::Unit),
+                        Err(error) => make_err(&error.to_string()),
+                    },
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_fs_mkdir_all" => {
+                let path = self.intrinsic_str(arg(0)?)?;
+                match std::fs::create_dir_all(&path) {
+                    Ok(()) => make_ok(Value::Unit),
+                    Err(error) => make_err(&error.to_string()),
+                }
+            }
+            // -- SQLite (std::db) --------------------------------------
+            "__nexa_db_open" => {
+                let path = self.intrinsic_str(arg(0)?)?;
+                match nexa_runtime::db::Database::open(&path) {
+                    Ok(database) => {
+                        let handle = self.next_db_handle;
+                        self.next_db_handle += 1;
+                        self.databases.insert(handle, database);
+                        make_ok(Value::Int(i128::from(handle)))
+                    }
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_db_close" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                Value::Bool(self.databases.remove(&handle).is_some())
+            }
+            "__nexa_db_exec" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let sql = self.intrinsic_str(arg(1)?)?;
+                let params = self.intrinsic_str_vec(arg(2)?)?;
+                match self.databases.get(&handle) {
+                    Some(database) => match database.exec(&sql, &params) {
+                        Ok(changed) => make_ok(Value::Int(i128::from(changed))),
+                        Err(message) => make_err(&message),
+                    },
+                    None => make_err(&format!("invalid database handle {handle}")),
+                }
+            }
+            "__nexa_db_query" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                let sql = self.intrinsic_str(arg(1)?)?;
+                let params = self.intrinsic_str_vec(arg(2)?)?;
+                match self.databases.get(&handle) {
+                    Some(database) => match database.query(&sql, &params) {
+                        Ok(encoded) => make_ok(make_str_vector(&encoded)),
+                        Err(message) => make_err(&message),
+                    },
+                    None => make_err(&format!("invalid database handle {handle}")),
+                }
+            }
+            // -- environment (std::env) --------------------------------
+            "__nexa_env_get" => {
+                let name = self.intrinsic_str(arg(0)?)?;
+                match nexa_runtime::host::env_get(&name) {
+                    Ok(value) => make_ok(make_string(&value)),
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_env_set" => {
+                let name = self.intrinsic_str(arg(0)?)?;
+                let value = self.intrinsic_str(arg(1)?)?;
+                nexa_runtime::host::env_set(&name, &value);
+                Value::Unit
+            }
+            "__nexa_env_remove" => {
+                let name = self.intrinsic_str(arg(0)?)?;
+                nexa_runtime::host::env_remove(&name);
+                Value::Unit
+            }
+            "__nexa_env_cwd" => match nexa_runtime::host::cwd() {
+                Ok(path) => make_ok(make_string(&path)),
+                Err(message) => make_err(&message),
+            },
+            "__nexa_env_set_cwd" => {
+                let path = self.intrinsic_str(arg(0)?)?;
+                match nexa_runtime::host::set_cwd(&path) {
+                    Ok(()) => make_ok(Value::Unit),
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_env_home" => match nexa_runtime::host::home_dir() {
+                Ok(path) => make_ok(make_string(&path)),
+                Err(message) => make_err(&message),
+            },
+            "__nexa_env_os" => make_string(nexa_runtime::host::os_name()),
+            "__nexa_env_arch" => make_string(nexa_runtime::host::arch_name()),
+            // -- child processes (std::process) ------------------------
+            "__nexa_process_run" => {
+                let command = self.intrinsic_str_vec(arg(0)?)?;
+                match nexa_runtime::host::run(&command) {
+                    Ok(encoded) => make_ok(make_str_vector(&encoded)),
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_process_spawn" => {
+                let command = self.intrinsic_str_vec(arg(0)?)?;
+                match nexa_runtime::host::spawn(&command) {
+                    Ok(child) => {
+                        let handle = self.next_child_handle;
+                        self.next_child_handle += 1;
+                        self.children.insert(handle, child);
+                        make_ok(Value::Int(i128::from(handle)))
+                    }
+                    Err(message) => make_err(&message),
+                }
+            }
+            "__nexa_process_wait" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                match self.children.remove(&handle) {
+                    Some(child) => match child.wait() {
+                        Ok(encoded) => make_ok(make_str_vector(&encoded)),
+                        Err(message) => make_err(&message),
+                    },
+                    None => make_err(&format!("invalid process handle {handle}")),
+                }
+            }
+            "__nexa_process_kill" => {
+                let handle = self.intrinsic_i64(arg(0)?)?;
+                match self.children.get_mut(&handle) {
+                    Some(child) => Value::Bool(child.kill()),
+                    None => Value::Bool(false),
+                }
+            }
+            "__nexa_process_exit" => {
+                let code = self.intrinsic_i64(arg(0)?)?;
+                self.exit_code = Some(i32::try_from(code).unwrap_or(1));
+                // Sentinel: run() converts this into a normal exit
+                // with the requested code (NX0606 never surfaces).
+                return Err(self.error_code("NX0606", "process exit"));
+            }
             // Compiled to SleepMs/YieldNow instructions, never here.
             "__nexa_sleep_ms" | "__nexa_yield_now" => {
                 return Err(self.error("internal: sleep/yield intrinsic reached the VM"));
@@ -2858,11 +3388,10 @@ impl Vm<'_, '_> {
         Ok(())
     }
 
-    fn tcp_stream_clone(&self, handle: i64) -> Result<TcpStream, String> {
-        match self.tcp_streams.get(&handle) {
-            Some(stream) => stream.try_clone().map_err(|e| e.to_string()),
-            None => Err(format!("invalid stream handle {handle}")),
-        }
+    fn conn_mut(&mut self, handle: i64) -> Result<&mut Conn, String> {
+        self.tcp_streams
+            .get_mut(&handle)
+            .ok_or_else(|| format!("invalid stream handle {handle}"))
     }
 
     fn udp_socket_clone(&self, handle: i64) -> Result<UdpSocket, String> {
@@ -2889,6 +3418,14 @@ impl Vm<'_, '_> {
         }
         Ok(bytes)
     }
+}
+
+fn make_str_vector(values: &[String]) -> Value {
+    let items = values
+        .iter()
+        .map(|value| cell(make_string(value)))
+        .collect::<Vec<_>>();
+    Value::Vector(Rc::new(RefCell::new(items)))
 }
 
 fn make_byte_vector(bytes: &[u8]) -> Value {

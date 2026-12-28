@@ -173,3 +173,85 @@ pub fn udp_close(socket: &UdpSocket) -> bool {
 pub fn dns_lookup(host: &String) -> Result<Vector<String>, String> {
     return __nexa_dns_lookup(host);
 }
+
+// ------------------------------------------------------------------
+// TLS (v1.0.0). A TLS stream is a TcpStream handle: `send`, `recv`,
+// `send_bytes`, `recv_bytes`, `set_timeout` and `close` all work on
+// it unchanged. Verification is real by default — the VM checks the
+// certificate against the public WebPKI roots, the native target
+// against the OS trust store (system OpenSSL, loaded at runtime;
+// without OpenSSL installed, native TLS calls fail with a clear
+// error). The hostname is always checked in the verifying modes.
+// There is no plaintext fallback: a failed handshake is an `Err`.
+// In the browser every TLS call fails with "networking is not
+// available in the browser", like plain TCP.
+
+// Connect with TLS, verifying the server certificate.
+pub fn tls_connect(host: &String, port: i64) -> Result<TcpStream, String> {
+    match __nexa_tls_connect(host, port, 0, &"") {
+        Ok(handle) => Ok(TcpStream { handle: handle }),
+        Err(message) => Err(message),
+    }
+}
+
+// Connect with TLS verifying against CA certificate(s) given as PEM
+// text (a private CA, or a local test CA). The PEM must contain CA
+// certificates; a single self-signed server certificate cannot be
+// its own CA under WebPKI rules, so for a self-signed test server
+// either issue the server certificate from a small test CA or use
+// `tls_connect_insecure` on localhost.
+pub fn tls_connect_ca(host: &String, port: i64, ca_pem: &String) -> Result<TcpStream, String> {
+    match __nexa_tls_connect(host, port, 2, ca_pem) {
+        Ok(handle) => Ok(TcpStream { handle: handle }),
+        Err(message) => Err(message),
+    }
+}
+
+// Connect with TLS and NO certificate verification. Anyone on the
+// path can impersonate the server. Local testing only — never use
+// this for real traffic.
+pub fn tls_connect_insecure(host: &String, port: i64) -> Result<TcpStream, String> {
+    match __nexa_tls_connect(host, port, 1, &"") {
+        Ok(handle) => Ok(TcpStream { handle: handle }),
+        Err(message) => Err(message),
+    }
+}
+
+// Listen for TLS connections. `cert_pem` is the certificate chain
+// and `key_pem` the private key, both as PEM contents (read the
+// files with std::filesystem). Port 0 picks an ephemeral port;
+// read it back with `local_port`, accept with `tls_accept`, and
+// close with `close_listener`.
+pub fn tls_listen(port: i64, cert_pem: &String, key_pem: &String) -> Result<TcpListener, String> {
+    match __nexa_tls_listen(port, cert_pem, key_pem) {
+        Ok(handle) => Ok(TcpListener { handle: handle }),
+        Err(message) => Err(message),
+    }
+}
+
+// Block until a TLS client connects and its handshake completes.
+// A failed handshake is an `Err` and the listener stays usable.
+pub fn tls_accept(listener: &TcpListener) -> Result<TcpStream, String> {
+    return tls_accept_timeout(listener, -1);
+}
+
+// Accept a TLS connection waiting at most `milliseconds` for one to
+// arrive (negative waits forever, 0 polls once). A timeout is
+// Err("timed out").
+pub fn tls_accept_timeout(listener: &TcpListener, milliseconds: i64) -> Result<TcpStream, String> {
+    match __nexa_tls_accept_timeout(listener.handle, milliseconds) {
+        Ok(handle) => Ok(TcpStream { handle: handle }),
+        Err(message) => Err(message),
+    }
+}
+
+// Accept a plain TCP connection waiting at most `milliseconds`
+// (negative waits forever, 0 polls once). A timeout is
+// Err("timed out") — the same error text a socket read/write
+// timeout produces, so polling loops can match on it exactly.
+pub fn accept_timeout(listener: &TcpListener, milliseconds: i64) -> Result<TcpStream, String> {
+    match __nexa_tcp_accept_timeout(listener.handle, milliseconds) {
+        Ok(handle) => Ok(TcpStream { handle: handle }),
+        Err(message) => Err(message),
+    }
+}

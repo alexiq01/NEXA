@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { loadNexa } from "../wasm/nexa.js";
 import { EXAMPLES } from "../examples.js";
+import { TEMPLATES } from "../templates.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const wasmBytes = await readFile(join(here, "..", "wasm", "nexa.wasm"));
@@ -390,6 +391,161 @@ for (const example of EXAMPLES) {
   );
   expect(`example ${example.id} prints something`, result.stdout.length > 0, JSON.stringify(result));
 }
+
+// 14. Exact output of the v1.0 language-core examples (dyn Trait,
+// async fn, recursive closures) on the WASM VM.
+const expectedExampleOutput = {
+  "dyn-trait": "square\n9\nrect\n10\n19\n11\n12\n12\n",
+  "async-await": "42\n40\n10\n",
+  "recursive-closure": "610\nfact\n3628800\n",
+};
+for (const [id, stdout] of Object.entries(expectedExampleOutput)) {
+  const example = EXAMPLES.find((ex) => ex.id === id);
+  const result = example ? await nexa.run(example.code) : null;
+  expect(
+    `example ${id} exact stdout`,
+    result !== null && result.stdout === stdout,
+    JSON.stringify(result),
+  );
+}
+
+// 15. Project templates mirror `nexac new --template ...`: the cli
+// core runs in the browser; the server cores are code-only but must
+// still compile-check clean, so the starter code is real.
+expect(
+  "five templates (cli/web/android/desktop/apple)",
+  TEMPLATES.map((tpl) => tpl.template).join(",") ===
+    "cli,web,android,desktop,apple",
+  JSON.stringify(TEMPLATES.map((tpl) => tpl.template)),
+);
+for (const template of TEMPLATES) {
+  if (template.codeOnly) {
+    const checked = await nexa.check(template.code);
+    expect(
+      `template ${template.template} is code-only and compiles`,
+      checked.exitCode === 0 && checked.diagnostics.length === 0,
+      JSON.stringify(checked),
+    );
+  } else {
+    const result = await nexa.run(template.code);
+    expect(
+      `template ${template.template} runs in the browser`,
+      result.exitCode === 0 && result.stdout.includes("Hello from myapp!"),
+      JSON.stringify(result),
+    );
+  }
+}
+// Code-only examples must compile too (read-and-run-locally code,
+// not stale pseudocode).
+for (const example of EXAMPLES.filter((ex) => ex.codeOnly)) {
+  const checked = await nexa.check(example.code);
+  expect(
+    `code-only example ${example.id} compiles`,
+    checked.exitCode === 0 && checked.diagnostics.length === 0,
+    JSON.stringify(checked),
+  );
+}
+
+// 16. Debugger (replay-based): entry pause, breakpoint inside a
+// called function with named locals + call stack, second loop hit,
+// step over, continue to the real exit.
+const debugFiles = [
+  {
+    name: "main.nx",
+    content: `module main;
+fn add(a: i64, b: i64) -> i64 {
+    let sum = a + b;
+    return sum;
+}
+fn main() -> i32 {
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while i < 3 {
+        total = add(total, i);
+        i += 1;
+    }
+    print(total);
+    return 0;
+}
+`,
+  },
+];
+const dbgEntry = await nexa.debugProject(debugFiles, "main.nx", {
+  mode: "entry",
+  breakpoints: [{ file: "main.nx", line: 4 }],
+});
+expect(
+  "debug entry pauses in main",
+  dbgEntry.debug?.state === "paused" &&
+    dbgEntry.debug?.reason === "entry" &&
+    dbgEntry.debug?.function === "main" &&
+    dbgEntry.debug?.file === "main.nx",
+  JSON.stringify(dbgEntry),
+);
+const dbgHit = await nexa.debugProject(debugFiles, "main.nx", {
+  mode: "continue",
+  from: dbgEntry.debug,
+  breakpoints: [{ file: "main.nx", line: 4 }],
+});
+const dbgTop = dbgHit.debug?.frames?.[dbgHit.debug.frames.length - 1];
+expect(
+  "debug breakpoint hits add() line 4 with stack and named locals",
+  dbgHit.debug?.state === "paused" &&
+    dbgHit.debug?.reason === "breakpoint" &&
+    dbgHit.debug?.line === 4 &&
+    dbgHit.debug?.function === "add" &&
+    dbgHit.debug?.frames?.length === 2 &&
+    dbgTop?.locals?.some((l) => l.name === "a" && l.value === "0" && l.param) &&
+    dbgTop?.locals?.some((l) => l.name === "sum" && l.value === "0"),
+  JSON.stringify(dbgHit),
+);
+const dbgHit2 = await nexa.debugProject(debugFiles, "main.nx", {
+  mode: "continue",
+  from: dbgHit.debug,
+  breakpoints: [{ file: "main.nx", line: 4 }],
+});
+const dbgTop2 = dbgHit2.debug?.frames?.[dbgHit2.debug.frames.length - 1];
+expect(
+  "debug breakpoint hits again next loop iteration (b = 1)",
+  dbgHit2.debug?.reason === "breakpoint" &&
+    dbgHit2.debug?.event > dbgHit.debug.event &&
+    dbgTop2?.locals?.some((l) => l.name === "b" && l.value === "1"),
+  JSON.stringify(dbgHit2),
+);
+const dbgStep = await nexa.debugProject(debugFiles, "main.nx", {
+  mode: "step",
+  from: dbgHit2.debug,
+  breakpoints: [],
+});
+expect(
+  "debug step advances to a later event",
+  dbgStep.debug?.state === "paused" &&
+    dbgStep.debug?.event > dbgHit2.debug.event,
+  JSON.stringify(dbgStep),
+);
+const dbgNext = await nexa.debugProject(debugFiles, "main.nx", {
+  mode: "next",
+  from: dbgHit2.debug,
+  breakpoints: [],
+});
+expect(
+  "debug step-over returns to main depth",
+  dbgNext.debug?.state === "paused" &&
+    dbgNext.debug?.depth <= dbgHit2.debug.depth,
+  JSON.stringify(dbgNext),
+);
+const dbgDone = await nexa.debugProject(debugFiles, "main.nx", {
+  mode: "continue",
+  from: dbgNext.debug,
+  breakpoints: [],
+});
+expect(
+  "debug continue runs to real exit with stdout",
+  dbgDone.debug?.state === "exited" &&
+    dbgDone.stdout === "3\n" &&
+    dbgDone.exitCode === 0,
+  JSON.stringify(dbgDone),
+);
 
 if (failures > 0) {
   console.error(`\n${failures} expectation(s) failed`);

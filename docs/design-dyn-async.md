@@ -1,8 +1,25 @@
 # Design notes: `dyn Trait`, `async fn`, and CPU budgets
 
-Status: `cpu` instruction budgets are implemented (v0.7 workstream);
-`dyn Trait` and `async fn` remain deliberately unimplemented, with
-explicit diagnostics instead of silent miscompilation. This document
+> **Status: SHIPPED in v1.0.0 (2026-12-28).** Borrowed trait
+> objects (`&dyn Trait` / `&mut dyn Trait`, vtable dispatch on
+> both targets, `NX0231` object-safety, bytecode v7) and eager
+> `async fn` + `await` (calling spawns immediately and returns
+> `Task<T>`, nested await included) are implemented and tested,
+> essentially along the lines this document proposed for `dyn`
+> and with the eager semantics it argued for instead of lazy
+> futures. Owned `Box<dyn Trait>` remains future work (no box
+> type yet), exactly as section "Owned objects later" below
+> predicted. User-facing docs: `examples/dyn_trait.nx`,
+> `examples/async_await.nx`, `docs/guide-ar.md` (v1.0.0
+> sections), `docs/book-ar.md` chapter 19, and
+> `docs/release-notes-v1.0.0.md`. The rest of this file is the
+> original design record, kept for history; statements below
+> about what is "unimplemented" describe the pre-1.0 state.
+
+Historical status (pre-1.0): `cpu` instruction budgets were
+implemented in the v0.7 workstream; `dyn Trait` and `async fn`
+were then deliberately unimplemented, with explicit diagnostics
+instead of silent miscompilation. This document
 records what exists today, what users should write instead, and the
 concrete work a real implementation would take, so a future
 milestone does not start from folklore.

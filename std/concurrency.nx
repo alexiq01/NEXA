@@ -24,8 +24,10 @@ module concurrency;
 //       // like `await`; on timeout the task is cancelled, so no
 //       // orphaned task is left running.
 //
-// There is no `async fn`: `task fn` + `spawn` is the async unit, and
-// the helpers below (task groups, two-channel select) compose it.
+// `async fn` (v1.0) is eager sugar over the same unit: calling it
+// spawns immediately and returns a Task<T> handle, exactly like
+// `spawn` on a `task fn`. The helpers below (task groups,
+// two-channel select) compose both spellings.
 //
 // `sleep_ms` lives in std::time. See the language specification,
 // section 10, for scheduling and cancellation semantics.

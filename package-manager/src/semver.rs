@@ -261,6 +261,21 @@ pub struct Constraint {
 }
 
 impl Constraint {
+    /// The `*` constraint: any version.
+    #[must_use]
+    pub fn any() -> Self {
+        Self {
+            comparators: vec![Comparator {
+                op: Op::Wildcard,
+                version: Partial {
+                    parts: [0, 0, 0],
+                    precision: 0,
+                },
+            }],
+            raw: "*".to_owned(),
+        }
+    }
+
     /// Parse a constraint such as `^1.2`, `>=1.2, <2` or `*`.
     ///
     /// # Errors

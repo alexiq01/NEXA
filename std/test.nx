@@ -1,0 +1,126 @@
+module test;
+
+// Assertion helpers for tests (v1.0.0). The names and signatures
+// match the helpers `nexac test` injects into every `#[test]`
+// file, so the same assertions work three ways:
+//
+//   - in a `#[test]` file with no import (injected helpers);
+//   - anywhere with `use std::test;` then `test::assert_eq_i64(..)`;
+//   - in a normal program (examples, self-checks) via the import.
+//
+// In a `#[test]` file prefer the injected unqualified helpers or
+// the qualified `test::` form; importing one helper by name
+// (`use std::test::assert_true;`) collides with the injected
+// helper of the same name. A failed assertion panics with the
+// message plus expected/actual values, which `nexac test`
+// reports as the test failure. Pure NEXA: works on the VM, the
+// native target and in the browser.
+
+pub fn assert_true(condition: bool, message: &String) {
+    if !condition {
+        __nexa_panic_str(message);
+    }
+}
+
+pub fn assert_false(condition: bool, message: &String) {
+    if condition {
+        __nexa_panic_str(message);
+    }
+}
+
+pub fn assert_eq_i64(actual: i64, expected: i64, message: &String) {
+    if actual != expected {
+        var detail = __nexa_str_concat(message, &": expected ");
+        detail = __nexa_str_concat(&detail, &__nexa_int_to_string(expected));
+        detail = __nexa_str_concat(&detail, &", got ");
+        detail = __nexa_str_concat(&detail, &__nexa_int_to_string(actual));
+        __nexa_panic_str(&detail);
+    }
+}
+
+pub fn assert_ne_i64(actual: i64, unexpected: i64, message: &String) {
+    if actual == unexpected {
+        var detail = __nexa_str_concat(message, &": both are ");
+        detail = __nexa_str_concat(&detail, &__nexa_int_to_string(actual));
+        __nexa_panic_str(&detail);
+    }
+}
+
+pub fn assert_eq_str(actual: &String, expected: &String, message: &String) {
+    if *actual != *expected {
+        var detail = __nexa_str_concat(message, &": expected \"");
+        detail = __nexa_str_concat(&detail, expected);
+        detail = __nexa_str_concat(&detail, &"\", got \"");
+        detail = __nexa_str_concat(&detail, actual);
+        detail = __nexa_str_concat(&detail, &"\"");
+        __nexa_panic_str(&detail);
+    }
+}
+
+pub fn assert_ne_str(actual: &String, unexpected: &String, message: &String) {
+    if *actual == *unexpected {
+        var detail = __nexa_str_concat(message, &": both are \"");
+        detail = __nexa_str_concat(&detail, actual);
+        detail = __nexa_str_concat(&detail, &"\"");
+        __nexa_panic_str(&detail);
+    }
+}
+
+// Float equality within an absolute epsilon. NaN never equals
+// anything, including itself, so asserting on NaN always fails;
+// check `value != value` explicitly when NaN is expected.
+pub fn assert_eq_f64(actual: f64, expected: f64, epsilon: f64, message: &String) {
+    var difference = actual - expected;
+    if difference < 0.0 {
+        difference = -difference;
+    }
+    if !(difference <= epsilon) {
+        var detail = __nexa_str_concat(message, &": expected ");
+        detail = __nexa_str_concat(&detail, &__nexa_float_to_string(expected));
+        detail = __nexa_str_concat(&detail, &" +/- ");
+        detail = __nexa_str_concat(&detail, &__nexa_float_to_string(epsilon));
+        detail = __nexa_str_concat(&detail, &", got ");
+        detail = __nexa_str_concat(&detail, &__nexa_float_to_string(actual));
+        __nexa_panic_str(&detail);
+    }
+}
+
+pub fn assert_some<T>(value: &Option<T>, message: &String) {
+    match *value {
+        Some(_) => {}
+        None => {
+            var detail = __nexa_str_concat(message, &": expected Some, got None");
+            __nexa_panic_str(&detail);
+        }
+    }
+}
+
+pub fn assert_none<T>(value: &Option<T>, message: &String) {
+    match *value {
+        Some(_) => {
+            var detail = __nexa_str_concat(message, &": expected None, got Some");
+            __nexa_panic_str(&detail);
+        }
+        None => {}
+    }
+}
+
+pub fn assert_ok<T, E>(value: &Result<T, E>, message: &String) {
+    match *value {
+        Ok(_) => {}
+        Err(_) => {
+            var detail = __nexa_str_concat(message, &": expected Ok, got Err");
+            __nexa_panic_str(&detail);
+        }
+    }
+}
+
+pub fn assert_err<T, E>(value: &Result<T, E>, message: &String) {
+    match *value {
+        Ok(_) => {
+            var detail = __nexa_str_concat(message, &": expected Err, got Ok");
+            __nexa_panic_str(&detail);
+        }
+        Err(_) => {}
+    }
+}

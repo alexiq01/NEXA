@@ -1,10 +1,12 @@
-# NEXA Bytecode Format and VM Semantics (v5)
+# NEXA Bytecode Format and VM Semantics (v7)
 
 Status: implemented in Milestone 7, extended in Milestone 8 (format v2:
 tasks, channels, resource contract), Milestone 9 Stage 1 (format
 v3: intrinsics, vector aggregates), v0.4 (format v4: closures,
 generic vector operations) and v0.5 (format v5: structured-
-concurrency timeout instructions) in `backend/bytecode` =
+concurrency timeout instructions), v0.7 (format v6: cpu
+instruction budget) and v1.0 (format v7: trait objects, recursive
+closures) in `backend/bytecode` =
 `nexa-bytecode`, `vm/engine` = `nexa-vm`, `runtime` = `nexa-runtime`. This document is the contract both crates and
 future tooling (`nexac`) build against.
 
@@ -15,7 +17,7 @@ All integers are little-endian. Strings are `u32` byte length + UTF-8.
 | Field | Encoding |
 |---|---|
 | Magic | `NXBC` (4 bytes) |
-| Version | `u16`, currently `6` |
+| Version | `u16`, currently `7` |
 | Flags | `u16`, currently `0` (reserved) |
 | Module name | string |
 | Constant pool | `u32` count, then entries (below) |
@@ -26,7 +28,10 @@ All integers are little-endian. Strings are `u32` byte length + UTF-8.
 Constant entries start with a tag byte: `1` integer (16-byte magnitude,
 `u8` negative flag, `u8` type tag), `2` float (`f64` bits), `3` string,
 `4` char (`u32` scalar), `5` bool (`u8`), `6` unit, `7` function
-(`u32` function-table index, pushed as a function value).
+(`u32` function-table index, pushed as a function value), `8` vtable
+(v7: `u32` count + that many `u32` function-table indices, in trait
+method declaration order; only consumed by `MakeDyn`, never loaded
+as a value).
 
 Function entries: name (string), `is_task` (`u8`), arity (`u16`),
 local count (`u16`,
@@ -59,6 +64,7 @@ signedness and formatting match the source type exactly.
 | Closures/vectors (v4) | `MakeClosure { func u16, captures u16 }` (opcode `0x2E`): pop `captures` values, push a closure value for function-table entry `func` whose environment holds the captures; the lifted function takes the environment reference as its hidden first parameter, which `CallIndirect` prepends. `FnToClosure` (opcode `0x2F`): pop a plain function value, push it as a closure with no environment. `VectorOp(op u8, argc u8)` (opcode `0x30`): generic `Vector<T>` operation (`0` len, `1` push, `2` pop, `3` set, `4` swap) over the borrowed vector argument; the element type is erased. |
 | Timeouts (v5) | `ChannelTryRecv` (opcode `0x31`): pop channel reference, push `Option` value without blocking (`None` when empty or closed-and-empty). `ChannelRecvTimeout` (opcode `0x32`): pop timeout ms, pop channel reference, suspend until a value arrives or the deadline passes, push `Option` value (`None` on timeout/closed-and-empty, never `NX0705`). `TaskAwaitTimeout` (opcode `0x33`): pop timeout ms, pop owned task handle, suspend until the task finishes or the deadline passes, push `Option` result; on timeout the task is cancelled and the handle consumed, panic/cancellation surface as `NX0702`/`NX0703`. Deadlines run on the VM virtual clock and advance it like sleepers, so a pending timeout is never a deadlock (`NX0704`). Old v4 files are rejected by the strict version check; recompile from source. |
 | CPU budget (v6) | No new opcode: the resource-contract trailer gains a fourth `u64`, the per-task instruction budget from `cpu: N instructions`. The VM counts executed instructions per task (main included) and fails the task with `NX0701` past the budget; a spawned task's failure surfaces at `await` as `NX0702` carrying that message. Old v5 files are rejected by the strict version check; recompile from source. |
+| Trait objects / recursive closures (v7) | `MakeDyn { vtable_const u32 }` (opcode `0x34`): pop a data reference, push a trait-object fat value `{ data cell, vtable }` using the vtable constant (tag `8`). `CallVirtual { slot u16, argc u8 }` (opcode `0x35`): stack is receiver trait object below `argc` arguments (`argc` excludes the receiver); pop args and receiver, call vtable entry `slot` with the data reference as the hidden self argument, push the result. `MakeClosure` gains a trailing `u16` recursive-capture index (`0xFFFF` = none): after building the closure, that environment slot is patched with the closure value itself. Old v6 files are rejected by the strict version check; recompile from source. |
 
 Short-circuit `&&`/`||`, `match`, `?`, `for` and compound assignment
 are already control flow in MIR, so they need no dedicated opcodes.
@@ -76,8 +82,15 @@ Every module is verified before execution (`NX0603` on failure):
 - `Spawn` targets exist, are `task fn`s, and match the argument count;
 - `Intrinsic` ids exist in the registry and argument counts match the
   intrinsic signature;
-- `MakeClosure` function indices are in range; `VectorOp` argument
-  counts match the operation;
+- `MakeClosure` function indices are in range and its recursive
+  index, when present, is below the capture count; `VectorOp`
+  argument counts match the operation;
+- vtable constant entries are valid function indices; `MakeDyn`
+  names an existing vtable constant; `CallVirtual` requires at
+  least one vtable constant in the module and a slot below the
+  largest vtable length (the exact receiver vtable slot and callee
+  arity are checked at VM runtime, since the receiver is a runtime
+  value);
 - operand-stack depth is consistent at every control-flow join
   (abstract interpretation), never underflows, `Return` has exactly
   one value, control never falls off the end, and the declared
@@ -92,9 +105,12 @@ corrupt the host process.
 - Values: unit, bool, signed/unsigned integers (exact source width),
   `f32`/`f64`, char, string, aggregates (struct/enum/tuple/range),
   arrays, references to local/field/element cells, function values,
-  and closure values (function index plus a shared environment cell
+  closure values (function index plus a shared environment cell
   of capture cells, so captured-variable mutation persists across
-  calls; a coerced function item has no environment).
+  calls; a coerced function item has no environment; a recursive
+  closure's environment contains itself, forming a reference cycle
+  that is not reclaimed), and trait-object values (data cell plus
+  vtable; copying one copies the fat value, never the pointee).
   Heap sharing is VM-internal; ownership was checked statically and
   Copy aggregates are deep-cloned, so forbidden aliasing is
   unobservable.
@@ -129,6 +145,7 @@ cover the shared, non-overflowing subset.
 ## 5. Supported subset and diagnostics
 
 Supported: everything MIR produces for scalars, strings, structs,
+trait objects (`&dyn`/`&mut dyn` dispatch), recursive closures,
 enums/`Option`/`Result` (construction, discriminant, match, `?`),
 arrays and `for` over arrays/ranges/strings, references and methods,
 function values, closures with captures and indirect calls, generic

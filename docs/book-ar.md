@@ -6,14 +6,16 @@
 
 كتاب بسيط للمبتدئين، بالعربي والإنكليزي. كل فصل: شرح عربي، كود،
 نتيجة، ثم نفس الشرح بالإنكليزي. كل مقتطفات الكود بهذا الكتاب
-مجرّبة فعلياً بمترجم NEXA إصدار 0.6.0 على هدف الـVM، ونتائجها
-مكتوبة مثل ما طلعت بالضبط.
+مجرّبة فعلياً بمترجم NEXA على هدف الـVM (الفصول الأولى
+بإصدار 0.6.0، والفصل 19 بإصدار 1.0.0)، ونتائجها مكتوبة
+مثل ما طلعت بالضبط.
 
 A simple beginner book in Arabic and English. Each chapter has the
 Arabic explanation, code, output, then the same explanation in
 English. Every code snippet in this book was actually run with the
-NEXA 0.6.0 compiler on the VM target, and the outputs are shown
-exactly as they printed.
+NEXA compiler on the VM target (early chapters with 0.6.0,
+chapter 19 with 1.0.0), and the outputs are shown exactly as
+they printed.
 
 ## المحتويات / Contents
 
@@ -34,6 +36,8 @@ exactly as they printed.
 15. الملفات وJSON وHTTP / Files, JSON and HTTP
 16. مشروع عملي كامل / A complete practical project
 17. الأدوات / The tools
+18. الويب والتطبيقات والشبكات / Web, apps and networking
+19. الإصدار الكامل 1.0.0 / v1.0.0 — the complete release
 - ملحق: أوامر سريعة وأخطاء شائعة / Appendix: quick commands and common errors
 
 ---
@@ -1272,6 +1276,330 @@ shell, desktop is Electron + `std::gui`, Apple is a SwiftUI shell
 that needs a Mac with Xcode to build/sign (unverified here).
 Networking covers TCP, UDP, DNS and WebSocket. See
 [targets.md](targets.md) for the honest platform matrix.
+
+
+---
+
+## الفصل 19: الإصدار الكامل 1.0.0
+
+هذا هو الإصدار المستقر الأول من NEXA، تأليف Yassin
+T. Ibrahim — مخترع لغة NEXA. كل مقتطفات هذا الفصل متحققة
+بمترجم 1.0.0 (تشغيل فعلي على الـVM، وdyn وasync على native
+هم). وعد الاستقرار: الكود اللي يشتغل على 1.0.0 يبقى يشتغل
+على كل 1.x — التفاصيل بـ[stability.md](stability.md).
+
+**كائنات الـtraits.** `&dyn Trait` و`&mut dyn Trait` مؤشرات
+سمينة (بيانات + vtable) وإرسالها وقت التشغيل على الهدفين،
+فتجمع أنواعاً مختلفة بمجموعة وحدة. ماكو `Box<dyn Trait>`
+بعد — الكائنات مستعارة بس. الـtrait غير الآمن للكائنات
+يطلع `NX0231`:
+
+```nexa
+module main;
+
+trait Shape {
+    fn area(self: &Self) -> i64;
+}
+
+struct Square {
+    side: i64,
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+}
+
+impl Shape for Square {
+    fn area(self: &Self) -> i64 {
+        return self.side * self.side;
+    }
+}
+
+impl Shape for Rect {
+    fn area(self: &Self) -> i64 {
+        return self.w * self.h;
+    }
+}
+
+fn main() -> i32 {
+    let square = Square { side: 3 };
+    let rect = Rect { w: 2, h: 5 };
+    let shapes: Vector<&dyn Shape> = [&square, &rect];
+    var total: i64 = 0;
+    for shape in shapes {
+        total += shape.area();
+    }
+    print(total);
+    return 0;
+}
+```
+
+يطبع `19`.
+
+**`async fn`.** النداء يبدي المهمة فوراً (eager) ويرجّع
+`Task<T>`، و`await` يجمع النتيجة — ويا await متداخل:
+
+```nexa
+module main;
+
+async fn double(x: i64) -> i64 {
+    sleep_ms(1);
+    return x * 2;
+}
+
+async fn quadruple(x: i64) -> i64 {
+    let doubled = await double(x);
+    return doubled * 2;
+}
+
+fn main() -> i32 {
+    print(await double(21));
+    print(await quadruple(10));
+    return 0;
+}
+```
+
+يطبع `42` وبعدين `40`. مو future كسول — الشغل يبدي عند
+النداء مثل `spawn`.
+
+**دوال مغلقة تكرارية** ويا نوع `fn` مكتوب صراحة (تطبع
+`610`)، وحدّها الصريح: دورة البيئة على الـVM ما تُسترجع:
+
+```nexa
+module main;
+
+fn main() -> i32 {
+    let fib: fn(i64) -> i64 = |n| {
+        if n < 2 { return n; }
+        return fib(n - 1) + fib(n - 2);
+    };
+    print(fib(15));
+    return 0;
+}
+```
+
+**HTTPS وويب متزامن.** `std::http` يحكي `https://` بتحقق
+حقيقي من الشهادات (rustls على الـVM، OpenSSL النظام على
+native)، و`std::web` عنده TLS (`serve_tls` وWSS) وعمال
+متزامنون (`serve_concurrent`) وkeep-alive وبث WebSocket
+(`web::broadcast`). المقتطف متحقق بـ`nexac check`:
+
+```nexa
+module main;
+
+use std::http;
+use std::web;
+
+fn build_router() -> web::Router {
+    var router = web::router();
+    web::get(&mut router, &"/", |req| web::html(&"<h1>hi</h1>"));
+    web::websocket(&mut router, &"/ws", |message| {
+        web::broadcast(message);
+        return f"{message}";
+    });
+    return router;
+}
+
+fn fetch() -> Result<i64, String> {
+    let response = http::get_url(&"https://example.com/")?;
+    return Ok(response.status);
+}
+
+fn main() -> i32 {
+    match web::serve_concurrent(8080, build_router, 4) {
+        Ok(_) => {
+            return 0;
+        }
+        Err(message) => {
+            print(message);
+            return 1;
+        }
+    }
+}
+```
+
+**مكتبات جديدة.** `std::db` (SQLite، وسائط مربوطة كنصوص،
+بدون حقن SQL)، `std::zip` (كتابة stored وقراءة deflate
+وحماية zip-slip)، `std::env`، `std::process` (argv بدون
+shell)، `std::test`. هذا البرنامج على لينكس يطبع `linux`،
+`sara`، `122`، `from-process` (متحقق على الـVM):
+
+```nexa
+module main;
+
+use std::collections;
+use std::db;
+use std::env;
+use std::process;
+use std::zip;
+
+fn main() -> i32 {
+    print(env::os());
+    match db::open(&":memory:") {
+        Ok(database) => {
+            match db::exec0(&database, &"CREATE TABLE t (name TEXT)") {
+                Ok(_) => {}
+                Err(message) => print(message),
+            }
+            var params: Vector<String> = ["sara"];
+            match db::exec(&database, &"INSERT INTO t VALUES (?)", &params) {
+                Ok(_) => {}
+                Err(message) => print(message),
+            }
+            match db::query0(&database, &"SELECT name FROM t") {
+                Ok(rows) => print(db::cell(&rows, 0, 0)),
+                Err(message) => print(message),
+            }
+            db::close(&database);
+        }
+        Err(message) => print(message),
+    }
+    var archive = zip::new_archive();
+    zip::add_text(&mut archive, &"hello.txt", &"hello\n");
+    match zip::write_bytes(&archive) {
+        Ok(bytes) => print(collections::len(&bytes)),
+        Err(message) => print(message),
+    }
+    var argv: Vector<String> = ["echo", "from-process"];
+    match process::run(&argv) {
+        Ok(output) => print(output.stdout),
+        Err(message) => print(message),
+    }
+    return 0;
+}
+```
+
+**أدوات.** `nexac fmt` يفهم dyn/async، `nexac test` ويا
+`#[test]` و`#[should_panic]` و`--filter`، `nexac doc
+--out-dir`، وحلّال semver بالتراجع ويا `nexac publish` و
+`nexac search` على فهرس محلي (نشر مكرر = `NX0912`). Studio
+1.0.0 عنده لوحة مصحّح حقيقية بالعربي والإنكليزي.
+
+حدود صريحة تبقى: ماكو `Box<dyn>`، async متحمسة مو كسولة،
+كتابة zip بدون ضغط، وسائط قاعدة البيانات نصوص، native يحتاج
+OpenSSL و`libsqlite3` النظام، قالب Apple غير متحقق (يحتاج
+Mac)، وويندوز متحقق بالـCI مو على جهاز حقيقي. الأرقام
+الصريحة للأداء بـ[benchmarks.md](benchmarks.md) — بدون ادعاء
+تفوق.
+
+## Chapter 19: v1.0.0 — the complete release
+
+This is NEXA's first stable release, by Yassin T. Ibrahim,
+inventor of the NEXA programming language. Every snippet in
+this chapter was verified with the 1.0.0 compiler (actually
+run on the VM; dyn and async also on native). The stability
+promise: code that works on 1.0.0 keeps working on every 1.x —
+see [stability.md](stability.md).
+
+- **Trait objects**: `&dyn Trait` / `&mut dyn Trait` are fat
+  pointers (data + vtable) dispatched at runtime on both
+  targets, so one collection holds different concrete types
+  (snippet above prints `19`). No owned `Box<dyn Trait>` yet —
+  borrowed only. Non-object-safe traits are `NX0231`.
+- **`async fn`**: calling spawns eagerly and returns `Task<T>`;
+  `await` collects, including nested await (prints `42`, then
+  `40`). Not a lazy future — work starts at the call, like
+  `spawn`.
+- **Recursive closures** with the `fn` type written out
+  (prints `610`); on the VM the environment cycle is not
+  reclaimed — documented, not hidden.
+- **HTTPS + concurrent web**: `std::http` speaks `https://`
+  with real certificate verification (rustls/WebPKI on the VM,
+  system OpenSSL natively), redirects and chunked decoding;
+  `std::web` adds TLS (`serve_tls`, WSS), a concurrent worker
+  pool (`serve_concurrent`), HTTP/1.1 keep-alive and WebSocket
+  broadcast (`web::broadcast`). Snippet verified with
+  `nexac check`. A public-CA positive test could not run in
+  the dev sandbox (proxy); verification is proven by
+  rejection tests and the CA-PEM mode.
+- **New libraries**: `std::db` (SQLite, TEXT-bound prepared
+  parameters, no SQL injection), `std::zip` (stored write,
+  stored+deflate read, zip-slip protection), `std::env`,
+  `std::process` (argv, no shell), `std::test`. The program
+  above prints `linux`, `sara`, `122`, `from-process` on Linux.
+- **Tooling**: dyn/async-aware `nexac fmt`; `nexac test` with
+  `#[test]`, assertion helpers, `#[should_panic]`, `--filter`;
+  `nexac doc --out-dir`; NPMX backtracking semver solver with
+  `nexac publish` / `nexac search` on a local index (duplicate
+  publish is `NX0912`); Studio 1.0.0 with a real replay-based
+  debugger panel in English and Arabic.
+- **Honest remaining limits**: no `Box<dyn>`, eager (not lazy)
+  async, stored-only zip writing, TEXT-bound DB parameters,
+  native OpenSSL/`libsqlite3` runtime dependencies, the Apple
+  template unverified (needs a Mac/Xcode), Windows CI-verified
+  rather than device-verified, Studio apps not device-tested.
+  Performance numbers are published honestly in
+  [benchmarks.md](benchmarks.md) with no superiority claimed.
+
+### مرجع كامل / Complete reference
+
+كل أوامر `nexac` / Every `nexac` command:
+
+| الأمر / Command | شنو يسوي / What it does |
+|---|---|
+| `nexac init <name> [--path dir]` | مشروع جديد / scaffold a project |
+| `nexac new <name> [--template cli\|web\|android\|desktop\|apple]` | تطبيق من قالب / scaffold an app template |
+| `nexac check [file\|dir]` | فحص أنواع وملكية بس / type & ownership check only |
+| `nexac build [--target vm\|native] [-o out] [file\|dir]` | بناء `.nxbc` أو تنفيذي / build bytecode or executable |
+| `nexac run [--target vm\|native] [file\|dir] [-- args...]` | بناء وتشغيل / build and run |
+| `nexac compile [--emit bytecode\|ir] [-o out] [file\|dir]` | بايت كود أو LLVM IR / emit bytecode or LLVM IR |
+| `nexac test [--filter text] [dir]` | اختبارات `tests/*.nx` على الـVM / run `#[test]` tests |
+| `nexac fmt [--check] [files\|dir]` | تنسيق المصدر / format sources |
+| `nexac bench [--runs N] [file\|dir]` | قياس سرعة الـVM / time VM runs |
+| `nexac debug [file\|dir] [-- args]` | مصحّح الـVM / VM debugger REPL |
+| `nexac doc [-o out.md\|--out-dir dir] [file\|dir]` | توثيق Markdown من `///` / Markdown docs |
+| `nexac add <pkg>[@constraint] [--index path]` | إضافة حزمة NPMX / add a registry package |
+| `nexac publish [--index path] [--force] [--dry-run] [dir]` | نشر مكتبة بفهرس محلي / publish to a local index |
+| `nexac search [query] [--index path]` | بحث بالفهرس المحلي / search the local index |
+| `nexac update [dir]` | إعادة حل التبعيات وكتابة `nexa.lock` / re-resolve dependencies |
+| `nexac tree [dir]` | شجرة التبعيات / dependency tree |
+| `nexac target` | الأهداف وقدراتها / list targets and capabilities |
+| `nexac lsp [--stdio]` | خادم لغة / language server |
+| `nexac version` | النسخة / print the version |
+| `nexa` | تجربة تفاعلية / interactive REPL |
+
+كل وحدات المكتبة القياسية / Every standard-library module
+(`use std::<name>;`):
+
+| الوحدة / Module | شنو بيها / What it provides |
+|---|---|
+| `std::core` | أساسيات: min/max ومساعدات عامة / core helpers, generic min/max |
+| `std::strings` | نصوص: تقسيم، بحث، تحويل / string split/search/parse |
+| `std::collections` | `Vector<T>`: map/filter/fold/sort / vector higher-order helpers |
+| `std::io` | طباعة وقراءة / print/read, program args |
+| `std::filesystem` | ملفات ومجلدات / files and directories |
+| `std::math` | رياضيات / math functions |
+| `std::time` | وقت ونوم / time and `sleep_ms` |
+| `std::concurrency` | مجموعات مهام وselect / task groups, `select2` |
+| `std::networking` | TCP/UDP/DNS/TLS / sockets, DNS, TLS client+server |
+| `std::json` | تحقق وترميز وقراءة JSON / validate/encode/read JSON |
+| `std::http` | عميل HTTP/HTTPS / HTTP/HTTPS client |
+| `std::web` | سيرفر ويب: routing/TLS/تزامن/WebSocket / web framework |
+| `std::gui` | واجهة محلية بالمتصفح / localhost web UI |
+| `std::crypto` | SHA-256/HMAC/SHA-1 / hashes and HMAC |
+| `std::base64` | Base64 وHex / Base64 and hex |
+| `std::datetime` | تاريخ ووقت UTC / UTC date/time, ISO-8601 |
+| `std::regex` | تعبيرات نمطية / regular expressions (no backtracking blowup) |
+| `std::csv` | CSV / CSV read/write |
+| `std::xml` | XML / XML well-formedness and escaping |
+| `std::db` | SQLite بوسائط مربوطة / SQLite with bound parameters |
+| `std::zip` | أرشيف ZIP / ZIP write (stored) and read (stored+deflate) |
+| `std::env` | بيئة ووسائط ونظام / args, env vars, cwd, OS/arch |
+| `std::process` | عمليات خارجية بدون shell / child processes, argv, no shell |
+| `std::test` | مساعدات تأكيد / assertion helpers |
+
+تشخيصات جديدة بـ1.0.0 / Diagnostics added in 1.0.0:
+
+| الكود / Code | معناه / Meaning |
+|---|---|
+| `NX0231` | trait غير آمن للكائنات أو استعمال `&dyn Trait` غلط / trait is not object-safe, or invalid `&dyn Trait` use |
+| `NX0912` | رفض نشر: نسخة مكررة أو تبعية مسار أو مو مكتبة / publish refused: duplicate version, path dependency, or not a library |
+
+البايت كود صار الإصدار 7 (`.nxbc` v7): أعد ترجمته من المصدر
+عند الترقية، هو مو صيغة توزيع. Bytecode is format v7:
+recompile `.nxbc` from source when upgrading; it is not a
+distribution format. See [stability.md](stability.md).
 
 
 ---
