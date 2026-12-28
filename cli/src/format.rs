@@ -533,6 +533,9 @@ impl<'a> Printer<'a> {
     }
 
     fn fn_head(&mut self, decl: &FnDecl) {
+        if decl.is_async {
+            self.write("async ");
+        }
         if decl.is_task {
             self.write("task ");
         }
@@ -787,6 +790,10 @@ impl<'a> Printer<'a> {
                     self.write(" -> ");
                     self.ty(ret);
                 }
+            }
+            TypeKind::Dyn { trait_path } => {
+                self.write("dyn ");
+                self.path(trait_path);
             }
         }
     }
@@ -1401,6 +1408,24 @@ mod tests {
             "{comments}"
         );
         assert!(comments.contains("// not comment"), "{comments}");
+    }
+
+    #[test]
+    fn formats_dyn_trait_types_idempotently() {
+        let source = "module main;\ntrait Shape { fn area(self: &Self) -> i64; }\nfn show(s: &dyn Shape) -> i64 { return s.area(); }\nfn main() -> i32 { return 0; }\n";
+        let once = fmt(source);
+        assert!(once.contains("fn show(s: &dyn Shape) -> i64"), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn formats_async_fns_idempotently() {
+        // Dropping `async` would change semantics, not just style.
+        let source = "module main;\nasync fn double(x: i64) -> i64 { return x * 2; }\nfn main() -> i32 { print(await double(21)); return 0; }\n";
+        let once = fmt(source);
+        assert!(once.contains("async fn double(x: i64) -> i64"), "{once}");
+        assert!(once.contains("await double(21)"), "{once}");
+        assert_eq!(fmt(&once), once);
     }
 
     #[test]

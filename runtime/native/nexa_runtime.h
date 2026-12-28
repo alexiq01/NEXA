@@ -180,6 +180,65 @@ int nexa_udp_close(int64_t handle);
 int64_t nexa_udp_local_port(int64_t handle);
 int nexa_udp_set_timeout(int64_t handle, int64_t millis, char **error_out);
 void *nexa_dns_lookup(const char *host, char **error_out);
+/* TLS, bounded accept, WebSocket broadcast, shared atomic cells
+ * (v1.0.0). TLS streams share the TCP handle space and are used
+ * with the tcp_* IO functions above. `nexa_tls_connect` mode:
+ * 0 = verify against the OS trust store + hostname, 1 = explicitly
+ * insecure (local testing only), 2 = verify against the CA PEM
+ * text. `nexa_tls_listen` takes certificate-chain and private-key
+ * PEM contents. Accept timeouts and socket timeouts report the
+ * exact error "timed out". Native TLS loads the system OpenSSL at
+ * runtime; without it these fail with a clear error. */
+int64_t nexa_tls_connect(const char *host, int64_t port, int64_t mode,
+                         const char *ca_pem, char **error_out);
+int64_t nexa_tls_listen(int64_t port, const char *cert_pem,
+                        const char *key_pem, char **error_out);
+int64_t nexa_tcp_accept_timeout(int64_t handle, int64_t millis,
+                                char **error_out);
+int64_t nexa_tls_accept_timeout(int64_t handle, int64_t millis,
+                                char **error_out);
+int nexa_ws_register(int64_t handle);
+int nexa_ws_unregister(int64_t handle);
+int64_t nexa_ws_broadcast(const char *text);
+int nexa_ws_send_frame(int64_t handle, int64_t opcode, void *payload,
+                       char **error_out);
+int64_t nexa_shared_i64_new(int64_t initial);
+int64_t nexa_shared_i64_add(int64_t handle, int64_t delta);
+int64_t nexa_shared_i64_get(int64_t handle);
+
+/* Binary filesystem, environment, child processes and SQLite
+ * (v1.0.0 stdlib completion). Byte vectors hold one byte (0..255)
+ * per i64 element. Processes run directly from an argv array —
+ * no shell — capturing stdout/stderr; run/wait return the vector
+ * [exit_code, stdout, stderr] (code as decimal text, -1 when the
+ * child died by signal on POSIX). SQLite loads the system
+ * libsqlite3 at runtime like OpenSSL; without it nexa_db_open
+ * fails with a clear error. db_exec returns rows changed (-1 on
+ * error); db_query returns the encoded row set documented in
+ * compiler/semantic/src/intrinsics.rs. Parameters bind as TEXT
+ * through prepared statements, never string interpolation. */
+void *nexa_fs_read_bytes(const char *path, char **error_out);
+int nexa_fs_write_bytes(const char *path, void *bytes, char **error_out);
+int nexa_fs_mkdir_all(const char *path, char **error_out);
+char *nexa_env_get(const char *name, char **error_out);
+void nexa_env_set(const char *name, const char *value);
+void nexa_env_remove(const char *name);
+char *nexa_env_cwd(char **error_out);
+int nexa_env_set_cwd(const char *path, char **error_out);
+char *nexa_env_home(char **error_out);
+char *nexa_env_os(void);
+char *nexa_env_arch(void);
+void *nexa_process_run(void *argv, char **error_out);
+int64_t nexa_process_spawn(void *argv, char **error_out);
+void *nexa_process_wait(int64_t handle, char **error_out);
+int nexa_process_kill(int64_t handle);
+void nexa_process_exit(int64_t code);
+int64_t nexa_db_open(const char *path, char **error_out);
+int nexa_db_close(int64_t handle);
+int64_t nexa_db_exec(int64_t handle, const char *sql, void *params,
+                     char **error_out);
+void *nexa_db_query(int64_t handle, const char *sql, void *params,
+                    char **error_out);
 
 #ifdef __cplusplus
 }

@@ -104,6 +104,7 @@ fn instruction_encode_decode_roundtrip() {
         Instruction::MakeClosure {
             func: 1,
             captures: 2,
+            recursive: None,
         },
         Instruction::FnToClosure,
         Instruction::VectorOp(VecOp::Push, 2),
@@ -321,7 +322,7 @@ fn closure_and_vector_instructions_verify() {
     verify(&module).expect("verify closure module");
     let text = module.disassemble();
     assert!(text.contains("MakeClosure"), "{text}");
-    assert!(text.contains("bytecode v6"), "{text}");
+    assert!(text.contains("bytecode v7"), "{text}");
 
     // Verifier rejects a closure naming a missing function and a
     // vector operation with the wrong argument count.
@@ -329,6 +330,7 @@ fn closure_and_vector_instructions_verify() {
         Instruction::MakeClosure {
             func: 9,
             captures: 0,
+            recursive: None,
         },
         Instruction::Return,
     ]);
@@ -347,4 +349,75 @@ fn closure_and_vector_instructions_verify() {
             .any(|d| d.message.contains("vector operation")),
         "{errors:?}"
     );
+}
+
+#[test]
+fn dyn_trait_v7_instructions_verify_and_roundtrip() {
+    let module = compile(include_str!("../../../examples/dyn_trait.nx"));
+    verify(&module).expect("verify dyn module");
+    let decoded = Module::decode(&module.encode()).expect("decode dyn module");
+    assert_eq!(decoded, module);
+    let text = module.disassemble();
+    assert!(text.contains("MakeDyn"), "{text}");
+    assert!(text.contains("CallVirtual"), "{text}");
+    assert!(
+        module
+            .constants
+            .iter()
+            .any(|c| matches!(c, Constant::VTable(entries) if entries.len() == 2)),
+        "vtable constant: {:?}",
+        module.constants
+    );
+
+    // Verifier: MakeDyn must name a vtable constant.
+    let code = encode_all(&[
+        Instruction::Const(0),
+        Instruction::MakeDyn { vtable_const: 0 },
+        Instruction::Return,
+    ]);
+    let errors = verify(&module_with_code(code, 1)).unwrap_err();
+    assert!(
+        errors.iter().any(|d| d.message.contains("vtable")),
+        "{errors:?}"
+    );
+    // Verifier: CallVirtual slot beyond every vtable is rejected.
+    let mut bad = module_with_code(
+        encode_all(&[
+            Instruction::Const(0),
+            Instruction::CallVirtual { slot: 9, argc: 0 },
+            Instruction::Return,
+        ]),
+        1,
+    );
+    bad.constants.push(Constant::VTable(vec![0]));
+    let errors = verify(&bad).unwrap_err();
+    assert!(
+        errors.iter().any(|d| d.message.contains("slot")),
+        "{errors:?}"
+    );
+    // Verifier: recursive closure index must be a capture slot.
+    let code = encode_all(&[
+        Instruction::Const(0),
+        Instruction::MakeClosure {
+            func: 0,
+            captures: 1,
+            recursive: Some(1),
+        },
+        Instruction::Return,
+    ]);
+    let errors = verify(&module_with_code(code, 1)).unwrap_err();
+    assert!(
+        errors.iter().any(|d| d.message.contains("recursive")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn recursive_closure_compiles_with_self_capture() {
+    let module = compile(
+        "module main;\nfn main() -> i32 {\n    let fib: fn(i64) -> i64 = |n| {\n        if n < 2 { return n; }\n        return fib(n - 1) + fib(n - 2);\n    };\n    print(fib(10));\n    return 0;\n}\n",
+    );
+    verify(&module).expect("verify recursive closure module");
+    let text = module.disassemble();
+    assert!(text.contains("MakeClosure"), "{text}");
 }

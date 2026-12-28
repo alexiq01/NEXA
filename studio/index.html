@@ -16,7 +16,7 @@
 <div id="splash" aria-hidden="true">
   <img src="assets/icon-192.png" alt="" width="96" height="96">
   <div class="splash-title">NEXA <span>Studio</span></div>
-  <div class="splash-version" data-studio-version>v0.4.0</div>
+  <div class="splash-version" data-studio-version>v1.0.0</div>
   <div class="splash-bar"><i></i></div>
 </div>
 
@@ -27,7 +27,7 @@
   <div class="brand">
     <img src="assets/icon-64.png" alt="NEXA logo" width="30" height="30">
     <div class="brand-text">NEXA <span>Studio</span></div>
-    <span class="version-badge" data-studio-version title="NEXA Studio version">v0.4.0</span>
+    <span class="version-badge" data-studio-version title="NEXA Studio version">v1.0.0</span>
   </div>
   <div class="topbar-spacer"></div>
   <button id="btn-find" class="icon-btn" data-i18n-title="find" title="Find (Ctrl+F) — Shift+click for replace (Ctrl+H)" aria-label="Find">
@@ -103,6 +103,7 @@
         <button class="panel-tab active" data-panel="output" data-i18n="output">Output</button>
         <button class="panel-tab" data-panel="problems"><span data-i18n="problems">Problems</span> <span id="problems-count" class="badge hidden">0</span></button>
         <button class="panel-tab" data-panel="terminal" data-i18n="terminal">Terminal</button>
+        <button class="panel-tab" data-panel="debug" data-i18n="debug">Debug</button>
         <div class="topbar-spacer"></div>
         <button id="btn-clear-panel" class="icon-btn small" data-i18n-title="clear" title="Clear">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>
@@ -122,6 +123,33 @@
               data-i18n-placeholder="terminalPlaceholder" placeholder="type a command — try: help">
           </div>
         </div>
+        <div id="panel-debug" class="panel-view hidden">
+          <div class="debug-toolbar">
+            <button id="btn-debug-start" class="ghost-btn small" data-i18n="dbgStart">Start</button>
+            <button id="btn-debug-continue" class="ghost-btn small" data-i18n="dbgContinue" disabled>Continue</button>
+            <button id="btn-debug-step" class="ghost-btn small" data-i18n="dbgStep" disabled>Step into</button>
+            <button id="btn-debug-next" class="ghost-btn small" data-i18n="dbgNext" disabled>Step over</button>
+            <button id="btn-debug-stop" class="ghost-btn small" data-i18n="dbgStop" disabled>Stop</button>
+            <span class="debug-sep"></span>
+            <button id="btn-debug-bp" class="ghost-btn small" data-i18n="dbgToggleBp">Toggle breakpoint</button>
+          </div>
+          <div id="debug-status" class="debug-status"></div>
+          <div class="debug-grid">
+            <div class="debug-col">
+              <div class="debug-head" data-i18n="dbgStack">Call stack</div>
+              <div id="debug-stack" dir="ltr"></div>
+              <div class="debug-head" data-i18n="dbgLocals">Locals</div>
+              <div id="debug-locals" dir="ltr"></div>
+            </div>
+            <div class="debug-col">
+              <div class="debug-head" data-i18n="dbgBreakpoints">Breakpoints</div>
+              <div id="debug-breakpoints" dir="ltr"></div>
+              <div class="debug-head" data-i18n="output">Output</div>
+              <div id="debug-output" dir="ltr"></div>
+            </div>
+          </div>
+          <p class="debug-note" data-i18n="dbgNote">Real stepping via deterministic replay: each advance re-runs the program from the start and stops at the target line, so locals and output are genuine. Click the editor gutter (or Toggle breakpoint) to set breakpoints. For a local session use nexac debug.</p>
+        </div>
       </div>
     </div>
   </section>
@@ -134,7 +162,7 @@
   <span id="status-saved" class="status-item"></span>
   <span id="status-pos" class="status-item">Ln 1, Col 1</span>
   <span class="status-item hide-phone">NEXA</span>
-  <span class="status-item" data-studio-version>v0.4.0</span>
+  <span class="status-item" data-studio-version>v1.0.0</span>
   <span class="status-item hide-phone">UTF-8</span>
 </footer>
 
@@ -171,7 +199,7 @@
       <input id="set-minimap" type="checkbox">
     </label>
     <p class="setting-note"><span data-i18n="settingsNote">Settings and files are stored only in this browser.</span>
-      <br>NEXA Studio <span data-studio-version>v0.4.0</span></p>
+      <br>NEXA Studio <span data-studio-version>v1.0.0</span></p>
   </div>
 </div>
 
@@ -203,7 +231,7 @@
 <div id="lang-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Choose interface language">
   <div class="modal-card glass narrow lang-card">
     <img src="assets/icon-192.png" alt="" width="64" height="64" class="lang-logo">
-    <h2>NEXA Studio <span data-studio-version>v0.4.0</span></h2>
+    <h2>NEXA Studio <span data-studio-version>v1.0.0</span></h2>
     <p class="lang-sub">اختر لغة الواجهة · Choose the interface language<br>
       <span data-i18n="langNote">You can change this anytime from the top bar or Settings. The code editor always stays left-to-right.</span></p>
     <div class="lang-choices">

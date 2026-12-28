@@ -218,6 +218,124 @@ pub static INTRINSICS: &[Intrinsic] = &[
     intrinsic("__nexa_udp_local_port", &[I64], I64),
     intrinsic("__nexa_udp_set_timeout", &[I64, I64], ResultUnitStr),
     intrinsic("__nexa_dns_lookup", &[RefStr], ResultVecStrStr),
+    // Appended for v1.0.0: TLS (HTTPS client + TLS server), bounded
+    // accept, WebSocket broadcast, and a shared atomic i64 cell.
+    //
+    // TLS streams reuse the plain TCP handle space: a handle from
+    // `tls_connect`/`tls_accept_timeout` is used with the existing
+    // `tcp_send`/`tcp_recv`/`tcp_send_bytes`/`tcp_recv_bytes`/
+    // `tcp_set_timeout`/`tcp_close` intrinsics, which dispatch on
+    // the handle kind. `tls_connect` mode: 0 = verify against the
+    // public WebPKI roots (VM) / system trust store (native),
+    // 1 = explicitly insecure (no verification; local testing
+    // only), 2 = verify against the CA certificate(s) in the PEM
+    // text argument (ignored in modes 0 and 1). `tls_listen` takes
+    // certificate-chain and private-key PEM *contents*, not paths.
+    // A failed handshake is an `Err`, never a plaintext fallback.
+    intrinsic(
+        "__nexa_tls_connect",
+        &[RefStr, I64, I64, RefStr],
+        ResultI64Str,
+    ),
+    intrinsic("__nexa_tls_listen", &[I64, RefStr, RefStr], ResultI64Str),
+    // Accept with a bounded wait: `millis` < 0 blocks forever, 0
+    // polls once. A timeout is `Err("timed out")` — the exact
+    // string is part of the contract so callers can distinguish a
+    // timeout from a real failure (the same string is used when a
+    // socket read/write timeout expires). The TLS variant also
+    // performs the handshake; a handshake failure is an `Err` and
+    // the connection is dropped, the listener stays usable.
+    intrinsic("__nexa_tcp_accept_timeout", &[I64, I64], ResultI64Str),
+    intrinsic("__nexa_tls_accept_timeout", &[I64, I64], ResultI64Str),
+    // WebSocket broadcast registry. `ws_register` marks a stream
+    // handle as a broadcast recipient (false for an invalid
+    // handle); `ws_unregister` removes it (false when absent);
+    // `ws_broadcast` sends one unmasked text frame to every
+    // registered handle and returns how many sends succeeded
+    // (dead handles are pruned). `ws_send_frame` sends one
+    // unmasked frame with the given opcode and payload bytes.
+    // Frame sends are serialized by the runtime so a broadcast
+    // from another task/thread can never interleave bytes inside
+    // a frame sent by the owning connection.
+    intrinsic("__nexa_ws_register", &[I64], Bool),
+    intrinsic("__nexa_ws_unregister", &[I64], Bool),
+    intrinsic("__nexa_ws_broadcast", &[RefStr], I64),
+    intrinsic(
+        "__nexa_ws_send_frame",
+        &[I64, I64, RefVecI64],
+        ResultUnitStr,
+    ),
+    // A shared atomic i64 cell, addressed by an opaque handle.
+    // Unlike a captured variable, a cell handle is a plain i64, so
+    // it can be handed to several spawned tasks: it is the
+    // stop-flag / counter primitive the concurrent web server
+    // coordinates workers with. `shared_i64_add` returns the new
+    // value. Cells live for the rest of the process (there is no
+    // free intrinsic; a program creates a handful).
+    intrinsic("__nexa_shared_i64_new", &[I64], I64),
+    intrinsic("__nexa_shared_i64_add", &[I64, I64], I64),
+    intrinsic("__nexa_shared_i64_get", &[I64], I64),
+    // Appended for v1.0.0 stdlib completion: binary filesystem IO
+    // (backing `std::zip`, which is pure NEXA over byte vectors),
+    // SQLite (`std::db`), environment (`std::env`) and child
+    // processes (`std::process`). `std::test` needs no intrinsics.
+    //
+    // Byte vectors hold one byte (0..255) per element, like the TCP
+    // byte intrinsics; an out-of-range byte on write is an `Err`.
+    intrinsic("__nexa_fs_read_bytes", &[RefStr], ResultVecI64Str),
+    intrinsic("__nexa_fs_write_bytes", &[RefStr, RefVecI64], ResultUnitStr),
+    // Create `path` and every missing parent directory; an existing
+    // directory is success.
+    intrinsic("__nexa_fs_mkdir_all", &[RefStr], ResultUnitStr),
+    // SQLite. Handles are opaque i64 ids. Parameters are bound as
+    // TEXT through the prepared-statement API (never interpolated
+    // into the SQL text), so a parameter cannot break out of its
+    // placeholder; SQLite column affinity converts numeric text for
+    // numeric columns. `db_exec` runs one statement and returns the
+    // number of rows it changed; `db_query` runs one statement and
+    // returns an encoded row set: element 0 is the column count as
+    // decimal text, then the column names, then the cells in
+    // row-major order, each cell prefixed `T` (text form of the
+    // value) or exactly `N` (SQL NULL). `std::db` decodes this;
+    // the encoding is not public API. Opening `:memory:` gives a
+    // private in-memory database. The VM links a bundled SQLite
+    // (rusqlite); the native target dlopens the system libsqlite3
+    // on first use and fails with a clear error when it is absent.
+    intrinsic("__nexa_db_open", &[RefStr], ResultI64Str),
+    intrinsic("__nexa_db_close", &[I64], Bool),
+    intrinsic("__nexa_db_exec", &[I64, RefStr, RefVecStr], ResultI64Str),
+    intrinsic(
+        "__nexa_db_query",
+        &[I64, RefStr, RefVecStr],
+        ResultVecStrStr,
+    ),
+    // Environment. `env_get` is an `Err` when the variable is unset
+    // (or not valid UTF-8); `std::env` wraps it as `Option<String>`.
+    // `env_os`/`env_arch` are compile-time constants of the target
+    // the program runs on ("linux"/"macos"/"windows"/"wasm", ... and
+    // "x86_64"/"aarch64"/"wasm32", ...), never an error.
+    intrinsic("__nexa_env_get", &[RefStr], ResultStrStr),
+    intrinsic("__nexa_env_set", &[RefStr, RefStr], Unit),
+    intrinsic("__nexa_env_remove", &[RefStr], Unit),
+    intrinsic("__nexa_env_cwd", &[], ResultStrStr),
+    intrinsic("__nexa_env_set_cwd", &[RefStr], ResultUnitStr),
+    intrinsic("__nexa_env_home", &[], ResultStrStr),
+    intrinsic("__nexa_env_os", &[], Str),
+    intrinsic("__nexa_env_arch", &[], Str),
+    // Child processes. The argument vector is an argv array executed
+    // directly — there is no shell, so metacharacters in an argument
+    // are inert data, never syntax. `process_run` waits and returns
+    // `[exit_code, stdout, stderr]` (exit code as decimal text,
+    // -1 when the child died by signal; output is lossy UTF-8).
+    // `process_spawn` returns a handle for `process_wait` (same
+    // triple) / `process_kill` (false for an invalid handle; the
+    // child must still be waited on). `process_exit` ends the whole
+    // program with the given code and never returns.
+    intrinsic("__nexa_process_run", &[RefVecStr], ResultVecStrStr),
+    intrinsic("__nexa_process_spawn", &[RefVecStr], ResultI64Str),
+    intrinsic("__nexa_process_wait", &[I64], ResultVecStrStr),
+    intrinsic("__nexa_process_kill", &[I64], Bool),
+    intrinsic("__nexa_process_exit", &[I64], Unit),
 ];
 
 /// Look an intrinsic up by its reserved name.

@@ -150,6 +150,7 @@ pub struct Function {
     /// Unique name for backends, e.g. `main` or `Point::area`.
     pub qualified_name: String,
     pub is_task: bool,
+    pub is_async: bool,
     pub generics: Vec<String>,
     pub params: Vec<LocalId>,
     pub ret: Ty,
@@ -363,6 +364,29 @@ pub enum ExprKind {
     Closure {
         function: String,
         captures: Vec<Expr>,
+        /// Index of the capture slot holding the closure itself
+        /// (recursive closure); backends patch it after creation.
+        recursive_capture: Option<usize>,
+    },
+    /// `&Concrete` coerced to `&dyn Trait`: build the fat pointer
+    /// `{ data, vtable }`. `methods` are the concrete
+    /// `Type::method` targets in trait declaration order; empty
+    /// with a `dyn` concrete type is a `&mut dyn` -> `&dyn` reborrow.
+    DynCoerce {
+        value: Box<Expr>,
+        trait_name: String,
+        concrete_ty: Ty,
+        methods: Vec<String>,
+    },
+    /// Method call through a trait object: dispatch via vtable slot.
+    VirtualCall {
+        receiver: Box<Expr>,
+        trait_name: String,
+        slot: usize,
+        method: String,
+        params: Vec<Ty>,
+        ret: Ty,
+        args: Vec<Expr>,
     },
 }
 
@@ -791,6 +815,7 @@ impl Lowerer<'_> {
             name: decl.name.name.clone(),
             qualified_name: qualified_name.to_owned(),
             is_task: decl.is_task,
+            is_async: decl.is_async,
             generics,
             params,
             ret,
@@ -859,8 +884,54 @@ impl Lowerer<'_> {
 }
 
 impl Lowerer<'_> {
-    #[allow(clippy::too_many_lines)]
     fn lower_expr(&mut self, expr: &AstExpr) -> Expr {
+        if let Some(info) = self
+            .semantic
+            .dyn_coercions
+            .get(&(expr.span.start, expr.span.end))
+            .cloned()
+        {
+            // Explicit cast `&value as &dyn Trait`: the cast node
+            // itself is the coercion; lower only its operand.
+            let mut inner = match &expr.kind {
+                AstExprKind::Cast { value, .. } => self.lower_expr(value),
+                _ => self.lower_expr_inner(expr),
+            };
+            inner.ty = Ty::Reference {
+                mutable: info.mutable || matches!(info.concrete_ty, Ty::Dyn(_)),
+                inner: Box::new(info.concrete_ty.clone()),
+            };
+            let methods = if matches!(info.concrete_ty, Ty::Dyn(_)) {
+                Vec::new()
+            } else {
+                let type_name = type_name_of(&info.concrete_ty);
+                match self.semantic.definitions.get(&info.trait_name) {
+                    Some(DefinitionInfo::Trait { methods, .. }) => methods
+                        .iter()
+                        .map(|m| format!("{type_name}::{}", m.name))
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            };
+            return Expr {
+                ty: Ty::Reference {
+                    mutable: info.mutable,
+                    inner: Box::new(Ty::Dyn(info.trait_name.clone())),
+                },
+                span: expr.span,
+                kind: ExprKind::DynCoerce {
+                    value: Box::new(inner),
+                    trait_name: info.trait_name,
+                    concrete_ty: info.concrete_ty,
+                    methods,
+                },
+            };
+        }
+        self.lower_expr_inner(expr)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_expr_inner(&mut self, expr: &AstExpr) -> Expr {
         let ty = self.expr_ty(expr);
         let span = expr.span;
         let kind = match &expr.kind {
@@ -1552,6 +1623,7 @@ impl Lowerer<'_> {
     #[allow(clippy::too_many_lines)]
     fn lower_closure(&mut self, closure: &AstClosure, ty: Ty, span: Span) -> Expr {
         let info = self.semantic.closures.get(&(span.start, span.end)).cloned();
+        let recursive_name = info.as_ref().and_then(|i| i.recursive_name.clone());
         let (params, ret, captures) = match &info {
             Some(info) => (info.params.clone(), info.ret.clone(), info.captures.clone()),
             None => (
@@ -1571,10 +1643,22 @@ impl Lowerer<'_> {
             ),
         };
         // Capture value expressions, resolved in the enclosing scope.
+        let recursive_capture = recursive_name
+            .as_ref()
+            .and_then(|name| captures.iter().position(|c| &c.name == name));
         let capture_exprs: Vec<Expr> = captures
             .iter()
-            .map(|capture| {
-                if let Some(binding) = self.lookup(&capture.name) {
+            .enumerate()
+            .map(|(index, capture)| {
+                if Some(index) == recursive_capture {
+                    // Placeholder; the backend patches this env slot
+                    // with the closure value itself after creation.
+                    Expr {
+                        kind: ExprKind::Const(Constant::Unit),
+                        ty: capture.ty.clone(),
+                        span,
+                    }
+                } else if let Some(binding) = self.lookup(&capture.name) {
                     Expr {
                         kind: ExprKind::PlaceRead(Place {
                             kind: PlaceKind::Local(binding.id),
@@ -1662,6 +1746,7 @@ impl Lowerer<'_> {
                 name: function_name.clone(),
                 qualified_name: function_name.clone(),
                 is_task: false,
+                is_async: false,
                 generics: self.current_generics.clone(),
                 params: param_ids,
                 ret,
@@ -1675,6 +1760,7 @@ impl Lowerer<'_> {
             kind: ExprKind::Closure {
                 function: function_name,
                 captures: capture_exprs,
+                recursive_capture,
             },
             ty,
             span,
@@ -1688,7 +1774,7 @@ impl Lowerer<'_> {
                     if let Some(DefinitionInfo::Function(info)) =
                         self.semantic.definitions.get(path.last())
                     {
-                        if info.is_task {
+                        if info.is_task || info.is_async {
                             return Expr {
                                 kind: ExprKind::Spawn {
                                     function: path.last().to_owned(),
@@ -1716,6 +1802,56 @@ impl Lowerer<'_> {
         // Method call: desugar to `Type::method(receiver, args...)`.
         if let AstExprKind::Field { base, name } = &callee.kind {
             let receiver = self.lower_expr(base);
+            if let Ty::Dyn(trait_name) = deref_ty(&receiver.ty) {
+                let methods = match self.semantic.definitions.get(&trait_name) {
+                    Some(DefinitionInfo::Trait { methods, .. }) => methods.clone(),
+                    _ => Vec::new(),
+                };
+                let slot = methods
+                    .iter()
+                    .position(|m| m.name == name.name)
+                    .unwrap_or(0);
+                let (params, ret) = methods.get(slot).map_or_else(
+                    || (Vec::new(), ty.clone()),
+                    |m| {
+                        (
+                            m.params.iter().skip(1).map(|p| p.ty.clone()).collect(),
+                            m.ret.clone(),
+                        )
+                    },
+                );
+                // Normalize `&&dyn` to `&dyn` for dispatch.
+                let receiver = if matches!(&receiver.ty, Ty::Reference { inner, .. } if matches!(&**inner, Ty::Reference { .. }))
+                {
+                    let inner_ty = match &receiver.ty {
+                        Ty::Reference { inner, .. } => (**inner).clone(),
+                        _ => receiver.ty.clone(),
+                    };
+                    Expr {
+                        ty: inner_ty,
+                        span: receiver.span,
+                        kind: ExprKind::Unary {
+                            op: UnaryOp::Deref,
+                            operand: Box::new(receiver),
+                        },
+                    }
+                } else {
+                    receiver
+                };
+                return Expr {
+                    kind: ExprKind::VirtualCall {
+                        receiver: Box::new(receiver),
+                        trait_name,
+                        slot,
+                        method: name.name.clone(),
+                        params,
+                        ret,
+                        args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                    },
+                    ty,
+                    span,
+                };
+            }
             // Runtime builtin methods on `Channel<T>` / task handles
             // desugar to builtin calls with a borrowed receiver, so the
             // channel/handle is not moved by each operation.
@@ -1922,6 +2058,19 @@ impl Lowerer<'_> {
                         ty,
                         span,
                     };
+                }
+                if let Some(DefinitionInfo::Function(info)) = self.semantic.definitions.get(name) {
+                    if info.is_async {
+                        // Calling an async fn spawns its task eagerly.
+                        return Expr {
+                            kind: ExprKind::Spawn {
+                                function: name.to_owned(),
+                                args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                            },
+                            ty,
+                            span,
+                        };
+                    }
                 }
                 return Expr {
                     kind: ExprKind::Call {
@@ -2454,6 +2603,7 @@ fn type_from_ast(ty: &AstType) -> Ty {
             params: params.iter().map(type_from_ast).collect(),
             ret: Box::new(type_from_ast(ret)),
         },
+        AstTypeKind::Dyn { trait_path } => Ty::Dyn(trait_path.last().to_owned()),
         AstTypeKind::Named { path, args } => {
             let name = path.last();
             if let Some(int) = nexa_semantic::IntTy::from_name(name) {

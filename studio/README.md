@@ -1,4 +1,4 @@
-# NEXA Studio v0.6.0
+# NEXA Studio v1.0.0
 
 <p align="center"><img src="assets/logo.jpg" alt="NEXA logo" width="360"></p>
 
@@ -21,13 +21,27 @@ not a JavaScript imitation.
   Problems panel (click to jump to the right file)
 - Examples gallery (hello, calculator, guessing game, generics,
   tasks/channels, strings, JSON, channel pipeline, closures,
-  traits, crypto/base64/datetime, and a multi-file project) with
-  English and Iraqi Arabic descriptions; the smoke test executes
-  every example
+  traits, crypto/base64/datetime, a multi-file project, dyn trait
+  objects, async fn/await and recursive closures, plus code-only
+  web/GUI servers) with English and Iraqi Arabic descriptions; the
+  smoke test executes every runnable example and compile-checks
+  the code-only ones
+- Project templates mirroring `nexac new --template
+  cli|web|android|desktop|apple`: inserting one adds the template's
+  NEXA core (`main.nx`); the full project with platform shell is
+  scaffolded locally by the CLI (server cores are code-only here)
+- Debugger panel: gutter breakpoints, continue / step into / step
+  over, call stack and named locals. It is real but replay-based —
+  each advance re-executes the deterministic program from the start
+  and aborts at the target pause event (the VM hook can only
+  continue/abort and a browser run is one synchronous call), so
+  locals/output are genuine and cost grows with progress; editing
+  code invalidates the session. `nexac debug` is the local
+  non-replay debugger
 - Terminal panel with real commands: `help`, `run [file]`,
   `check [file]`, `fmt [file]`, `ls`, `cat <file>`, `open <file>`,
-  `examples`, `history`, `version`, `clear` (↑/↓ history, Tab
-  completion for commands and file names)
+  `examples`, `debug`, `history`, `version`, `clear` (↑/↓ history,
+  Tab completion for commands and file names)
 - Find/replace (Ctrl+F / Ctrl+H, top-bar button; Monaco's built-in
   widget, prompt-driven in the plain-editor fallback); word wrap
   (Alt+Z) and minimap toggles in Settings
@@ -49,10 +63,9 @@ the engine bundles the project in memory (mirroring driver module
 semantics and NX08xx diagnostics; see `wasm/src/project.rs` for the
 exact model and its documented divergences — no NPMX package roots
 in the browser). There is no formatter in the WASM ABI, so `fmt`
-honestly points at the `nexac fmt` CLI instead of pretending, and
-no debugger: the VM exposes no stepping API, so breakpoints cannot
-be offered honestly yet. Long-running programs run synchronously
-on the page thread.
+honestly points at the `nexac fmt` CLI instead of pretending.
+Long-running programs (and debugger replays of them) run
+synchronously on the page thread.
 
 ## Build & deploy
 

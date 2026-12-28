@@ -1,0 +1,49 @@
+module main;
+
+// v1.0: 1,000,000 method calls through `&dyn Shape` fat pointers
+// (vtable dispatch), alternating two concrete types. Compare with
+// static_dispatch.nx (direct trait-method calls) and
+// generic_dispatch.nx (generic wrapper function): same loop shape,
+// same arithmetic, same printed total.
+trait Shape {
+    fn area(self: &Self) -> i64;
+}
+
+struct Square {
+    side: i64,
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+}
+
+impl Shape for Square {
+    fn area(self: &Self) -> i64 {
+        return self.side * self.side;
+    }
+}
+
+impl Shape for Rect {
+    fn area(self: &Self) -> i64 {
+        return self.w * self.h;
+    }
+}
+
+fn main() -> i32 {
+    let square = Square { side: 3 };
+    let rect = Rect { w: 2, h: 5 };
+    let a: &dyn Shape = &square;
+    let b: &dyn Shape = &rect;
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while i < 250000 {
+        total += a.area();
+        total += b.area();
+        total += a.area();
+        total += b.area();
+        i += 1;
+    }
+    print(total);
+    return 0;
+}

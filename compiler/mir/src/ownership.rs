@@ -71,7 +71,7 @@ fn is_copy_inner<S: std::hash::BuildHasher>(
         | Ty::Pointer { .. } => true,
         // Closures own their capture environment: move type.
         Ty::FnPointer { extern_c, .. } => *extern_c,
-        Ty::Str | Ty::TaskHandle(_) => false,
+        Ty::Str | Ty::TaskHandle(_) | Ty::Dyn(_) => false,
         Ty::Reference { mutable, .. } => !mutable,
         Ty::Tuple(items) => items.iter().all(|t| is_copy_inner(t, type_defs, visiting)),
         Ty::Array { element, .. } | Ty::Range { element, .. } => {
@@ -618,6 +618,7 @@ impl BodyAnalyzer<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn transfer_terminator(
         &mut self,
         terminator: &Terminator,
@@ -660,6 +661,32 @@ impl BodyAnalyzer<'_> {
                 }
                 set_init(state, &dest, Init::Initialized);
                 let _ = span;
+            }
+            Terminator::CallVirtual {
+                receiver,
+                args,
+                destination,
+                ..
+            } => {
+                let mut during = active_after.clone();
+                for arg in std::iter::once(receiver).chain(args.iter()) {
+                    if let Some(place) = arg.place() {
+                        during.extend(provenance_overlapping(state, &place_key(place)));
+                    }
+                }
+                let mut arg_provenance = BTreeSet::new();
+                arg_provenance
+                    .extend(self.transfer_operand_consume(receiver, state, &during, diagnose));
+                for arg in args {
+                    arg_provenance
+                        .extend(self.transfer_operand_consume(arg, state, &during, diagnose));
+                }
+                let dest = place_key(destination);
+                clear_provenance(state, &dest);
+                if contains_reference(&destination.ty) && !arg_provenance.is_empty() {
+                    state.provenance.insert(dest.clone(), arg_provenance);
+                }
+                set_init(state, &dest, Init::Initialized);
             }
             Terminator::Spawn {
                 args, destination, ..
@@ -880,7 +907,7 @@ impl BodyAnalyzer<'_> {
                 }
                 provenance
             }
-            Rvalue::Cast { operand, .. } => {
+            Rvalue::Cast { operand, .. } | Rvalue::DynCoerce { operand, .. } => {
                 self.transfer_operand_read(operand, state, active_after, diagnose)
             }
             Rvalue::Len(place) | Rvalue::Discriminant(place) => {
@@ -1212,6 +1239,21 @@ impl BodyAnalyzer<'_> {
                     Self::generate_operand_use(arg, &mut live, snapshot);
                 }
             }
+            Terminator::CallVirtual {
+                receiver,
+                args,
+                destination,
+                ..
+            } => {
+                let sources: Vec<Operand> = std::iter::once(receiver.clone())
+                    .chain(args.iter().cloned())
+                    .collect();
+                Self::reverse_destination(destination, &mut live, snapshot, &sources);
+                Self::generate_operand_use(receiver, &mut live, snapshot);
+                for arg in args {
+                    Self::generate_operand_use(arg, &mut live, snapshot);
+                }
+            }
             Terminator::Spawn {
                 args, destination, ..
             } => {
@@ -1275,7 +1317,10 @@ impl BodyAnalyzer<'_> {
         snapshot: &State,
     ) {
         match rvalue {
-            Rvalue::Use(operand) | Rvalue::Cast { operand, .. } | Rvalue::Unary(_, operand) => {
+            Rvalue::Use(operand)
+            | Rvalue::Cast { operand, .. }
+            | Rvalue::DynCoerce { operand, .. }
+            | Rvalue::Unary(_, operand) => {
                 Self::transfer_tokens(operand, dest_ids, live, snapshot);
                 Self::generate_operand_use(operand, live, snapshot);
             }

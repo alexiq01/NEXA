@@ -1,0 +1,235 @@
+module db;
+
+// SQLite databases (v1.0.0).
+//
+//   use std::db;
+//   var conn = db::open(&":memory:");   // or a file path
+//   match conn {
+//       Ok(database) => {
+//           db::exec0(&database, &"CREATE TABLE t (id INTEGER, name TEXT)");
+//           var params: Vector<String> = ["1", "sara"];
+//           db::exec(&database, &"INSERT INTO t VALUES (?, ?)", &params);
+//           match db::query0(&database, &"SELECT name FROM t") {
+//               Ok(rows) => print(db::cell(&rows, 0, 0)),
+//               Err(message) => print(message),
+//           }
+//           db::close(&database);
+//       }
+//       Err(message) => print(message),
+//   }
+//
+// Parameters are bound through SQLite's prepared-statement API as
+// TEXT — they are never interpolated into the SQL string, so a
+// parameter containing quotes or `'); DROP TABLE ...` is inert
+// data (no SQL injection through parameters). Column affinity
+// converts numeric text for numeric columns (`WHERE id = ?` with
+// "2" matches id 2, and inserting "2.5" into a REAL column stores
+// 2.5); a bare `typeof(?)` still reports "text".
+//
+// exec runs ONE statement and returns how many rows it changed;
+// a second statement in the string is an Err. query also runs
+// one statement (any trailing text never runs) and returns a
+// Rows value: column names plus cells as text, with SQL NULL
+// distinguished by cell_is_null. Parse numeric cells with
+// cell_i64/cell_f64 instead of matching their exact text (REAL
+// formatting can differ in the last digits between targets).
+//
+// Targets: the VM bundles SQLite (rusqlite), so it works
+// everywhere with no system library. The native target dlopens
+// the system libsqlite3 on first use (like OpenSSL for TLS);
+// without it, open fails with a clear error naming what to
+// install. In the browser (NEXA Studio) open fails with
+// "database is not available in the browser". One handle must
+// not be used from several tasks at the same time.
+
+pub struct Db {
+    pub handle: i64,
+}
+
+pub struct Rows {
+    pub columns: Vector<String>,
+    pub cells: Vector<String>,
+    pub nulls: Vector<i64>,
+}
+
+// Open (creating if needed) the database at `path`. The special
+// path ":memory:" is a private in-memory database that vanishes
+// on close.
+pub fn open(path: &String) -> Result<Db, String> {
+    match __nexa_db_open(path) {
+        Ok(handle) => Ok(Db { handle: handle }),
+        Err(message) => Err(message),
+    }
+}
+
+// Close a database. Returns false when the handle was already
+// closed (or never valid). Uncommitted transactions roll back.
+pub fn close(database: &Db) -> bool {
+    return __nexa_db_close(database.handle);
+}
+
+// Run one statement with `params` bound to its ? placeholders;
+// returns the number of rows changed.
+pub fn exec(database: &Db, sql: &String, params: &Vector<String>) -> Result<i64, String> {
+    return __nexa_db_exec(database.handle, sql, params);
+}
+
+// exec with no parameters.
+pub fn exec0(database: &Db, sql: &String) -> Result<i64, String> {
+    var params: Vector<String> = [];
+    return __nexa_db_exec(database.handle, sql, &params);
+}
+
+// Run one query with `params` bound to its ? placeholders.
+pub fn query(database: &Db, sql: &String, params: &Vector<String>) -> Result<Rows, String> {
+    match __nexa_db_query(database.handle, sql, params) {
+        Ok(encoded) => Ok(decode(encoded)),
+        Err(message) => Err(message),
+    }
+}
+
+// query with no parameters.
+pub fn query0(database: &Db, sql: &String) -> Result<Rows, String> {
+    var params: Vector<String> = [];
+    return query(database, sql, &params);
+}
+
+fn decode(encoded: Vector<String>) -> Rows {
+    var columns: Vector<String> = [];
+    var cells: Vector<String> = [];
+    var nulls: Vector<i64> = [];
+    var column_count: i64 = 0;
+    if __nexa_vec_len_str(&encoded) > 0 {
+        match __nexa_str_parse_int(&encoded[0]) {
+            Some(value) => {
+                column_count = value;
+            }
+            None => {}
+        }
+    }
+    var i: i64 = 0;
+    while i < column_count {
+        __nexa_vec_push_str(&mut columns, __nexa_str_concat(&encoded[1 + i], &""));
+        i += 1;
+    }
+    var index = 1 + column_count;
+    while index < __nexa_vec_len_str(&encoded) {
+        let cell = __nexa_vec_get_str(&encoded, index);
+        if cell == "N" {
+            __nexa_vec_push_str(&mut cells, "");
+            __nexa_vec_push_i64(&mut nulls, 1);
+        } else {
+            // Strip the one-char "T" tag from the intrinsic encoding.
+            __nexa_vec_push_str(&mut cells, __nexa_str_substr(&cell, 1, __nexa_str_len(&cell) - 1));
+            __nexa_vec_push_i64(&mut nulls, 0);
+        }
+        index += 1;
+    }
+    return Rows { columns: columns, cells: cells, nulls: nulls };
+}
+
+pub fn column_count(rows: &Rows) -> i64 {
+    return __nexa_vec_len_str(&rows.columns);
+}
+
+pub fn row_count(rows: &Rows) -> i64 {
+    let columns = column_count(rows);
+    if columns == 0 {
+        return 0;
+    }
+    return __nexa_vec_len_str(&rows.cells) / columns;
+}
+
+// Column name at `index`, or "" when out of range.
+pub fn column_name(rows: &Rows, index: i64) -> String {
+    if index < 0 || index >= column_count(rows) {
+        return "";
+    }
+    return __nexa_str_concat(&rows.columns[index], &"");
+}
+
+fn cell_index(rows: &Rows, row: i64, column: i64) -> i64 {
+    if row < 0 || column < 0 || column >= column_count(rows) {
+        return -1;
+    }
+    let index = row * column_count(rows) + column;
+    if index >= __nexa_vec_len_str(&rows.cells) {
+        return -1;
+    }
+    return index;
+}
+
+// Cell text at (row, column); "" for SQL NULL and for
+// out-of-range indices (use cell_is_null to tell NULL apart).
+pub fn cell(rows: &Rows, row: i64, column: i64) -> String {
+    let index = cell_index(rows, row, column);
+    if index < 0 {
+        return "";
+    }
+    return __nexa_str_concat(&rows.cells[index], &"");
+}
+
+pub fn cell_is_null(rows: &Rows, row: i64, column: i64) -> bool {
+    let index = cell_index(rows, row, column);
+    if index < 0 {
+        return false;
+    }
+    return __nexa_vec_get_i64(&rows.nulls, index) == 1;
+}
+
+// Cell parsed as i64; None for NULL, out of range, or non-integer
+// text.
+pub fn cell_i64(rows: &Rows, row: i64, column: i64) -> Option<i64> {
+    if cell_is_null(rows, row, column) {
+        return None;
+    }
+    return __nexa_str_parse_int(&cell(rows, row, column));
+}
+
+// Cell parsed as f64; None for NULL, out of range, or
+// non-numeric text.
+pub fn cell_f64(rows: &Rows, row: i64, column: i64) -> Option<f64> {
+    if cell_is_null(rows, row, column) {
+        return None;
+    }
+    return __nexa_str_parse_float(&cell(rows, row, column));
+}
+
+// One row as a Vector<String> of cell texts (NULL becomes "").
+pub fn row(rows: &Rows, index: i64) -> Vector<String> {
+    var out: Vector<String> = [];
+    var column: i64 = 0;
+    while column < column_count(rows) {
+        __nexa_vec_push_str(&mut out, cell(rows, index, column));
+        column += 1;
+    }
+    return out;
+}
+
+// Transactions are plain statements; these name the common ones.
+// begin fails when a transaction is already open (SQLite reports
+// it), commit/rollback fail when none is open.
+pub fn begin(database: &Db) -> Result<i64, String> {
+    return exec0(database, &"BEGIN");
+}
+
+pub fn commit(database: &Db) -> Result<i64, String> {
+    return exec0(database, &"COMMIT");
+}
+
+pub fn rollback(database: &Db) -> Result<i64, String> {
+    return exec0(database, &"ROLLBACK");
+}
+
+// Rowid of the most recent successful INSERT on this connection.
+pub fn last_insert_rowid(database: &Db) -> Result<i64, String> {
+    match query0(database, &"SELECT last_insert_rowid()") {
+        Ok(rows) => {
+            match cell_i64(&rows, 0, 0) {
+                Some(value) => Ok(value),
+                None => Err("last_insert_rowid returned no value"),
+            }
+        }
+        Err(message) => Err(message),
+    }
+}

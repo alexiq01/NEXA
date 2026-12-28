@@ -254,6 +254,7 @@ impl Mono {
     /// target generic functions to their instantiation clones. Runs
     /// before type rewriting so inference sees unmangled types
     /// (`Box<i64>`, not `Box$mono$i64`).
+    #[allow(clippy::too_many_lines)]
     fn rename_generic_calls(&mut self, body: &mut Body) {
         // Collect renames first: instantiating queues new bodies and
         // cannot happen while borrowing this body's blocks mutably
@@ -314,6 +315,17 @@ impl Mono {
                             renames.push((index, Rename::SpawnTarget(mangled)));
                         }
                     }
+                    for arg in args {
+                        collect_operand_renames_operand(arg, self, *span, &mut renames, index);
+                    }
+                }
+                Terminator::CallVirtual {
+                    receiver,
+                    args,
+                    span,
+                    ..
+                } => {
+                    collect_operand_renames_operand(receiver, self, *span, &mut renames, index);
                     for arg in args {
                         collect_operand_renames_operand(arg, self, *span, &mut renames, index);
                     }
@@ -412,6 +424,24 @@ impl Mono {
                     }
                     self.rewrite_place(destination);
                 }
+                Terminator::CallVirtual {
+                    receiver,
+                    params,
+                    ret,
+                    args,
+                    destination,
+                    ..
+                } => {
+                    self.rewrite_operand(receiver);
+                    for param in params.iter_mut() {
+                        *param = self.rewrite_ty(&param.clone(), span);
+                    }
+                    *ret = self.rewrite_ty(&ret.clone(), span);
+                    for arg in args {
+                        self.rewrite_operand(arg);
+                    }
+                    self.rewrite_place(destination);
+                }
                 Terminator::Await {
                     handle,
                     destination,
@@ -491,6 +521,21 @@ impl Mono {
                 for capture in captures {
                     self.rewrite_operand(capture);
                 }
+            }
+            Rvalue::DynCoerce {
+                operand,
+                concrete_ty,
+                methods,
+                ..
+            } => {
+                self.rewrite_operand(operand);
+                // Vtable entries keep the function name the rename
+                // phase produced: a generic impl method clone is
+                // `Box::area$mono$i64`, a concrete impl stays
+                // `Box::area`. Only the concrete type is rewritten
+                // to its mangled definition name.
+                let _ = methods;
+                *concrete_ty = self.rewrite_ty(&concrete_ty.clone(), Span::new(0, 0));
             }
         }
     }
@@ -781,7 +826,9 @@ fn collect_operand_renames_rvalue(
             collect_operand_renames_place(collection, mono, span, renames, block_index);
             collect_operand_renames_operand(index, mono, span, renames, block_index);
         }
-        Rvalue::Closure { function, captures } => {
+        Rvalue::Closure {
+            function, captures, ..
+        } => {
             for capture in captures {
                 collect_operand_renames_operand(capture, mono, span, renames, block_index);
             }
@@ -816,6 +863,36 @@ fn collect_operand_renames_rvalue(
                             new: mangled,
                         },
                     ));
+                }
+            }
+        }
+        Rvalue::DynCoerce {
+            operand, methods, ..
+        } => {
+            collect_operand_renames_operand(operand, mono, span, renames, block_index);
+            // A vtable entry may name a generic impl method
+            // (`impl<T> Area for Box<T>`): instantiate it from the
+            // receiver operand type (`&Box<i64>`).
+            for method in methods {
+                if mono.is_generic_fn(method) {
+                    let pairs = vec![(
+                        mono.generic_fns[method]
+                            .params
+                            .first()
+                            .map_or(Ty::Unknown, |p| {
+                                mono.generic_fns[method].local_ty(*p).clone()
+                            }),
+                        operand.ty().clone(),
+                    )];
+                    if let Some(mangled) = mono.resolve_generic(method, &pairs, span) {
+                        renames.push((
+                            block_index,
+                            Rename::FunctionValue {
+                                old: method.clone(),
+                                new: mangled,
+                            },
+                        ));
+                    }
                 }
             }
         }
@@ -858,12 +935,26 @@ fn rename_function_values_block(block: &mut crate::BasicBlock, old: &str, new: &
                 place_rename(collection, old, new);
                 operand(index, old, new);
             }
-            Rvalue::Closure { function, captures } => {
+            Rvalue::Closure {
+                function, captures, ..
+            } => {
                 if function == old {
                     new.clone_into(function);
                 }
                 for capture in captures {
                     operand(capture, old, new);
+                }
+            }
+            Rvalue::DynCoerce {
+                operand: op,
+                methods,
+                ..
+            } => {
+                operand(op, old, new);
+                for method in methods.iter_mut() {
+                    if method == old {
+                        new.clone_into(method);
+                    }
                 }
             }
         }
@@ -890,6 +981,12 @@ fn rename_function_values_block(block: &mut crate::BasicBlock, old: &str, new: &
             }
         }
         Terminator::Spawn { args, .. } => {
+            for arg in args {
+                operand(arg, old, new);
+            }
+        }
+        Terminator::CallVirtual { receiver, args, .. } => {
+            operand(receiver, old, new);
             for arg in args {
                 operand(arg, old, new);
             }
@@ -1052,6 +1149,7 @@ fn mangle_ty(ty: &Ty) -> String {
             )
         }
         Ty::TaskHandle(inner) => format!("task_{}", mangle_ty(inner)),
+        Ty::Dyn(name) => format!("dyn_{name}"),
         Ty::Fn { params, ret, .. } => format!(
             "fn_{}_to_{}",
             params.iter().map(mangle_ty).collect::<Vec<_>>().join("_"),
@@ -1106,6 +1204,24 @@ fn substitute_body(body: &mut Body, substitutions: &HashMap<String, Ty>) {
                 ..
             } => {
                 *function = substitute_method_target(function, substitutions);
+                for arg in args {
+                    substitute_operand(arg, substitutions);
+                }
+                substitute_place(destination, substitutions);
+            }
+            Terminator::CallVirtual {
+                receiver,
+                params,
+                ret,
+                args,
+                destination,
+                ..
+            } => {
+                substitute_operand(receiver, substitutions);
+                for param in params.iter_mut() {
+                    *param = param.substitute(substitutions);
+                }
+                *ret = ret.substitute(substitutions);
                 for arg in args {
                     substitute_operand(arg, substitutions);
                 }
@@ -1202,6 +1318,18 @@ fn substitute_rvalue(rvalue: &mut Rvalue, substitutions: &HashMap<String, Ty>) {
         Rvalue::Closure { captures, .. } => {
             for capture in captures {
                 substitute_operand(capture, substitutions);
+            }
+        }
+        Rvalue::DynCoerce {
+            operand,
+            concrete_ty,
+            methods,
+            ..
+        } => {
+            substitute_operand(operand, substitutions);
+            *concrete_ty = concrete_ty.substitute(substitutions);
+            for method in methods.iter_mut() {
+                *method = substitute_method_target(method, substitutions);
             }
         }
     }

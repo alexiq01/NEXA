@@ -1,0 +1,22 @@
+module main;
+
+// v1.0: 2,000 sequential `async fn` spawn+await round trips. Each
+// call spawns eagerly and is awaited before the next, so this
+// measures per-task spawn/await overhead, not parallelism. On the
+// native target each task is an OS thread; on the VM tasks are
+// cooperative. Compare async_group.nx (all spawned, then joined).
+async fn work(x: i64) -> i64 {
+    return x * 2 + 1;
+}
+
+fn main() -> i32 {
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while i < 2000 {
+        let handle = work(i);
+        total += await handle;
+        i += 1;
+    }
+    print(total);
+    return 0;
+}

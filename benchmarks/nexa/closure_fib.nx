@@ -1,0 +1,21 @@
+module main;
+
+// Recursive closure fib(25): a closure cannot name itself, so the
+// closure is stored in a struct and passes the struct to itself
+// (the standard self-passing pattern). Every recursive call is an
+// indirect call through the stored fn value. Compare fib.nx
+// (direct recursive calls, same printed result).
+struct Fib {
+    f: fn(&Fib, i64) -> i64,
+}
+
+fn main() -> i32 {
+    let fib = Fib { f: |me: &Fib, n: i64| {
+        if n < 2 {
+            return n;
+        }
+        return me.f(me, n - 1) + me.f(me, n - 2);
+    } };
+    print(fib.f(&fib, 25));
+    return 0;
+}

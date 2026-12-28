@@ -6,6 +6,73 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-28
+
+The first stable release. By Yassin T. Ibrahim, inventor of NEXA.
+See [docs/release-notes-v1.0.0.md](docs/release-notes-v1.0.0.md) and
+[docs/stability.md](docs/stability.md) for what 1.x promises.
+
+### Added
+
+- Borrowed trait objects: `&dyn Trait` and `&mut dyn Trait` with
+  vtable dispatch on both the VM and the native target, including
+  heterogeneous `Vector<&dyn Trait>` collections. Object-safety and
+  invalid trait-object uses are `NX0231`. There is no owned
+  `Box<dyn Trait>` (NEXA has no box type yet); bare `dyn Trait`
+  stays a diagnostic. Bytecode format v7.
+- `async fn` + `await`: calling an async function spawns its task
+  eagerly and returns a `Task<T>` handle; nested `await` inside
+  another async function works on both targets. This is not a lazy
+  future — work starts at the call, exactly like `spawn` on a
+  `task fn`.
+- Recursive closures on both targets (annotate the binding's
+  `fn(A) -> B` type). On the VM the closure environment cycle is
+  not reclaimed; documented in the spec.
+- HTTPS: `std::http` speaks `https://` transparently (redirects,
+  chunked decoding) with real certificate verification — rustls +
+  WebPKI roots on the VM, the system OpenSSL (dlopen) natively —
+  plus explicit insecure and CA-PEM modes in `std::networking`
+  for local/self-signed servers.
+- Web server: TLS (`web::serve_tls`, WSS), concurrent worker pool
+  (`web::serve_concurrent`, one router per worker from a factory),
+  HTTP/1.1 keep-alive, and WebSocket broadcast
+  (`web::broadcast`).
+- New standard library modules: `std::db` (SQLite — bundled
+  rusqlite on the VM, dlopen `libsqlite3` natively; prepared
+  parameters, bound as TEXT), `std::zip` (pure NEXA; writes stored
+  entries, reads stored + deflate, zip-slip protection),
+  `std::env`, `std::process` (argv execution, no shell), and
+  `std::test` assertion helpers.
+- Tooling: `nexac fmt` (dyn/async aware), `nexac test` with
+  `#[test]`, assertion helpers, `#[should_panic]` and `--filter`,
+  `nexac doc --out-dir`, NPMX backtracking semver solver,
+  `nexac publish` + `nexac search` against a local index
+  (republishing the same name+version is `NX0912`).
+- NEXA Studio 1.0.0: replay-based debugger panel (breakpoints,
+  step, locals, call stack; English + Arabic), dyn/async/
+  recursive-closure examples, templates section, rebuilt WASM
+  engine. Studio apps bumped to 1.5.0.
+
+### Fixed
+
+- Match-arm `return` of a literal no longer emits invalid LLVM IR
+  on the native target.
+
+### Known limitations
+
+- No owned `Box<dyn Trait>`; `async fn` is eager, not lazy
+  futures; zip writing is stored-only (no compression); database
+  parameters bind as TEXT; native TLS/SQLite need the system
+  OpenSSL / `libsqlite3` present at runtime; native task
+  cancellation/panic can leak owning locals (spec section 10);
+  the Apple app template is unverified (needs a Mac/Xcode);
+  Windows native code is CI-verified, not device-verified; the
+  Studio apps are not device-tested. A public-CA HTTPS positive
+  test could not run in the development sandbox (proxy);
+  verification is proven by certificate rejection tests and the
+  CA-PEM mode. Benchmarks are published honestly in
+  docs/benchmarks.md — no superiority is claimed.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added

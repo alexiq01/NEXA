@@ -3,8 +3,9 @@
 // test, studio/tests/wasm-smoke.mjs, executes all of them), except
 // the `codeOnly: true` server examples at the end: a browser page
 // cannot listen on a socket, so those are read-and-run-locally code
-// (the smoke test checks they exist and skips executing them, and
-// the gallery badges them honestly).
+// (the smoke test compile-checks them instead of executing them,
+// and the gallery badges them honestly). Project templates live in
+// studio/templates.js, mirroring `nexac new --template ...`.
 // Browser-friendly: none of them read stdin or command-line
 // arguments, so they run as-is in the WASM playground. The repo's
 // interactive originals live in examples/ (calculator.nx and
@@ -586,6 +587,167 @@ pub fn describe(r: &Rect) -> String {
     ],
   },
   {
+    id: "dyn-trait",
+    file: "dyn_trait.nx",
+    title: { en: "Trait objects (dyn)", ar: "كائنات السمات (dyn)" },
+    desc: {
+      en: "&dyn Shape fat pointers: one collection, many concrete types, runtime dispatch.",
+      ar: "&dyn Shape: مجموعة وحدة وأنواع مختلفة وإرسال وقت التشغيل.",
+    },
+    code: `module main;
+
+// Borrowed trait objects: &dyn Trait is a fat pointer
+// { data, vtable } and method calls dispatch at runtime, so one
+// collection can hold different concrete types. Bare dyn Trait
+// is not a value type (there is no owning box type yet).
+// Same program as examples/dyn_trait.nx in the repository.
+
+trait Shape {
+    fn area(self: &Self) -> i64;
+    fn name(self: &Self) -> String;
+}
+
+trait Counter {
+    fn bump(self: &mut Self) -> i64;
+}
+
+struct Square {
+    side: i64,
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+}
+
+struct Tally {
+    n: i64,
+}
+
+impl Shape for Square {
+    fn area(self: &Self) -> i64 {
+        return self.side * self.side;
+    }
+    fn name(self: &Self) -> String {
+        return "square";
+    }
+}
+
+impl Shape for Rect {
+    fn area(self: &Self) -> i64 {
+        return self.w * self.h;
+    }
+    fn name(self: &Self) -> String {
+        return "rect";
+    }
+}
+
+impl Counter for Tally {
+    fn bump(self: &mut Self) -> i64 {
+        self.n += 1;
+        return self.n;
+    }
+}
+
+fn describe(shape: &dyn Shape) {
+    print(shape.name());
+    print(shape.area());
+}
+
+fn main() -> i32 {
+    let square = Square { side: 3 };
+    let rect = Rect { w: 2, h: 5 };
+    describe(&square);
+    describe(&rect);
+    // Heterogeneous collection of trait objects.
+    let shapes: Vector<&dyn Shape> = [&square, &rect];
+    var total: i64 = 0;
+    for shape in shapes {
+        total += shape.area();
+    }
+    print(total);
+    // &mut dyn: &mut self methods mutate through the vtable.
+    var tally = Tally { n: 10 };
+    let counter: &mut dyn Counter = &mut tally;
+    print(counter.bump());
+    print(counter.bump());
+    print(tally.n);
+    return 0;
+}
+`,
+  },
+  {
+    id: "async-await",
+    file: "async_await.nx",
+    title: { en: "async fn & await", ar: "async fn و await" },
+    desc: {
+      en: "Calling an async fn spawns its task and returns a handle; await collects it.",
+      ar: "استدعاء async fn يشغّل مهمتها ويرجع مقبض؛ await يجمع النتيجة.",
+    },
+    code: `module main;
+
+// async fn: calling an async function spawns its task eagerly
+// and returns a Task<T> handle; await collects the result.
+// This is not a lazy future: work starts at the call, exactly
+// like spawn on a task fn. await also works inside another
+// async function. Same program as examples/async_await.nx.
+
+async fn double(x: i64) -> i64 {
+    sleep_ms(1);
+    return x * 2;
+}
+
+async fn quadruple(x: i64) -> i64 {
+    let handle = double(x);
+    let doubled = await handle;
+    return doubled * 2;
+}
+
+fn main() -> i32 {
+    // Direct call returns the handle; await it inline.
+    print(await double(21));
+    // Nested await inside an async fn.
+    print(await quadruple(10));
+    // spawn on an async fn is equivalent to calling it.
+    let handle = spawn double(5);
+    print(await handle);
+    return 0;
+}
+`,
+  },
+  {
+    id: "recursive-closure",
+    file: "recursive_closure.nx",
+    title: { en: "Recursive closures", ar: "الدوال المغلقة التكرارية" },
+    desc: {
+      en: "A closure that calls itself: annotate the fn type, then fib/factorial.",
+      ar: "دالة مغلقة تنادي نفسها: حدّد نوع fn وبعدين fib والمضروب.",
+    },
+    code: `module main;
+
+// Self-recursive closures: the binding's fn type must be written
+// out so the closure can name itself inside its own body, and
+// the binding must be immutable (let, not var).
+
+fn main() -> i32 {
+    let fib: fn(i64) -> i64 = |n| {
+        if n < 2 { return n; }
+        return fib(n - 1) + fib(n - 2);
+    };
+    print(fib(15));
+
+    let label: String = "fact";
+    let fact: fn(i64) -> i64 = |n| {
+        if n <= 1 { return 1; }
+        return n * fact(n - 1);
+    };
+    print(label);
+    print(fact(10));
+    return 0;
+}
+`,
+  },
+  {
     id: "web-app",
     file: "web_app.nx",
     codeOnly: true,
@@ -613,14 +775,14 @@ use std::web;
 fn main() -> i32 {
     var router = web::router();
     web::get(&mut router, &"/", |request| {
-        return web::html(&"<!DOCTYPE html><title>NEXA web app</title><h1>Hello from NEXA</h1><p>Try <a href=\"/api/hello\">/api/hello</a> or <a href=\"/users/42\">/users/42</a>.</p>");
+        return web::html(&"<!DOCTYPE html><title>NEXA web app</title><h1>Hello from NEXA</h1><p>Try <a href=\\"/api/hello\\">/api/hello</a> or <a href=\\"/users/42\\">/users/42</a>.</p>");
     });
     web::get(&mut router, &"/api/hello", |request| {
-        return web::json(&"{\"message\":\"hello from NEXA\"}");
+        return web::json(&"{\\"message\\":\\"hello from NEXA\\"}");
     });
     web::get(&mut router, &"/users/:id", |request| {
         let id = web::param(request, &"id");
-        let body = f"{{\"id\":{json::quote(&id)}}}";
+        let body = f"{{\\"id\\":{json::quote(&id)}}}";
         return web::json(&body);
     });
 

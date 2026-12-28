@@ -9,3 +9,19 @@ fn mathlib_works() {
     core::assert(add(1, 2) == 3, &"add");
     core::assert(mul(3, 4) == 12, &"mul");
 }
+
+// The nexac test harness provides assert_* helpers with no import
+// needed; failures report expected and actual values.
+#[test]
+fn harness_helpers_work() {
+    assert_eq_i64(add(20, 22), 42, &"add");
+    assert_eq_i64(mul(6, 7), 42, &"mul");
+    assert_true(add(1, 1) == 2, &"one plus one");
+    assert_eq_str(&"nexa", &"nexa", &"name");
+}
+
+#[test]
+#[should_panic(expected = "deliberate")]
+fn should_panic_works() {
+    core::panic(&"deliberate failure");
+}

@@ -26,6 +26,10 @@
 //! at `await`), `NX0703` task cancelled (observed at `await`),
 //! `NX0704` deadlock, `NX0705` channel closed / synchronization error.
 
+pub mod db;
+pub mod host;
+pub mod tls;
+
 use nexa_hir::Resource;
 
 /// A merged resource contract from one or more `resource` blocks.

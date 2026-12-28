@@ -26,7 +26,22 @@
 //! classification lands; scalar/pointer FFI is unaffected.
 //! Native tasks are OS threads; cancellation is cooperative (observed at
 //! yield/sleep/channel/await checkpoints); a task panic is reported at
-//! `await` as `NX0702` and exits 101. Deadlock is not detected natively
+//! `await` as `NX0702` and exits 101. Known limitation: the runtime
+//! checkpoint/panic path `longjmp`s out of the task, bypassing MIR
+//! drop statements in the abandoned frames, so owning locals/temps
+//! (String, Vector, Channel, task handles, closures, aggregates
+//! containing them) live across a checkpoint may leak when a native
+//! task is cancelled or panics. The VM drops task frames and does
+//! not leak (except reference cycles such as a recursive closure's
+//! environment). A proper native fix needs runtime cooperation: a
+//! thread-local cleanup stack that generated code registers owning
+//! locals on (and unregisters at frame exit), run by the checkpoint
+//! path before `longjmp`; drop glue is already idempotent (heap
+//! leaves are nulled), but spill slots, moved values and channel
+//! send slots need care. Trait objects (`&dyn Trait`) are fat
+//! pointers `{ data, vtable }` dispatched by indirect call through
+//! a private vtable constant; `async fn` bodies are task bodies
+//! (calling one spawns eagerly). Deadlock is not detected natively
 //! (threads block; a `timeout` contract bounds it). Timeout is enforced
 //! by a watchdog thread, memory by `setrlimit(RLIMIT_AS)` on Linux, and
 //! `cpu` cores are declared-not-pinned (see `nexa-runtime`).
@@ -87,7 +102,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Options for compiling one `.nx` file to a native executable.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CompileOptions {
     pub output: PathBuf,
     /// Extra libraries to link (`-l<name>`), beyond `#[link]` attributes.
@@ -100,7 +115,24 @@ pub struct CompileOptions {
     pub clang: Option<PathBuf>,
     /// Also write the generated LLVM IR here.
     pub keep_ir: Option<PathBuf>,
+    /// Clang optimization level (0-3). Default 2: native builds are
+    /// release builds unless the user asks for -O0 explicitly.
     pub opt_level: u8,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            output: PathBuf::new(),
+            libraries: Vec::new(),
+            library_dirs: Vec::new(),
+            include_dirs: Vec::new(),
+            extra_inputs: Vec::new(),
+            clang: None,
+            keep_ir: None,
+            opt_level: 2,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -237,6 +269,37 @@ const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
     declare i64 @nexa_udp_local_port(i64)\n\
     declare i32 @nexa_udp_set_timeout(i64, i64, ptr)\n\
     declare ptr @nexa_dns_lookup(ptr, ptr)\n\
+    declare i64 @nexa_tls_connect(ptr, i64, i64, ptr, ptr)\n\
+    declare i64 @nexa_tls_listen(i64, ptr, ptr, ptr)\n\
+    declare i64 @nexa_tcp_accept_timeout(i64, i64, ptr)\n\
+    declare i64 @nexa_tls_accept_timeout(i64, i64, ptr)\n\
+    declare i32 @nexa_ws_register(i64)\n\
+    declare i32 @nexa_ws_unregister(i64)\n\
+    declare i64 @nexa_ws_broadcast(ptr)\n\
+    declare i32 @nexa_ws_send_frame(i64, i64, ptr, ptr)\n\
+    declare i64 @nexa_shared_i64_new(i64)\n\
+    declare i64 @nexa_shared_i64_add(i64, i64)\n\
+    declare i64 @nexa_shared_i64_get(i64)\n\
+    declare ptr @nexa_fs_read_bytes(ptr, ptr)\n\
+    declare i32 @nexa_fs_write_bytes(ptr, ptr, ptr)\n\
+    declare i32 @nexa_fs_mkdir_all(ptr, ptr)\n\
+    declare i64 @nexa_db_open(ptr, ptr)\n\
+    declare i32 @nexa_db_close(i64)\n\
+    declare i64 @nexa_db_exec(i64, ptr, ptr, ptr)\n\
+    declare ptr @nexa_db_query(i64, ptr, ptr, ptr)\n\
+    declare ptr @nexa_env_get(ptr, ptr)\n\
+    declare void @nexa_env_set(ptr, ptr)\n\
+    declare void @nexa_env_remove(ptr)\n\
+    declare ptr @nexa_env_cwd(ptr)\n\
+    declare i32 @nexa_env_set_cwd(ptr, ptr)\n\
+    declare ptr @nexa_env_home(ptr)\n\
+    declare ptr @nexa_env_os()\n\
+    declare ptr @nexa_env_arch()\n\
+    declare ptr @nexa_process_run(ptr, ptr)\n\
+    declare i64 @nexa_process_spawn(ptr, ptr)\n\
+    declare ptr @nexa_process_wait(i64, ptr)\n\
+    declare i32 @nexa_process_kill(i64)\n\
+    declare void @nexa_process_exit(i64) noreturn\n\
     declare i32 @snprintf(ptr, i64, ptr, ...)\n";
 
 const RUNTIME_BUILTINS: [&str; 13] = [
@@ -419,9 +482,10 @@ fn rvalue_needs_runtime(rvalue: &Rvalue) -> bool {
                 || operand_needs_runtime(lhs)
                 || operand_needs_runtime(rhs)
         }
-        Rvalue::Use(operand) | Rvalue::Unary(_, operand) | Rvalue::Cast { operand, .. } => {
-            operand_needs_runtime(operand)
-        }
+        Rvalue::Use(operand)
+        | Rvalue::Unary(_, operand)
+        | Rvalue::Cast { operand, .. }
+        | Rvalue::DynCoerce { operand, .. } => operand_needs_runtime(operand),
         Rvalue::Aggregate(_, fields) => fields.iter().any(operand_needs_runtime),
         Rvalue::Borrow { place, .. } | Rvalue::Len(place) | Rvalue::Discriminant(place) => {
             place_has_index(place)
@@ -452,6 +516,9 @@ fn terminator_needs_runtime(terminator: &Terminator) -> bool {
                             }))
             );
             builtin || args.iter().any(operand_needs_runtime)
+        }
+        Terminator::CallVirtual { receiver, args, .. } => {
+            operand_needs_runtime(receiver) || args.iter().any(operand_needs_runtime)
         }
         Terminator::SwitchInt { discr, .. } => operand_needs_runtime(discr),
         Terminator::Panic { message, .. } => operand_needs_runtime(message),
@@ -636,12 +703,16 @@ fn library_link_args(library_dirs: &[PathBuf], libs: &[String], os: TargetOs) ->
 }
 
 /// Linker arguments for the C runtime itself. POSIX needs pthread and
-/// libm; Windows needs Winsock2 (threads/SRWLOCK/condition variables
-/// are in kernel32, math in the CRT — there is no `-lm`/`-pthread`).
+/// libm; ELF also needs `-ldl` for the runtime's dlopen-based TLS
+/// (system OpenSSL loaded on first use, so no libssl link
+/// dependency; macOS has dlopen in libSystem). Windows needs
+/// Winsock2 (threads/SRWLOCK/condition variables are in kernel32,
+/// math in the CRT — there is no `-lm`/`-pthread`).
 fn runtime_link_args(os: TargetOs) -> Vec<&'static str> {
     match os {
         TargetOs::Windows => vec!["-lws2_32"],
-        TargetOs::MacOs | TargetOs::Elf => vec!["-pthread", "-lm"],
+        TargetOs::MacOs => vec!["-pthread", "-lm"],
+        TargetOs::Elf => vec!["-pthread", "-lm", "-ldl"],
     }
 }
 
@@ -696,8 +767,11 @@ struct Emitter<'a> {
     /// (function name, type, `is_drop`). Drop glue frees owned heap
     /// leaves and nulls them; nullify glue only nulls them (used
     /// for moved-from places, so a later drop is a no-op).
-    glue: Vec<(String, Ty, bool)>,
+    glue: Vec<(String, Ty, bool, Option<usize>)>,
     glue_ids: HashMap<String, String>,
+    /// Trait-object vtable globals: (name, method symbols).
+    vtables: Vec<(String, Vec<String>)>,
+    vtable_ids: HashMap<String, String>,
     /// Structural-equality glue functions to emit, in registration
     /// order: (function name, aggregate type). See `aggregate_eq`.
     eq_glue: Vec<(String, Ty)>,
@@ -725,6 +799,8 @@ impl<'a> Emitter<'a> {
             diverged: false,
             glue: Vec::new(),
             glue_ids: HashMap::new(),
+            vtables: Vec::new(),
+            vtable_ids: HashMap::new(),
             eq_glue: Vec::new(),
             eq_ids: HashMap::new(),
             wrappers: Vec::new(),
@@ -740,10 +816,21 @@ impl<'a> Emitter<'a> {
     /// `ty`, registering it for emission. `None` when the type owns
     /// nothing.
     fn glue_name(&mut self, ty: &Ty, drop: bool) -> Option<String> {
+        self.glue_name_skip(ty, drop, None)
+    }
+
+    /// Like `glue_name`, but tuple field `skip` is not dropped.
+    /// Recursive closures use this for their environment: the
+    /// self-capture slot holds the closure itself, so dropping it
+    /// would drop the same environment again (double free).
+    fn glue_name_skip(&mut self, ty: &Ty, drop: bool, skip: Option<usize>) -> Option<String> {
         if !self.needs_drop(ty) {
             return None;
         }
-        let key = format!("{}:{ty:?}", if drop { "drop" } else { "nullify" });
+        let key = format!(
+            "{}:{ty:?}:skip{skip:?}",
+            if drop { "drop" } else { "nullify" }
+        );
         if let Some(name) = self.glue_ids.get(&key) {
             return Some(name.clone());
         }
@@ -753,8 +840,39 @@ impl<'a> Emitter<'a> {
             self.glue.len()
         );
         self.glue_ids.insert(key, name.clone());
-        self.glue.push((name.clone(), ty.clone(), drop));
+        self.glue.push((name.clone(), ty.clone(), drop, skip));
         Some(name)
+    }
+
+    /// Name of the vtable global for `methods`, registering it.
+    fn vtable_name(&mut self, methods: &[String]) -> String {
+        let key = methods.join("\n");
+        if let Some(name) = self.vtable_ids.get(&key) {
+            return name.clone();
+        }
+        let name = format!("nexa_vtable_{}", self.vtables.len());
+        self.vtable_ids.insert(key, name.clone());
+        let symbols = methods.iter().map(|m| self.fn_symbol(m)).collect();
+        self.vtables.push((name.clone(), symbols));
+        name
+    }
+
+    fn emit_vtables(&mut self) {
+        for (name, symbols) in self.vtables.clone() {
+            let entries: Vec<String> = symbols
+                .iter()
+                .map(|symbol| format!("ptr @{symbol}"))
+                .collect();
+            let _ = writeln!(
+                self.out,
+                "@{name} = private unnamed_addr constant [{} x ptr] [{}]",
+                symbols.len(),
+                entries.join(", ")
+            );
+        }
+        if !self.vtables.is_empty() {
+            self.out.push('\n');
+        }
     }
 
     /// Emit a call dropping (or nullifying) the value at `addr`.
@@ -871,6 +989,7 @@ impl<'a> Emitter<'a> {
         for body in &self.mir.functions {
             self.emit_function(body);
         }
+        self.emit_vtables();
         if self.runtime {
             for body in &self.mir.functions {
                 if body.is_task {
@@ -890,13 +1009,13 @@ impl<'a> Emitter<'a> {
     fn emit_glue(&mut self) {
         let mut index = 0;
         while index < self.glue.len() {
-            let (name, ty, drop) = self.glue[index].clone();
+            let (name, ty, drop, skip) = self.glue[index].clone();
             index += 1;
             self.tmp = 0;
             self.lines = Vec::new();
             self.body = None;
             self.line("entry:".to_owned());
-            self.emit_drop_at("%p", &ty, drop);
+            self.emit_drop_at_skip("%p", &ty, drop, skip);
             self.line("  ret void".to_owned());
             let _ = writeln!(self.out, "define void @{name}(ptr %p) {{");
             for line in std::mem::take(&mut self.lines) {
@@ -911,7 +1030,7 @@ impl<'a> Emitter<'a> {
     /// `addr`, recursing into aggregates. Heap leaves are nulled
     /// after freeing, which makes every drop idempotent.
     #[allow(clippy::too_many_lines)]
-    fn emit_drop_at(&mut self, addr: &str, ty: &Ty, drop: bool) {
+    fn emit_drop_at_skip(&mut self, addr: &str, ty: &Ty, drop: bool, skip: Option<usize>) {
         match ty {
             Ty::Str => {
                 if drop {
@@ -1005,7 +1124,7 @@ impl<'a> Emitter<'a> {
             Ty::Tuple(items) => {
                 let agg_ty = self.llvm_ty(ty);
                 for (index, item) in items.iter().enumerate() {
-                    if self.needs_drop(item) {
+                    if Some(index) != skip && self.needs_drop(item) {
                         let field = self.fresh();
                         self.line(format!(
                             "  {field} = getelementptr inbounds {agg_ty}, ptr {addr}, i64 0, i32 {index}"
@@ -1418,6 +1537,12 @@ impl<'a> Emitter<'a> {
         ty: &Ty,
         visiting: &mut std::collections::HashSet<String>,
     ) -> Option<(usize, usize)> {
+        // Trait-object fat pointer { data, vtable }.
+        if matches!(ty, Ty::Dyn(_))
+            || matches!(ty, Ty::Reference { inner, .. } if matches!(&**inner, Ty::Dyn(_)))
+        {
+            return Some((16, 8));
+        }
         let (size, align) = match ty {
             Ty::Unit => (0, 1),
             Ty::Bool => (1, 1),
@@ -1746,6 +1871,12 @@ impl<'a> Emitter<'a> {
     }
 
     fn llvm_ty(&mut self, ty: &Ty) -> String {
+        // Trait-object fat pointer { data, vtable }.
+        if matches!(ty, Ty::Dyn(_))
+            || matches!(ty, Ty::Reference { inner, .. } if matches!(&**inner, Ty::Dyn(_)))
+        {
+            return "{ ptr, ptr }".to_owned();
+        }
         match ty {
             Ty::Unit => "void".to_owned(),
             Ty::Bool => "i8".to_owned(),
@@ -1759,7 +1890,8 @@ impl<'a> Emitter<'a> {
             | Ty::FnPointer { extern_c: true, .. }
             | Ty::Fn { .. }
             | Ty::TaskHandle(_) => "ptr".to_owned(),
-            Ty::FnPointer {
+            Ty::Dyn(_)
+            | Ty::FnPointer {
                 extern_c: false, ..
             } => "{ ptr, ptr }".to_owned(),
             Ty::Named { name, args } => {
@@ -2378,7 +2510,11 @@ impl<'a> Emitter<'a> {
                 }
                 current
             }
-            Rvalue::Closure { function, captures } => {
+            Rvalue::Closure {
+                function,
+                captures,
+                recursive_capture,
+            } => {
                 let capture_tys: Vec<Ty> = captures
                     .iter()
                     .map(|capture| capture.ty().clone())
@@ -2400,7 +2536,7 @@ impl<'a> Emitter<'a> {
                         16 + tuple_size + slack
                     ));
                     let glue = self
-                        .glue_name(&tuple_ty, true)
+                        .glue_name_skip(&tuple_ty, true, *recursive_capture)
                         .map_or_else(|| "null".to_owned(), |g| format!("@{g}"));
                     self.line(format!("  store ptr {glue}, ptr {env}"));
                     let reserved = self.byte_offset(&env, 8);
@@ -2410,6 +2546,9 @@ impl<'a> Emitter<'a> {
                     for (index, (capture_ty, value)) in
                         capture_tys.iter().zip(values.iter()).enumerate()
                     {
+                        if Some(index) == *recursive_capture {
+                            continue; // patched with the closure below
+                        }
                         let field = self.fresh();
                         self.line(format!(
                             "  {field} = getelementptr inbounds {agg_ty}, ptr {data}, i64 0, i32 {index}"
@@ -2430,7 +2569,42 @@ impl<'a> Emitter<'a> {
                 self.line(format!(
                     "  {closure} = insertvalue {{ ptr, ptr }} {partial}, ptr {env}, 1"
                 ));
+                if let Some(index) = recursive_capture {
+                    // Patch the self-capture slot with the closure
+                    // value itself; env drop glue skips this slot.
+                    let tuple_ty = Ty::Tuple(capture_tys.clone());
+                    let agg_ty = self.llvm_ty(&tuple_ty);
+                    let field = self.fresh();
+                    self.line(format!(
+                        "  {field} = getelementptr inbounds {agg_ty}, ptr {env}, i64 0, i32 {index}"
+                    ));
+                    self.line(format!(
+                        "  store {{ ptr, ptr }} {closure}, ptr {field}, align 1"
+                    ));
+                }
                 closure
+            }
+            Rvalue::DynCoerce {
+                operand,
+                concrete_ty,
+                methods,
+                ..
+            } => {
+                let value = self.operand(operand);
+                if matches!(concrete_ty, Ty::Dyn(_)) {
+                    value // &mut dyn -> &dyn reborrow: fat copy
+                } else {
+                    let vtable = self.vtable_name(methods);
+                    let partial = self.fresh();
+                    self.line(format!(
+                        "  {partial} = insertvalue {{ ptr, ptr }} undef, ptr {value}, 0"
+                    ));
+                    let fat = self.fresh();
+                    self.line(format!(
+                        "  {fat} = insertvalue {{ ptr, ptr }} {partial}, ptr @{vtable}, 1"
+                    ));
+                    fat
+                }
             }
             Rvalue::Cast { operand, to } => self.cast(operand, to, span),
             Rvalue::Len(place) => match &place.ty {
@@ -3041,7 +3215,7 @@ impl<'a> Emitter<'a> {
                         ok
                     }
                 },
-                Ty::Unknown => false,
+                Ty::Unknown | Ty::Dyn(_) => false,
             }
         }
         inner(self, ty, &mut std::collections::HashSet::new())
@@ -3634,6 +3808,55 @@ impl<'a> Emitter<'a> {
                     self.line("  call void @exit(i32 101)".to_owned());
                 }
                 self.line("  unreachable".to_owned());
+            }
+            Terminator::CallVirtual {
+                receiver,
+                slot,
+                params,
+                ret,
+                args,
+                destination,
+                target,
+                ..
+            } => {
+                // Receiver operand is the fat pointer { data, vtable }.
+                // It may sit behind a reference (struct field borrow):
+                // operand() then loads the fat value through it.
+                let fat = self.operand(receiver);
+                let data = self.fresh();
+                self.line(format!("  {data} = extractvalue {{ ptr, ptr }} {fat}, 0"));
+                let vtable = self.fresh();
+                self.line(format!("  {vtable} = extractvalue {{ ptr, ptr }} {fat}, 1"));
+                let slot_addr = self.fresh();
+                self.line(format!(
+                    "  {slot_addr} = getelementptr inbounds ptr, ptr {vtable}, i64 {slot}"
+                ));
+                let code = self.fresh();
+                self.line(format!("  {code} = load ptr, ptr {slot_addr}"));
+                let mut arg_text = vec![format!("ptr {data}")];
+                for (arg, param) in args
+                    .iter()
+                    .zip(params.iter().map(Some).chain(std::iter::repeat(None)))
+                {
+                    let param_ty = param.cloned().unwrap_or_else(|| arg.ty().clone());
+                    let value = self.operand_as(arg, Some(&param_ty));
+                    if param_ty != Ty::Unit {
+                        let llvm = self.llvm_ty(&param_ty);
+                        arg_text.push(format!("{llvm} {value}"));
+                    }
+                }
+                if *ret == Ty::Unit {
+                    self.line(format!("  call void {code}({})", arg_text.join(", ")));
+                } else {
+                    let ret_llvm = self.llvm_ty(ret);
+                    let result = self.fresh();
+                    self.line(format!(
+                        "  {result} = call {ret_llvm} {code}({})",
+                        arg_text.join(", ")
+                    ));
+                    self.store_place(destination, &result);
+                }
+                self.line(format!("  br label %bb{}", target.0));
             }
             Terminator::Spawn {
                 function,
@@ -4515,11 +4738,19 @@ impl<'a> Emitter<'a> {
                 self.line(format!("  {out} = call i32 @nexa_fs_exists(ptr {path})"));
                 self.store_bool_i32(destination, &out);
             }
-            "__nexa_tcp_close" | "__nexa_udp_close" => {
-                let runtime = if name == "__nexa_udp_close" {
-                    "nexa_udp_close"
-                } else {
-                    "nexa_tcp_close"
+            "__nexa_tcp_close"
+            | "__nexa_udp_close"
+            | "__nexa_ws_register"
+            | "__nexa_ws_unregister"
+            | "__nexa_db_close"
+            | "__nexa_process_kill" => {
+                let runtime = match name {
+                    "__nexa_udp_close" => "nexa_udp_close",
+                    "__nexa_ws_register" => "nexa_ws_register",
+                    "__nexa_ws_unregister" => "nexa_ws_unregister",
+                    "__nexa_db_close" => "nexa_db_close",
+                    "__nexa_process_kill" => "nexa_process_kill",
+                    _ => "nexa_tcp_close",
                 };
                 let handle = i64_arg(self, 0);
                 let out = self.fresh();
@@ -4561,6 +4792,32 @@ impl<'a> Emitter<'a> {
                 };
                 let out = self.fresh();
                 self.line(format!("  {out} = call i64 @{runtime}()"));
+                self.store_place(destination, &out);
+            }
+            "__nexa_shared_i64_new" | "__nexa_shared_i64_get" => {
+                let runtime = if name == "__nexa_shared_i64_new" {
+                    "nexa_shared_i64_new"
+                } else {
+                    "nexa_shared_i64_get"
+                };
+                let value = i64_arg(self, 0);
+                let out = self.fresh();
+                self.line(format!("  {out} = call i64 @{runtime}(i64 {value})"));
+                self.store_place(destination, &out);
+            }
+            "__nexa_shared_i64_add" => {
+                let handle = i64_arg(self, 0);
+                let delta = i64_arg(self, 1);
+                let out = self.fresh();
+                self.line(format!(
+                    "  {out} = call i64 @nexa_shared_i64_add(i64 {handle}, i64 {delta})"
+                ));
+                self.store_place(destination, &out);
+            }
+            "__nexa_ws_broadcast" => {
+                let text = ptr_arg(self, 0);
+                let out = self.fresh();
+                self.line(format!("  {out} = call i64 @nexa_ws_broadcast(ptr {text})"));
                 self.store_place(destination, &out);
             }
             "__nexa_tcp_local_port" | "__nexa_udp_local_port" => {
@@ -4762,6 +5019,93 @@ impl<'a> Emitter<'a> {
                 self.line(format!("  {cmp} = icmp ne ptr {result}, null"));
                 self.build_result(destination, &cmp, &Ty::Str, &result, &error, 0);
             }
+            // Result<ptr, String> shapes appended for v1.0.0 stdlib
+            // completion (byte/string vectors and strings share the
+            // null-on-error pointer convention).
+            "__nexa_fs_read_bytes" | "__nexa_env_get" | "__nexa_process_run" => {
+                let runtime = match name {
+                    "__nexa_fs_read_bytes" => "nexa_fs_read_bytes",
+                    "__nexa_env_get" => "nexa_env_get",
+                    _ => "nexa_process_run",
+                };
+                let first = ptr_arg(self, 0);
+                let slot = self.error_slot();
+                let result = self.fresh();
+                self.line(format!(
+                    "  {result} = call ptr @{runtime}(ptr {first}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne ptr {result}, null"));
+                self.build_result(destination, &cmp, &Ty::Str, &result, &error, 0);
+            }
+            "__nexa_env_cwd" | "__nexa_env_home" => {
+                let runtime = if name == "__nexa_env_home" {
+                    "nexa_env_home"
+                } else {
+                    "nexa_env_cwd"
+                };
+                let slot = self.error_slot();
+                let result = self.fresh();
+                self.line(format!("  {result} = call ptr @{runtime}(ptr {slot})"));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne ptr {result}, null"));
+                self.build_result(destination, &cmp, &Ty::Str, &result, &error, 0);
+            }
+            "__nexa_db_query" => {
+                let handle = i64_arg(self, 0);
+                let sql = ptr_arg(self, 1);
+                let params = ptr_arg(self, 2);
+                let slot = self.error_slot();
+                let result = self.fresh();
+                self.line(format!(
+                    "  {result} = call ptr @nexa_db_query(i64 {handle}, ptr {sql}, ptr {params}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne ptr {result}, null"));
+                self.build_result(destination, &cmp, &Ty::Str, &result, &error, 0);
+            }
+            "__nexa_process_wait" => {
+                let handle = i64_arg(self, 0);
+                let slot = self.error_slot();
+                let result = self.fresh();
+                self.line(format!(
+                    "  {result} = call ptr @nexa_process_wait(i64 {handle}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne ptr {result}, null"));
+                self.build_result(destination, &cmp, &Ty::Str, &result, &error, 0);
+            }
+            "__nexa_env_os" | "__nexa_env_arch" => {
+                let runtime = if name == "__nexa_env_arch" {
+                    "nexa_env_arch"
+                } else {
+                    "nexa_env_os"
+                };
+                let out = self.fresh();
+                self.line(format!("  {out} = call ptr @{runtime}()"));
+                self.store_place(destination, &out);
+            }
+            "__nexa_env_set" => {
+                let name_arg = ptr_arg(self, 0);
+                let value = ptr_arg(self, 1);
+                self.line(format!(
+                    "  call void @nexa_env_set(ptr {name_arg}, ptr {value})"
+                ));
+            }
+            "__nexa_env_remove" => {
+                let name_arg = ptr_arg(self, 0);
+                self.line(format!("  call void @nexa_env_remove(ptr {name_arg})"));
+            }
+            "__nexa_process_exit" => {
+                let code = i64_arg(self, 0);
+                self.line(format!("  call void @nexa_process_exit(i64 {code})"));
+                self.line("  unreachable".to_owned());
+                self.diverged = true;
+            }
             // Result<Unit, String>
             "__nexa_fs_write_file" => {
                 let path = ptr_arg(self, 0);
@@ -4770,6 +5114,36 @@ impl<'a> Emitter<'a> {
                 let ok = self.fresh();
                 self.line(format!(
                     "  {ok} = call i32 @nexa_fs_write_file(ptr {path}, ptr {content}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne i32 {ok}, 0"));
+                self.build_result(destination, &cmp, &Ty::Unit, "0", &error, 1);
+            }
+            "__nexa_fs_write_bytes" => {
+                let path = ptr_arg(self, 0);
+                let bytes = ptr_arg(self, 1);
+                let slot = self.error_slot();
+                let ok = self.fresh();
+                self.line(format!(
+                    "  {ok} = call i32 @nexa_fs_write_bytes(ptr {path}, ptr {bytes}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne i32 {ok}, 0"));
+                self.build_result(destination, &cmp, &Ty::Unit, "0", &error, 1);
+            }
+            "__nexa_fs_mkdir_all" | "__nexa_env_set_cwd" => {
+                let runtime = if name == "__nexa_env_set_cwd" {
+                    "nexa_env_set_cwd"
+                } else {
+                    "nexa_fs_mkdir_all"
+                };
+                let path = ptr_arg(self, 0);
+                let slot = self.error_slot();
+                let ok = self.fresh();
+                self.line(format!(
+                    "  {ok} = call i32 @{runtime}(ptr {path}, ptr {slot})"
                 ));
                 let error = self.load_error(&slot);
                 let cmp = self.fresh();
@@ -4829,6 +5203,20 @@ impl<'a> Emitter<'a> {
                 let ok = self.fresh();
                 self.line(format!(
                     "  {ok} = call i32 @nexa_udp_send_to(i64 {handle}, ptr {host}, i64 {port}, ptr {bytes}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp ne i32 {ok}, 0"));
+                self.build_result(destination, &cmp, &Ty::Unit, "0", &error, 1);
+            }
+            "__nexa_ws_send_frame" => {
+                let handle = i64_arg(self, 0);
+                let opcode = i64_arg(self, 1);
+                let payload = ptr_arg(self, 2);
+                let slot = self.error_slot();
+                let ok = self.fresh();
+                self.line(format!(
+                    "  {ok} = call i32 @nexa_ws_send_frame(i64 {handle}, i64 {opcode}, ptr {payload}, ptr {slot})"
                 ));
                 let error = self.load_error(&slot);
                 let cmp = self.fresh();
@@ -4895,6 +5283,119 @@ impl<'a> Emitter<'a> {
                     &cmp,
                     &Ty::Int(nexa_semantic::IntTy::I64),
                     &handle,
+                    &error,
+                    0,
+                );
+            }
+            "__nexa_tls_connect" => {
+                let host = ptr_arg(self, 0);
+                let port = i64_arg(self, 1);
+                let mode = i64_arg(self, 2);
+                let ca_pem = ptr_arg(self, 3);
+                let slot = self.error_slot();
+                let handle = self.fresh();
+                self.line(format!(
+                    "  {handle} = call i64 @nexa_tls_connect(ptr {host}, i64 {port}, i64 {mode}, ptr {ca_pem}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp sge i64 {handle}, 0"));
+                self.build_result(
+                    destination,
+                    &cmp,
+                    &Ty::Int(nexa_semantic::IntTy::I64),
+                    &handle,
+                    &error,
+                    0,
+                );
+            }
+            "__nexa_tls_listen" => {
+                let port = i64_arg(self, 0);
+                let cert_pem = ptr_arg(self, 1);
+                let key_pem = ptr_arg(self, 2);
+                let slot = self.error_slot();
+                let handle = self.fresh();
+                self.line(format!(
+                    "  {handle} = call i64 @nexa_tls_listen(i64 {port}, ptr {cert_pem}, ptr {key_pem}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp sge i64 {handle}, 0"));
+                self.build_result(
+                    destination,
+                    &cmp,
+                    &Ty::Int(nexa_semantic::IntTy::I64),
+                    &handle,
+                    &error,
+                    0,
+                );
+            }
+            "__nexa_tcp_accept_timeout" | "__nexa_tls_accept_timeout" => {
+                let runtime = if name == "__nexa_tls_accept_timeout" {
+                    "nexa_tls_accept_timeout"
+                } else {
+                    "nexa_tcp_accept_timeout"
+                };
+                let listener = i64_arg(self, 0);
+                let millis = i64_arg(self, 1);
+                let slot = self.error_slot();
+                let handle = self.fresh();
+                self.line(format!(
+                    "  {handle} = call i64 @{runtime}(i64 {listener}, i64 {millis}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp sge i64 {handle}, 0"));
+                self.build_result(
+                    destination,
+                    &cmp,
+                    &Ty::Int(nexa_semantic::IntTy::I64),
+                    &handle,
+                    &error,
+                    0,
+                );
+            }
+            "__nexa_db_open" | "__nexa_process_spawn" => {
+                let runtime = if name == "__nexa_process_spawn" {
+                    "nexa_process_spawn"
+                } else {
+                    "nexa_db_open"
+                };
+                let first = ptr_arg(self, 0);
+                let slot = self.error_slot();
+                let handle = self.fresh();
+                self.line(format!(
+                    "  {handle} = call i64 @{runtime}(ptr {first}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp sge i64 {handle}, 0"));
+                self.build_result(
+                    destination,
+                    &cmp,
+                    &Ty::Int(nexa_semantic::IntTy::I64),
+                    &handle,
+                    &error,
+                    0,
+                );
+            }
+            "__nexa_db_exec" => {
+                let handle = i64_arg(self, 0);
+                let sql = ptr_arg(self, 1);
+                let params = ptr_arg(self, 2);
+                let slot = self.error_slot();
+                let changed = self.fresh();
+                self.line(format!(
+                    "  {changed} = call i64 @nexa_db_exec(i64 {handle}, ptr {sql}, ptr {params}, ptr {slot})"
+                ));
+                let error = self.load_error(&slot);
+                let cmp = self.fresh();
+                self.line(format!("  {cmp} = icmp sge i64 {changed}, 0"));
+                self.build_result(
+                    destination,
+                    &cmp,
+                    &Ty::Int(nexa_semantic::IntTy::I64),
+                    &changed,
                     &error,
                     0,
                 );
@@ -5199,7 +5700,10 @@ fn collect_strings_operand(operand: &Operand, out: &mut Vec<String>) {
 
 fn collect_strings_rvalue(rvalue: &Rvalue, out: &mut Vec<String>) {
     match rvalue {
-        Rvalue::Use(operand) | Rvalue::Unary(_, operand) | Rvalue::Cast { operand, .. } => {
+        Rvalue::Use(operand)
+        | Rvalue::Unary(_, operand)
+        | Rvalue::Cast { operand, .. }
+        | Rvalue::DynCoerce { operand, .. } => {
             collect_strings_operand(operand, out);
         }
         Rvalue::Binary(_, lhs, rhs) => {
@@ -5224,6 +5728,12 @@ fn collect_strings_rvalue(rvalue: &Rvalue, out: &mut Vec<String>) {
 fn collect_strings_terminator(terminator: &Terminator, out: &mut Vec<String>) {
     match terminator {
         Terminator::Call { args, .. } | Terminator::Spawn { args, .. } => {
+            for arg in args {
+                collect_strings_operand(arg, out);
+            }
+        }
+        Terminator::CallVirtual { receiver, args, .. } => {
+            collect_strings_operand(receiver, out);
             for arg in args {
                 collect_strings_operand(arg, out);
             }
@@ -5271,7 +5781,10 @@ mod link_args_tests {
     #[test]
     fn runtime_link_args_per_os() {
         assert_eq!(runtime_link_args(TargetOs::Windows), vec!["-lws2_32"]);
-        assert_eq!(runtime_link_args(TargetOs::Elf), vec!["-pthread", "-lm"]);
+        assert_eq!(
+            runtime_link_args(TargetOs::Elf),
+            vec!["-pthread", "-lm", "-ldl"]
+        );
         assert_eq!(runtime_link_args(TargetOs::MacOs), vec!["-pthread", "-lm"]);
     }
 

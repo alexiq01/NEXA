@@ -180,6 +180,9 @@ pub enum Ty {
         params: Vec<Ty>,
         ret: Box<Ty>,
     },
+    /// Trait-object pointee `dyn Trait`; only valid under a reference,
+    /// where the value is a fat pointer `{ data, vtable }`.
+    Dyn(String),
 }
 
 impl Ty {
@@ -208,6 +211,25 @@ impl Ty {
         }
     }
 
+    /// True if this type mentions a trait object anywhere.
+    #[must_use]
+    pub fn contains_dyn(&self) -> bool {
+        match self {
+            Self::Dyn(_) => true,
+            Self::Named { args, .. } => args.iter().any(Self::contains_dyn),
+            Self::Reference { inner, .. }
+            | Self::Pointer { inner, .. }
+            | Self::Array { element: inner, .. }
+            | Self::Range { element: inner, .. }
+            | Self::TaskHandle(inner) => inner.contains_dyn(),
+            Self::Tuple(items) => items.iter().any(Self::contains_dyn),
+            Self::Fn { params, ret, .. } | Self::FnPointer { params, ret, .. } => {
+                params.iter().any(Self::contains_dyn) || ret.contains_dyn()
+            }
+            _ => false,
+        }
+    }
+
     #[must_use]
     pub const fn is_integer(&self) -> bool {
         matches!(self, Self::Int(_))
@@ -227,7 +249,8 @@ impl Ty {
     #[must_use]
     pub fn is_equatable(&self) -> bool {
         match self {
-            Self::Range { .. } | Self::TaskHandle(_) => false,
+            Self::Range { .. } | Self::TaskHandle(_) | Self::Dyn(_) => false,
+            Self::Reference { inner, .. } if matches!(&**inner, Self::Dyn(_)) => false,
             // Closures capture an environment; they have no equality.
             // Only thin `extern "C"` function pointers compare.
             Self::FnPointer { extern_c, .. } => *extern_c,
@@ -422,6 +445,7 @@ impl fmt::Display for Ty {
                     write!(f, "*const {inner}")
                 }
             }
+            Self::Dyn(name) => write!(f, "dyn {name}"),
             Self::FnPointer {
                 extern_c,
                 params,

@@ -1,0 +1,24 @@
+module main;
+
+// v1.0: 2,000 `async fn` tasks spawned into a TaskGroup first and
+// joined afterwards, so they are live concurrently (native: 2,000
+// OS threads; VM: cooperative scheduler). Same work and printed
+// total as async_spawn.nx.
+use std::collections;
+use std::concurrency;
+
+async fn work(x: i64) -> i64 {
+    return x * 2 + 1;
+}
+
+fn main() -> i32 {
+    var group: concurrency::TaskGroup<i64> = concurrency::group_new();
+    var i: i64 = 0;
+    while i < 2000 {
+        concurrency::group_add(&mut group, work(i));
+        i += 1;
+    }
+    let results = concurrency::group_join(group);
+    print(collections::sum_i64(&results));
+    return 0;
+}

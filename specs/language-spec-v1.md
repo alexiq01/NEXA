@@ -1,8 +1,10 @@
-# NEXA Language Specification v1 (Draft)
+# NEXA Language Specification v1
 
-Status: **Draft** — this document describes the language NEXA is being built
-toward. Sections are marked with the milestone that implements them. Nothing
-here is claimed as working until the corresponding milestone lands with tests.
+Status: **Stable for NEXA 1.0.0** (2026-12-28), by Yassin
+T. Ibrahim, inventor of NEXA. This document describes the
+language as implemented and tested on both targets; sections
+note the release that introduced each feature. The 1.x
+compatibility promise is in `docs/stability.md`.
 
 NEXA (Next-generation Execution Architecture) is a statically, strongly typed
 systems programming language with a hybrid execution model: the same program
@@ -178,9 +180,18 @@ apply(|x| x * 2, 21);               // parameter type inferred
   borrow it or copy from it instead. Nested closures may capture
   `Copy` values through an enclosing closure.
 - `return` inside a closure returns from the closure. `break` and
-  `continue` cannot cross a closure boundary. A closure is not
-  self-recursive: its own binding is not in scope inside its body;
-  use a named `fn` for recursion.
+  `continue` cannot cross a closure boundary.
+- A closure may be **self-recursive** (v1.0) when its type is known
+  before the body is checked: either the binding is annotated,
+  `let fib: fn(i64) -> i64 = |n| { ... fib(n - 1) ... };`, or the
+  closure itself is fully annotated, `let fib = |n: i64| -> i64
+  { ... };`. The binding must be `let`, not `var` (`NX0228`):
+  reassignment would leave the environment's self-reference stale.
+  The closure captures itself by value through its environment.
+  On the VM that environment is a reference cycle and is not
+  reclaimed when the closure goes out of scope; natively the
+  environment drop glue skips the self slot, so other captures are
+  freed exactly once and there is no double free.
 - A closure is not an `extern "C"` function pointer and cannot be
   used where one is expected (`NX0228`), cannot be compared with
   `==`/`!=` (`NX0228`), cannot be cast to or from a raw pointer or
@@ -270,16 +281,51 @@ impls such as `impl<T> Describe for Box<T>`, and `Option`/`Result`/
 before; method names must be unique per type across inherent and
 trait impls, because there is no qualified-call disambiguation yet.
 
-Dispatch is **static**: a trait bound `T: Area` lets the generic
-body call `x.area()`, and monomorphization rewrites the call to the
-concrete impl at each instantiation, on both targets. There are no
-trait objects: `dyn Trait` is diagnosed (`NX0104`) with a pointer
-to generic bounds. Also not supported yet, each with a diagnostic:
-generic traits, default method bodies, associated types/constants,
-supertraits, and receiver-less trait methods. Calling a trait
-method on a type without an impl, or on a generic parameter
-without the bound, is `NX0212`; instantiating a bounded generic
-with a type that lacks the impl is `NX0229`.
+Dispatch through a trait bound `T: Area` is **static**: the generic
+body calls `x.area()`, and monomorphization rewrites the call to the
+concrete impl at each instantiation, on both targets.
+
+**Borrowed trait objects (v1.0).** `&dyn Trait` and `&mut dyn Trait`
+are fat pointers `{ data, vtable }`; method calls dispatch at
+runtime through the vtable, so heterogeneous values share one type:
+
+```nexa
+fn describe(shape: &dyn Shape) { print(shape.area()); }
+let shapes: Vector<&dyn Shape> = [&square, &rect];
+```
+
+- Only the borrowed forms exist. Bare `dyn Trait` is not a value
+  type (`NX0104`): there is no owning box type yet, so owned trait
+  objects (`Box<dyn Trait>`) are future work.
+- A trait is **object-safe** when every method takes `self: &Self`
+  or `self: &mut Self` and `Self` appears nowhere else in its
+  signatures. Using a non-object-safe trait as `dyn` is `NX0231`.
+  An empty trait is vacuously object-safe.
+- **Coercion** happens where the expected type is known: annotated
+  bindings, function arguments, returns, assignments, struct fields,
+  array/vector elements, `Some(...)`, channel sends and explicit
+  casts (`&x as &dyn Trait`). The source must already be a
+  reference (`&concrete` / `&mut concrete`, or an existing reference
+  value); a bare value is not auto-borrowed. `&mut dyn Trait`
+  reborrows to `&dyn Trait`; the reverse, and `&concrete` to
+  `&mut dyn Trait`, are `NX0231`. A concrete type without the impl
+  is `NX0229`. A bounded generic parameter coerces too
+  (`fn show<T: Area>(x: &T) { let d: &dyn Area = x; }`), as does a
+  generic impl (`impl<T> Area for Box<T>` from `&Box<i64>`).
+- `&mut self` trait methods require a `&mut dyn Trait` receiver;
+  calling one through `&dyn Trait` is `NX0231`. Field access and
+  dereferencing a trait object as a value are `NX0231`; equality on
+  trait objects is rejected (compare a method result instead).
+  `&dyn Trait` is `Copy`; `&mut dyn Trait` moves like `&mut T`.
+  Trait objects are not C-compatible and cannot appear in `extern`
+  signatures.
+
+Also not supported yet, each with a diagnostic: generic traits,
+default method bodies, associated types/constants, supertraits, and
+receiver-less trait methods. Calling a trait method on a type
+without an impl, or on a generic parameter without the bound, is
+`NX0212`; instantiating a bounded generic with a type that lacks
+the impl is `NX0229`.
 
 ## 6. Data types
 
@@ -415,9 +461,20 @@ bounds them).
 
 ### Structured concurrency: timeouts, groups, select (v0.5)
 
-There is no `async fn` (writing one is `NX0105`, pointing here):
-`task fn` + `spawn` is the asynchronous unit, and the following
-primitives compose it without orphaning tasks. All timeouts are
+**`async fn` (v1.0)** is sugar over the same task machinery:
+`async fn f(args) -> T { ... }` declares a task body, and calling
+`f(args)` spawns it **eagerly** and returns a `Task<T>` handle, so
+`await f(args)` and `let h = f(args); await h;` work, as does
+`spawn f(args)` (equivalent to the direct call). `await` inside an
+`async fn` awaits other task/async handles. This is deliberately
+not a lazy Rust-style future: there is no poll protocol and no
+state-machine transform; work starts at the call, exactly like
+`spawn`, and cancellation/timeout/panic semantics are the task
+semantics above. `async fn` is for free functions only (impl
+methods and `main` are rejected), an async function cannot be used
+as a value (`NX0217`; call it and await the handle), and
+`async task fn` / `task async fn` are `NX0105` — pick one spelling.
+The following primitives compose tasks without orphaning them. All timeouts are
 integer milliseconds; negative values behave as zero. On the VM
 they run on the virtual clock (a deadline advances time exactly
 like a sleeper, so timeouts are deterministic and never deadlock);
@@ -449,11 +506,24 @@ natively they use real time.
   approximate. A closed, empty channel never becomes ready.
 
 `Task<T>` is a writable type (e.g. `Vector<Task<i64>>`), matching
-the type `spawn` produces. Known limit: cancelling a native task
-longjmps past its destructors, so owned values held in its locals
-or arguments at cancellation time may leak; the VM has no such
-leak. This predates the timeout primitives and applies to
-`cancel()` as well.
+the type `spawn` produces. Known limit (precise): native
+cancellation and task panic are implemented by `longjmp` from the
+runtime checkpoint/panic path, which bypasses the MIR drop
+statements in the abandoned stack frames. Owning locals and
+compiler temps live across a checkpoint — `String`, `Vector`,
+`Channel`, task handles, closures, and aggregates containing them,
+plus spill slots such as a channel-send value — may therefore leak
+when a native task is cancelled or panics. The task result/argument
+block itself is cleaned up, and the VM drops task frames and does
+not leak (except reference cycles such as a recursive closure's
+environment). A proper native fix needs runtime cooperation: a
+thread-local cleanup stack that generated code registers owning
+locals on and unregisters at frame exit, run by the checkpoint path
+before `longjmp`. Drop glue is already idempotent (heap leaves are
+nulled), but moved values, reassignment, nested calls and channel
+send slots need care, so this is documented rather than half-fixed.
+This predates the timeout primitives and applies to `cancel()`,
+`await_timeout` cancellation and task panic alike.
 
 ## 11. Execution targets
 
@@ -501,14 +571,17 @@ meaning once published.
 
 ## 13. Toolchain
 
-- `nexac` — compiler driver: `init build run check compile test fmt bench
-  doc target version`. (Later Milestone 9 stage; Stage 1 provides the
-  `nexa-driver` library API it will use.)
-- `nexa` — interactive command (REPL, later milestone).
-- `NPMX` — package manager: manifests, dependency resolution, lockfiles,
-  integrity verification. No public registry until NPMX itself is stable.
+- `nexac` — compiler driver: `init new check build run compile test fmt
+  bench debug doc add publish search update tree target lsp version`.
+- `nexa` — interactive command (REPL).
+- `NPMX` — package manager: manifests, backtracking semver resolution,
+  lockfiles, integrity verification, publish/search against a local
+  index. No hosted public registry yet.
 
 ## 14. Versioning
 
 Language versions are `MAJOR.MINOR`. Breaking syntax or semantic changes
-require a major version and a migration note in `CHANGELOG.md`.
+require a major version and a migration note in `CHANGELOG.md`. The full
+1.x stability, deprecation and bytecode-versioning policy (bytecode
+format v7 in 1.0.0; `.nxbc` files are recompiled from source, not a
+distribution format) is in `docs/stability.md`.

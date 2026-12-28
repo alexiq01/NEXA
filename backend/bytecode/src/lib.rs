@@ -6,7 +6,10 @@
 //! format v5 adds the structured-concurrency timeout instructions
 //! `ChannelTryRecv`, `ChannelRecvTimeout` and `TaskAwaitTimeout`;
 //! format v6 adds the `cpu` instruction budget to the resource
-//! contract trailer).
+//! contract trailer; format v7 adds trait objects (`MakeDyn` with a
+//! vtable constant, `CallVirtual`) and recursive closures
+//! (`MakeClosure` carries the self-capture index). Older modules
+//! are rejected by the version check.
 //!
 //! Layout choice: the format and the MIR-to-bytecode compiler live in
 //! `backend/bytecode` (next to `backend/llvm`, the other backend), and
@@ -34,7 +37,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 pub const MAGIC: &[u8; 4] = b"NXBC";
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 
 /// Operand type tag carried by arithmetic/print/cast instructions so the
 /// VM applies the exact width, signedness and formatting of the source
@@ -429,6 +432,23 @@ pub enum Instruction {
     MakeClosure {
         func: u16,
         captures: u16,
+        /// Capture slot patched with the closure itself after
+        /// creation (recursive closure); `None` for plain closures.
+        /// Encoded as u16, `0xFFFF` for none. Format v7.
+        recursive: Option<u16>,
+    },
+    /// Pop a borrowed concrete value (reference), push a trait
+    /// object `{ data, vtable }`; `vtable_const` is a `VTable`
+    /// constant. Format v7.
+    MakeDyn {
+        vtable_const: u32,
+    },
+    /// Pop `argc` arguments and the trait object below them, call
+    /// vtable slot `slot` with the data reference as first argument,
+    /// push the result. Format v7.
+    CallVirtual {
+        slot: u16,
+        argc: u8,
     },
     /// Pop a plain function value, push it as a closure value with no
     /// environment (function-item-to-closure coercion).
@@ -491,7 +511,8 @@ impl Instruction {
             | Self::TaskCancel
             | Self::TaskIsDone
             | Self::ChannelTryRecv
-            | Self::FnToClosure => (1, 1),
+            | Self::FnToClosure
+            | Self::MakeDyn { .. } => (1, 1),
             Self::IndexRef
             | Self::IndexValue
             | Self::IterElement
@@ -505,7 +526,7 @@ impl Instruction {
             | Self::Spawn(_, argc)
             | Self::Intrinsic(_, argc)
             | Self::VectorOp(_, argc) => (argc as usize, 1),
-            Self::CallIndirect(argc) => (argc as usize + 1, 1),
+            Self::CallIndirect(argc) | Self::CallVirtual { argc, .. } => (argc as usize + 1, 1),
             Self::MakeAggregate { count, .. } => (count as usize, 1),
             Self::MakeClosure { captures, .. } => (captures as usize, 1),
         }
@@ -611,10 +632,24 @@ impl Instruction {
                 out.extend_from_slice(&id.to_le_bytes());
                 out.push(argc);
             }
-            Self::MakeClosure { func, captures } => {
+            Self::MakeClosure {
+                func,
+                captures,
+                recursive,
+            } => {
                 out.push(0x2E);
                 out.extend_from_slice(&func.to_le_bytes());
                 out.extend_from_slice(&captures.to_le_bytes());
+                out.extend_from_slice(&recursive.unwrap_or(0xFFFF).to_le_bytes());
+            }
+            Self::MakeDyn { vtable_const } => {
+                out.push(0x34);
+                out.extend_from_slice(&vtable_const.to_le_bytes());
+            }
+            Self::CallVirtual { slot, argc } => {
+                out.push(0x35);
+                out.extend_from_slice(&slot.to_le_bytes());
+                out.push(argc);
             }
             Self::FnToClosure => out.push(0x2F),
             Self::VectorOp(op, argc) => {
@@ -702,6 +737,17 @@ impl Instruction {
             0x2E => Self::MakeClosure {
                 func: reader.u16()?,
                 captures: reader.u16()?,
+                recursive: match reader.u16()? {
+                    0xFFFF => None,
+                    index => Some(index),
+                },
+            },
+            0x34 => Self::MakeDyn {
+                vtable_const: reader.u32()?,
+            },
+            0x35 => Self::CallVirtual {
+                slot: reader.u16()?,
+                argc: reader.u8()?,
             },
             0x2F => Self::FnToClosure,
             0x30 => Self::VectorOp(
@@ -752,6 +798,9 @@ pub enum Constant {
     Unit,
     /// Function table index, pushed as a function value.
     Function(u32),
+    /// Trait-object vtable: function table indices in trait
+    /// declaration order. Format v7.
+    VTable(Vec<u32>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -923,6 +972,17 @@ impl Module {
                     out.push(7);
                     out.extend_from_slice(&index.to_le_bytes());
                 }
+                Constant::VTable(entries) => {
+                    out.push(8);
+                    out.extend_from_slice(
+                        &u32::try_from(entries.len())
+                            .unwrap_or(u32::MAX)
+                            .to_le_bytes(),
+                    );
+                    for entry in entries {
+                        out.extend_from_slice(&entry.to_le_bytes());
+                    }
+                }
             }
         }
         out.extend_from_slice(
@@ -1004,6 +1064,14 @@ impl Module {
                 5 => Constant::Bool(reader.u8()? != 0),
                 6 => Constant::Unit,
                 7 => Constant::Function(reader.u32()?),
+                8 => {
+                    let count = reader.count("vtable")?;
+                    let mut entries = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        entries.push(reader.u32()?);
+                    }
+                    Constant::VTable(entries)
+                }
                 other => return Err(bad(at, &format!("unknown constant tag {other}"))),
             });
         }
@@ -1145,6 +1213,17 @@ pub fn verify(module: &Module) -> Result<(), Vec<Diagnostic>> {
         }
     }
     for (index, constant) in module.constants.iter().enumerate() {
+        if let Constant::VTable(entries) = constant {
+            for entry in entries {
+                if *entry as usize >= module.functions.len() {
+                    diagnostics.push(verify_error(
+                        "<module>",
+                        index,
+                        &format!("vtable entry function {entry} is out of range"),
+                    ));
+                }
+            }
+        }
         if let Constant::Function(func) = constant {
             if *func as usize >= module.functions.len() {
                 diagnostics.push(verify_error(
@@ -1310,6 +1389,7 @@ fn verify_function(module: &Module, function: &Function, diagnostics: &mut Vec<D
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn check_indices(
     module: &Module,
     function: &Function,
@@ -1373,9 +1453,48 @@ fn check_indices(
                 Some(_) => {}
             }
         }
-        Instruction::MakeClosure { func, .. } => {
+        Instruction::MakeClosure {
+            func,
+            captures,
+            recursive,
+        } => {
             if usize::from(func) >= module.functions.len() {
                 push(format!("closure function {func} is out of range"));
+            }
+            if let Some(index) = recursive {
+                if index >= captures {
+                    push(format!(
+                        "recursive capture index {index} is out of range ({captures} captures)"
+                    ));
+                }
+            }
+        }
+        Instruction::MakeDyn { vtable_const } => {
+            match module.constants.get(vtable_const as usize) {
+                Some(Constant::VTable(_)) => {}
+                _ => push(format!(
+                    "MakeDyn constant {vtable_const} is not a vtable constant"
+                )),
+            }
+        }
+        Instruction::CallVirtual { slot, .. } => {
+            // The receiver's vtable is a runtime value, so the slot
+            // can only be bounded by the largest vtable in the
+            // module here; the VM checks the exact slot and arity.
+            let max_vtable = module
+                .constants
+                .iter()
+                .filter_map(|c| match c {
+                    Constant::VTable(entries) => Some(entries.len()),
+                    _ => None,
+                })
+                .max();
+            match max_vtable {
+                None => push("CallVirtual with no vtable constant in the module".to_owned()),
+                Some(max) if usize::from(slot) >= max => push(format!(
+                    "CallVirtual slot {slot} is out of range (largest vtable has {max} entries)"
+                )),
+                Some(_) => {}
             }
         }
         Instruction::VectorOp(op, argc) => {

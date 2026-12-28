@@ -269,6 +269,17 @@ pub enum Rvalue {
     Closure {
         function: String,
         captures: Vec<Operand>,
+        recursive_capture: Option<usize>,
+    },
+    /// Build a trait-object fat pointer `{ data, vtable }` from a
+    /// borrowed concrete value. `methods` are vtable entries in
+    /// trait declaration order; empty with a `dyn` concrete type is
+    /// a `&mut dyn` -> `&dyn` reborrow (identity).
+    DynCoerce {
+        operand: Operand,
+        trait_name: String,
+        concrete_ty: Ty,
+        methods: Vec<String>,
     },
 }
 
@@ -286,6 +297,18 @@ pub enum Terminator {
         args: Vec<Operand>,
         destination: Place,
         target: Option<BlockId>,
+        span: Span,
+    },
+    CallVirtual {
+        receiver: Operand,
+        trait_name: String,
+        slot: usize,
+        method: String,
+        params: Vec<Ty>,
+        ret: Ty,
+        args: Vec<Operand>,
+        destination: Place,
+        target: BlockId,
         span: Span,
     },
     Spawn {
@@ -313,7 +336,10 @@ impl Terminator {
     #[must_use]
     pub fn successors(&self) -> Vec<BlockId> {
         match self {
-            Self::Goto(target) | Self::Spawn { target, .. } | Self::Await { target, .. } => {
+            Self::Goto(target)
+            | Self::Spawn { target, .. }
+            | Self::Await { target, .. }
+            | Self::CallVirtual { target, .. } => {
                 vec![*target]
             }
             Self::SwitchInt {
@@ -538,6 +564,25 @@ fn dump_terminator(term: &Terminator) -> String {
             dump_operand(handle),
             target.0
         ),
+        Terminator::CallVirtual {
+            receiver,
+            trait_name,
+            slot,
+            method,
+            args,
+            destination,
+            target,
+            ..
+        } => format!(
+            "{} = {}.{}[{}]({}) dyn {} -> bb{};",
+            dump_place(destination),
+            dump_operand(receiver),
+            method,
+            slot,
+            args.iter().map(dump_operand).collect::<Vec<_>>().join(", "),
+            trait_name,
+            target.0
+        ),
         Terminator::Return => "return;".to_owned(),
         Terminator::Unreachable => "unreachable;".to_owned(),
         Terminator::Panic { message, .. } => format!("panic({});", dump_operand(message)),
@@ -596,7 +641,9 @@ fn dump_rvalue(rvalue: &Rvalue) -> String {
                 dump_operand(index)
             )
         }
-        Rvalue::Closure { function, captures } => {
+        Rvalue::Closure {
+            function, captures, ..
+        } => {
             format!(
                 "closure {function}({})",
                 captures
@@ -606,6 +653,16 @@ fn dump_rvalue(rvalue: &Rvalue) -> String {
                     .join(", ")
             )
         }
+        Rvalue::DynCoerce {
+            operand,
+            trait_name,
+            methods,
+            ..
+        } => format!(
+            "{} as &dyn {trait_name} [{}]",
+            dump_operand(operand),
+            methods.join(", ")
+        ),
     }
 }
 

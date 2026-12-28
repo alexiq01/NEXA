@@ -132,6 +132,7 @@ pub struct Param {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub is_task: bool,
+    pub is_async: bool,
     pub name: Ident,
     pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
@@ -264,6 +265,11 @@ pub enum TypeKind {
         extern_c: bool,
         params: Vec<Type>,
         ret: Box<Type>,
+    },
+    /// Borrowed trait object pointee `dyn Trait`; only valid directly
+    /// under `&` / `&mut` (enforced by the parser).
+    Dyn {
+        trait_path: Path,
     },
 }
 

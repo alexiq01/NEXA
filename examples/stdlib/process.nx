@@ -1,0 +1,41 @@
+module main;
+
+// Standard library child processes + environment (std::process,
+// std::env). Commands run directly from an argv array — there is
+// no shell, so the semicolon below is literal argument text that
+// echo prints back, not a command separator.
+
+use std::env;
+use std::io;
+use std::process;
+
+fn main() -> i32 {
+    var argv: Vector<String> = ["echo", "hello; this is not a shell"];
+    match process::run(&argv) {
+        Ok(output) => {
+            io::print(&"exit code: ");
+            print(output.exit_code);
+            io::print(&output.stdout);
+        }
+        Err(message) => io::eprintln(&message),
+    }
+    var failing: Vector<String> = ["false"];
+    match process::run(&failing) {
+        Ok(output) => {
+            io::print(&"false exit code: ");
+            print(output.exit_code);
+        }
+        Err(message) => io::eprintln(&message),
+    }
+    env::set(&"NEXA_EXAMPLE_GREETING", &"hello from the environment");
+    match env::get(&"NEXA_EXAMPLE_GREETING") {
+        Some(value) => io::println(&value),
+        None => io::println(&"not set"),
+    }
+    env::remove(&"NEXA_EXAMPLE_GREETING");
+    match env::get(&"NEXA_EXAMPLE_GREETING") {
+        Some(value) => io::println(&value),
+        None => io::println(&"removed"),
+    }
+    return 0;
+}

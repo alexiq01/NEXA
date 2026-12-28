@@ -211,6 +211,12 @@ Blocking TCP. Types `TcpStream` and `TcpListener` (each wraps a
 | `udp_recv_from(&UdpSocket, max_bytes) -> Result<Datagram, String>` | `Datagram { peer: String, bytes: Vector<i64> }`, peer is `ip:port` |
 | `udp_local_port(&UdpSocket) -> i64`, `udp_set_timeout(..)`, `udp_close(..) -> bool` | |
 | `dns_lookup(host: &String) -> Result<Vector<String>, String>` | IP addresses, deduplicated in resolver order |
+| `tls_connect(host, port) -> Result<TcpStream, String>` | TLS with certificate verification (WebPKI roots on VM, OS trust store natively) + hostname check |
+| `tls_connect_ca(host, port, ca_pem: &String)` | verify against CA certificate(s) in PEM text (private/test CA) |
+| `tls_connect_insecure(host, port)` | TLS with NO verification — local testing only |
+| `tls_listen(port, cert_pem: &String, key_pem: &String) -> Result<TcpListener, String>` | PEM contents, not paths |
+| `tls_accept(&TcpListener)` / `tls_accept_timeout(&TcpListener, milliseconds)` | handshake included; timeout is `Err("timed out")` |
+| `accept_timeout(&TcpListener, milliseconds)` | plain accept with bounded wait; timeout is `Err("timed out")` |
 
 Blocking semantics: natively the calling OS thread blocks; on the
 VM the whole VM blocks during host IO and the cooperative scheduler
@@ -218,6 +224,12 @@ cannot preempt it. Received bytes are decoded as UTF-8 lossily (VM)
 and truncated at an embedded NUL (native); the `*_bytes` forms are
 binary-safe on both targets. In the browser every networking
 operation fails with "networking is not available in the browser".
+A TLS stream is a `TcpStream` handle: `send`/`recv`/`send_bytes`/
+`recv_bytes`/`set_timeout`/`close` work on it unchanged. Native
+TLS loads the system OpenSSL at runtime (no link dependency);
+without OpenSSL installed, TLS calls fail with a clear error. A
+socket read/write timeout reports the exact error `"timed out"` on
+both targets.
 
 ## std::json
 
@@ -244,30 +256,26 @@ count chars, like `std::strings` indexing. See
 
 ## std::http
 
-A small blocking HTTP client over the TCP intrinsics. `Response`
-has `pub status: i64`, `pub headers: String`, `pub body: String`.
+A small blocking HTTP/HTTPS client. `Response` has
+`pub status: i64`, `pub headers: String`, `pub body: String`.
 
 | Function | Meaning |
 |---|---|
-| `get(host: &String, port: i64, path: &String) -> Result<Response, String>` | `path` must start with `/` |
-| `post(host, port, path, body: &String, content_type: &String)` | empty `content_type` means `text/plain` |
-| `request(method, host, port, path, body, content_type)` | general form; empty body sends no `Content-Length` |
+| `get_url(url: &String) -> Result<Response, String>` | full `http://`/`https://` URL; follows up to 5 redirects |
+| `post_url(url, body: &String, content_type: &String)` | empty `content_type` means `text/plain` |
+| `request_url(method, url, body, content_type)` | general URL form |
+| `parse_url(url) -> Result<Url, String>` | `Url { scheme, host, port, path }`; userinfo rejected |
+| `get(host: &String, port: i64, path: &String)` / `post(host, port, path, body, content_type)` / `request(method, host, port, path, body, content_type)` | plain HTTP, host/port form |
+| `request_secure(method, host, port, path, body, content_type)` | same over TLS with certificate verification |
 
-Honest limits: HTTP/1.0 with `Connection: close`, response read
-until the server closes. No TLS (https does not work): a real
-implementation needs certificate verification against a trust
-store, and the language has no subprocess intrinsic, so shelling
-out to `curl`/`openssl` is not something a pure-NEXA module can do
-today — that would need a new intrinsic on the VM, native and
-WASM targets (where spawning processes is impossible), and a
-wrapper that silently depended on a system binary being present
-would be dishonest. No redirect
-following, no chunked transfer decoding, no compression
-(`Accept-Encoding: identity`), and no built-in timeout — use a
-`resource` timeout contract if the peer might hang. Blocking
-semantics match `std::networking` (on the VM, host IO blocks the
-whole VM). Request bodies are measured in chars, so send ASCII
-bodies (JSON text is fine).
+HTTPS verifies certificates for real (WebPKI roots on the VM, OS
+trust store natively); there is no insecure mode in this module —
+use `std::networking::tls_connect_insecure`/`tls_connect_ca`
+directly for a local test server. HTTP/1.1 with
+`Connection: close`, chunked transfer decoding, byte-accurate
+request `Content-Length`, 30 s socket timeout. No compression
+(`Accept-Encoding: identity`), no connection reuse, no cookies.
+Blocking semantics match `std::networking`.
 
 ## std::gui
 
@@ -306,58 +314,78 @@ there instead of pretending.
 
 ## std::web
 
-An HTTP/1.1 web framework over the TCP byte intrinsics: routing
-with `:param` segments and a trailing `*`, query parsing, JSON
-responses (via `std::json`), static text files (via
-`std::filesystem`), request logging with a replaceable sink, and
-WebSocket text echo (RFC 6455; SHA-1 from `std::crypto`, which
-exists only because the handshake mandates it — never use SHA-1
-for security). Full example: `examples/web_app/`.
+An HTTP/1.1 web framework: routing with `:param` segments and a
+trailing `*`, query parsing, JSON responses (via `std::json`),
+static text files (via `std::filesystem`), request logging with a
+replaceable sink, keep-alive, WebSocket text echo + broadcast
+(RFC 6455; SHA-1 from `std::crypto`, which exists only because the
+handshake mandates it — never use SHA-1 for security), optional
+TLS, and an optional concurrent worker pool. Full example:
+`examples/web_app/`.
 
 ```nexa
 use std::web;
 
-var router = web::router();
-web::get(&mut router, &"/", |req| web::html(&"<h1>hi</h1>"));
-web::get(&mut router, &"/users/:id", |req| {
-    let id = web::param(req, &"id");
-    return web::text(&f"user {id}");
-});
-web::post(&mut router, &"/api/echo", |req| web::json(&req.body));
-web::static_files(&mut router, &"/static", &"static");
-web::websocket(&mut router, &"/ws", |message| f"echo: {message}");
-web::serve(8080, router); // Result<Unit, String>
+fn build_router() -> web::Router {
+    var router = web::router();
+    web::get(&mut router, &"/", |req| web::html(&"<h1>hi</h1>"));
+    web::get(&mut router, &"/users/:id", |req| {
+        let id = web::param(req, &"id");
+        return web::text(&f"user {id}");
+    });
+    web::post(&mut router, &"/api/echo", |req| web::json(&req.body));
+    web::static_files(&mut router, &"/static", &"static");
+    web::websocket(&mut router, &"/ws", |message| f"echo: {message}");
+    return router;
+}
+
+web::serve(8080, build_router());              // sequential HTTP
+web::serve_concurrent(8080, build_router, 4);  // 4 workers
+web::serve_tls(8443, build_router(), &"cert.pem", &"key.pem");
+web::serve_tls_concurrent(8443, build_router, 4, &"cert.pem", &"key.pem");
 ```
+
+The concurrent server takes a router *factory* because handler
+closures are move-only and cannot be cloned or shared between
+tasks: the factory is called once per worker and each worker owns
+its router (workers share only the listener and stop/counter
+cells). Natively workers are OS threads; on the VM they are
+cooperative tasks and socket polling yields between polls, so a
+sleeping handler or slow client does not stall other workers.
 
 | Function | Meaning |
 |---|---|
 | `router() -> Router` | `router.log: bool` toggles request logging |
 | `get/post/put(&mut Router, pattern, fn(&Request) -> Response)`, `route(router, method, pattern, handler)` | first matching route wins; path match with wrong method is 405, no match is 404 JSON |
 | `websocket(&mut Router, pattern, fn(&String) -> String)` | text message in, reply text out |
+| `broadcast(message: &String) -> i64` | send one text frame to every connected WebSocket client; returns deliveries |
 | `static_files(&mut Router, prefix, dir)` | GET text files under a prefix; `..` rejected (403) |
 | `param(&Request, name)`, `query_param(&Request, name)`, `header(&Request, name)` | `""` when absent; query values percent/`+` decoded |
 | `json_string(&Request, key)`, `json_int(&Request, key)` | fields of a JSON body |
 | `text/html/json(&String) -> Response`, `json_object(keys, values)`, `error_json(status, message)`, `not_found()`, `redirect(location)`, `response(status, content_type, body)` | `json` validates and 500s on invalid JSON |
 | `with_header(Response, name, value)`, `cors(Response)` | extra headers |
-| `serve(port, Router)`, `serve_n(port, Router, n)` | serve forever / exactly n connections |
-| `listen(port, Router) -> Result<Server, String>`, `server_port(&Server)`, `serve_server(Server)`, `serve_server_n(Server, n)` | bind first (port 0 = ephemeral), read the port, then serve |
+| `serve(port, Router)`, `serve_n(port, Router, n)` | sequential; serve forever / n requests |
+| `serve_tls(port, Router, cert_path, key_path)`, `serve_tls_n(.., n)` | sequential HTTPS from PEM files |
+| `serve_concurrent(port, factory, workers)`, `serve_concurrent_n(.., n)` | worker pool (clamped 1..64) |
+| `serve_tls_concurrent(port, factory, workers, cert_path, key_path)`, `serve_tls_concurrent_n(.., n)` | concurrent HTTPS |
+| `listen(port, Router)` / `listen_tls(..)` -> `Result<Server, String>`, `server_port(&Server)`, `serve_server(Server)`, `serve_server_n(Server, n)` | bind first (port 0 = ephemeral), then serve |
+| `listen_concurrent(port, factory, workers)` / `listen_tls_concurrent(..)` -> `Result<ConcurrentServer, String>`, `concurrent_server_port(&ConcurrentServer)`, `serve_concurrent_server(..)`, `serve_concurrent_server_n(.., n)` | concurrent bind-first form |
 | `set_logger(&mut Router, fn(&String))` | replace the `[web] METHOD path status Nms` log sink |
 | `url_decode(text, plus_as_space)`, `websocket_accept_key(key)` | helpers, exposed for tests |
 
-Honest limits: the server is **sequential** — one connection at a
-time. Handler closures are move-only and cannot be cloned or
-shared between tasks, so the router cannot honestly be handed to
-per-connection tasks (socket handles alone could cross tasks);
-on the VM a blocking recv blocks the whole VM anyway. Accepted
-sockets time out after 10 s, except upgraded WebSocket
-connections, which own the server until they close. Responses
-carry `Connection: close` (no keep-alive/pipelining; HEAD is
-answered from the GET route with the body suppressed). No TLS,
-no chunked request bodies (501), no compression, no WebSocket
-subprotocols, binary messages (close 1003) or broadcast. Headers
-are capped at 64 KiB, bodies/messages at 1 MiB. Static files are
+Honest limits: keep-alive is HTTP/1.1 persistence with correct
+`Content-Length` (`Connection: close` honored, HTTP/1.0 closes
+unless it asks to persist, idle connections close after 5 s, HEAD
+answered from the GET route with the body suppressed); no chunked
+request bodies (501), no compression, no WebSocket subprotocols
+or binary messages (close 1003). `serve_n` counts requests (a
+WebSocket session counts as one); the concurrent variant may
+finish a few in-flight requests past the limit. Headers are
+capped at 64 KiB, bodies/messages at 1 MiB. Static files are
 UTF-8 text only, and symlinks inside the served directory are
-followed. In the browser `serve` returns the networking error.
+followed. A panicking handler stops its worker. In the browser
+`serve` returns the networking error and `broadcast` delivers to
+nobody.
 
 ## Known limitations (closures, bounds, generic vectors)
 
@@ -457,3 +485,148 @@ Tag names match exactly (colon included). `text_of`/`attr_of`
 return `None` for a missing element/attribute or malformed markup
 around it; run `validate` first when the whole document must be
 checked. See `examples/stdlib/xml.nx`.
+
+## std::db
+
+SQLite databases. The VM bundles SQLite (rusqlite), so it needs
+no system library; the native target dlopens the system
+libsqlite3 on first use (like OpenSSL for TLS) and `open` fails
+with a clear error naming what to install when it is absent. In
+the browser (NEXA Studio) `open` fails with "database is not
+available in the browser". See `examples/stdlib/db.nx`.
+
+| Function | Meaning |
+|---|---|
+| `open(&String) -> Result<Db, String>` | open/create a database file; `":memory:"` is a private in-memory database |
+| `close(&Db) -> bool` | false when already closed; uncommitted transactions roll back |
+| `exec(&Db, &String, &Vector<String>) -> Result<i64, String>` | run one statement with parameters bound to `?` placeholders; returns rows changed |
+| `exec0(&Db, &String)` | `exec` with no parameters |
+| `query(&Db, &String, &Vector<String>) -> Result<Rows, String>` | run one query |
+| `query0(&Db, &String)` | `query` with no parameters |
+| `row_count(&Rows)`, `column_count(&Rows)`, `column_name(&Rows, i)` | result shape (`""` out of range) |
+| `cell(&Rows, row, col) -> String` | cell text; `""` for SQL NULL and out of range |
+| `cell_is_null(&Rows, row, col) -> bool` | distinguishes NULL from `""` |
+| `cell_i64` / `cell_f64(&Rows, row, col) -> Option<..>` | parsed cell; `None` for NULL/non-numeric |
+| `row(&Rows, i) -> Vector<String>` | one row of cell texts |
+| `begin` / `commit` / `rollback(&Db)` | transaction statements |
+| `last_insert_rowid(&Db) -> Result<i64, String>` | rowid of the last INSERT on this connection |
+
+Parameters are bound through SQLite's prepared-statement API as
+TEXT — never interpolated into the SQL string — so a parameter
+containing quotes or `'); DROP TABLE ...` is inert data (no SQL
+injection through parameters). Column affinity converts numeric
+text for numeric columns (`WHERE id = ?` with `"2"` matches id
+2); a bare `typeof(?)` still reports `"text"`. `exec` rejects a
+second statement in the string; `query` runs the first statement
+only and trailing text never runs. BLOB cells decode as lossy
+UTF-8 text; parse numeric cells with `cell_i64`/`cell_f64`
+instead of matching their exact text (REAL formatting can differ
+in the last digits between targets). One handle must not be used
+from several tasks at the same time.
+
+## std::zip
+
+ZIP archives, pure NEXA over byte vectors (`Vector<i64>`, one
+byte 0..255 per element) — the same code on the VM, native and
+in the browser (the `*_bytes` functions need no filesystem).
+See `examples/stdlib/zip.nx`.
+
+| Function | Meaning |
+|---|---|
+| `new_archive() -> Archive` | empty archive builder |
+| `add_bytes(&mut Archive, &String, &Vector<i64>)` | add an entry (data is copied) |
+| `add_text(&mut Archive, &String, &String)` | add a UTF-8 text entry |
+| `add_dir(&mut Archive, &String)` | add a directory entry |
+| `add_file(&mut Archive, &String, &String) -> Result<Unit, String>` | add a file's contents under a name |
+| `write(&Archive, &String) -> Result<Unit, String>` | write the archive to a path |
+| `write_bytes(&Archive) -> Result<Vector<i64>, String>` | serialize in memory |
+| `list(&String)` / `list_bytes(&Vector<i64>) -> Result<Vector<Entry>, String>` | entries: `name`, `size`, `compressed_size`, `method`, `crc32`, `is_dir` |
+| `read_entry(&String, &String)` / `read_entry_bytes(&Vector<i64>, &String) -> Result<Vector<i64>, String>` | one entry's bytes, CRC/size verified |
+| `read_entry_text(&String, &String) -> Result<String, String>` | one entry as UTF-8 text |
+| `extract_all(&String, &String)` / `extract_all_bytes(&Vector<i64>, &String) -> Result<i64, String>` | extract under a directory; returns files written |
+| `crc32(&Vector<i64>) -> i64` | ZIP CRC-32 as an unsigned value in an `i64` |
+
+Writing uses the stored method (no compression) with fixed
+1980-01-01 timestamps, so output is deterministic and readable
+by unzip / Python zipfile / any ZIP tool, just larger than a
+deflated archive. Reading supports stored and deflate (method
+8) entries. `extract_all` rejects absolute paths, drive
+prefixes, backslashes and `..` components before writing that
+entry (zip-slip protection); if it fails part-way,
+already-extracted files remain.
+
+Limits: no ZIP64 (entries/archives under 4 GiB, at most 65535
+entries), no encryption, no multi-disk archives, no compression
+when writing, whole archives/entries are held in memory, and
+non-UTF-8 entry names from other tools decode
+byte-per-codepoint and may look garbled. Compiling `std::zip`
+is noticeable in debug builds of the compiler (it is a large
+pure-NEXA module); the archive operations themselves are linear
+in the data size.
+
+## std::env
+
+Host environment. On the VM these read/write the host process
+environment (arguments come from the host config, like
+`std::io`); natively they are the real process environment. In
+the browser, `get` returns `None`, `cwd`/`set_cwd`/`home_dir`
+fail with a clear error, `set`/`remove` are no-ops, `os`/`arch`
+report `"wasm"`/`"wasm32"`, and arguments still work. See
+`examples/stdlib/env.nx`.
+
+| Function | Meaning |
+|---|---|
+| `args() -> Vector<String>`, `arg_count()`, `arg(i)` | program arguments (excluding program name) |
+| `get(&String) -> Option<String>` | variable value, `None` when unset or not UTF-8 |
+| `get_or(&String, &String) -> String` | value or fallback |
+| `set(&String, &String)`, `remove(&String)` | this process and children spawned afterwards; nothing persists |
+| `cwd() -> Result<String, String>`, `set_cwd(&String) -> Result<Unit, String>` | working directory |
+| `home_dir() -> Result<String, String>` | `$HOME`, or `%USERPROFILE%` on Windows |
+| `os() -> String` | `"linux"`, `"macos"`, `"windows"`, `"android"`, `"ios"`, `"wasm"` or `"unknown"` |
+| `arch() -> String` | `"x86_64"`, `"aarch64"`, `"x86"`, `"arm"`, `"wasm32"` or `"unknown"` |
+| `is_windows()` / `is_linux()` / `is_macos()` | |
+
+## std::process
+
+Child processes. **There is no shell**: the argument vector is
+an argv array executed directly (`execvp` / `CreateProcess`),
+so shell metacharacters inside an argument — `;`, `|`,
+`$(...)`, quotes — are inert data passed to the program, never
+syntax. To use a shell, ask for one explicitly (a
+`Vector<String>` of `["sh", "-c", script]`) and own the quoting.
+The child's stdin is closed; stdout/stderr are captured as
+lossy UTF-8. Output is drained while waiting, so a child that
+fills a pipe buffer cannot deadlock against its parent. On the
+VM, `run`/`wait` block the whole VM (like blocking networking);
+in the browser they fail with "processes are not available in
+the browser". See `examples/stdlib/process.nx`.
+
+| Function | Meaning |
+|---|---|
+| `run(&Vector<String>) -> Result<Output, String>` | run argv[0] with argv[1..], wait, capture `exit_code`/`stdout`/`stderr`; a program that cannot start is `Err`, never a fake exit code |
+| `spawn_child(&Vector<String>) -> Result<Child, String>` | start without waiting (named `spawn_child` because `spawn` is a keyword) |
+| `wait(&Child) -> Result<Output, String>` | collect output; the handle is consumed, waiting twice is `Err` |
+| `kill(&Child) -> bool` | SIGKILL / TerminateProcess; still wait afterwards (`exit_code` -1 after a signal death on POSIX, 1 on Windows) |
+| `exit(i64)` | end the whole program with this code; never returns (on the VM it ends the run, not the host process) |
+
+## std::test
+
+Assertion helpers with the same names, signatures and failure
+messages as the helpers `nexac test` injects into `#[test]`
+files, so assertions work unqualified in test files (injected),
+qualified as `test::assert_eq_i64(..)` anywhere, and in normal
+programs via `use std::test;`. In a `#[test]` file, importing
+one helper by name (`use std::test::assert_true;`) collides
+with the injected helper — use the unqualified or qualified
+form there. A failure panics with the message plus
+expected/actual values. Pure NEXA: VM, native and browser. See
+`examples/stdlib/test.nx`.
+
+| Function | Meaning |
+|---|---|
+| `assert_true(bool, &String)`, `assert_false(bool, &String)` | |
+| `assert_eq_i64(actual, expected, &String)`, `assert_ne_i64(actual, unexpected, &String)` | failure: `message: expected X, got Y` |
+| `assert_eq_str(&String, &String, &String)`, `assert_ne_str(..)` | |
+| `assert_eq_f64(actual, expected, epsilon, &String)` | absolute epsilon; NaN never passes |
+| `assert_some(&Option<T>, &String)`, `assert_none(&Option<T>, &String)` | |
+| `assert_ok(&Result<T, E>, &String)`, `assert_err(&Result<T, E>, &String)` | |

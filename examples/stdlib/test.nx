@@ -1,0 +1,24 @@
+module main;
+
+// Standard library assertions (std::test). The same helpers are
+// injected unqualified into `nexac test` files; importing
+// std::test makes them available in normal programs too, with
+// identical names, signatures and failure messages.
+
+use std::io;
+use std::test;
+
+fn main() -> i32 {
+    test::assert_true(1 < 2, &"one is less than two");
+    test::assert_false(1 > 2, &"one is not greater than two");
+    test::assert_eq_i64(2 + 2, 4, &"addition");
+    test::assert_ne_i64(2 + 2, 5, &"addition is not five");
+    test::assert_eq_str(&"nexa", &"nexa", &"string equality");
+    test::assert_eq_f64(0.1 + 0.2, 0.3, 0.000001, &"float addition");
+    let some_value: Option<i64> = Some(42);
+    test::assert_some(&some_value, &"some value");
+    let none_value: Option<i64> = None;
+    test::assert_none(&none_value, &"none value");
+    io::println(&"all assertions passed");
+    return 0;
+}

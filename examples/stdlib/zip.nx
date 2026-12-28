@@ -1,0 +1,45 @@
+module main;
+
+// Standard library ZIP archives (std::zip): build an archive in
+// memory, write it to the file named by the first argument
+// (default "nexa-zip-example.zip"), list it back and read one
+// entry. The archive is a standard ZIP (stored entries) that
+// unzip / Python zipfile can open; std::zip also reads deflated
+// archives written by other tools.
+
+use std::env;
+use std::io;
+use std::zip;
+
+fn main() -> i32 {
+    var path: String = env::arg(0);
+    if path == "" {
+        path = "nexa-zip-example.zip";
+    }
+    var archive = zip::new_archive();
+    zip::add_text(&mut archive, &"hello.txt", &"hello from NEXA zip\n");
+    zip::add_dir(&mut archive, &"notes");
+    zip::add_text(&mut archive, &"notes/todo.txt", &"ship std::zip\n");
+    match zip::write(&archive, &path) {
+        Ok(_) => io::println(&"archive written"),
+        Err(message) => io::eprintln(&message),
+    }
+    match zip::list(&path) {
+        Ok(entries) => {
+            var i: i64 = 0;
+            while i < __nexa_vec_len(&entries) {
+                io::print(&entries[i].name);
+                io::print(&" (");
+                io::print(&__nexa_int_to_string(entries[i].size));
+                io::println(&" bytes)");
+                i += 1;
+            }
+        }
+        Err(message) => io::eprintln(&message),
+    }
+    match zip::read_entry_text(&path, &"hello.txt") {
+        Ok(text) => io::print(&text),
+        Err(message) => io::eprintln(&message),
+    }
+    return 0;
+}

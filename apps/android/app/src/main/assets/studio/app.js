@@ -1,5 +1,5 @@
 // NEXA Studio — web IDE for the NEXA programming language.
-// Desktop bundle (fully offline): Monaco is bundled under ./monaco; the compiler runs in
+// Static, no build step. Monaco editor from CDN; the compiler runs in
 // WebAssembly via ./wasm/nexa.js (contract: loadNexa(wasmUrl) ->
 // { run, check, runProject, checkProject }, each returning
 // { stdout, stderr, diagnostics: [{code, message, file, line,
@@ -9,31 +9,32 @@
 // (`use helper;`) resolve in the browser and diagnostics are
 // attributed to the file they came from.
 import { EXAMPLES } from "./examples.js";
+import { TEMPLATES } from "./templates.js";
 
-const STUDIO_VERSION = "0.6.0";
-const MONACO_VERSION = "0.52.2"; // bundled locally, see scripts/sync-studio.mjs
-const MONACO_ROOT = new URL("monaco/", document.baseURI).href;
-const MONACO_BASE = MONACO_ROOT + "vs";
+const STUDIO_VERSION = "1.0.0";
+const MONACO_VERSION = "0.52.2";
+const MONACO_BASE = `https://cdn.jsdelivr.net/npm/monaco-editor@${MONACO_VERSION}/min/vs`;
 const LS_PROJECT = "nexa-studio:project:v1";
 const LS_SETTINGS = "nexa-studio:settings:v1";
+const LS_BREAKPOINTS = "nexa-studio:breakpoints:v1";
 
 /* ------------------------------------------------------------------ i18n */
 const I18N = {
   en: {
     run: "Run", examples: "Examples", settings: "Settings", explorer: "Explorer",
-    output: "Output", problems: "Problems", terminal: "Terminal", clear: "Clear",
+    output: "Output", problems: "Problems", terminal: "Terminal", debug: "Debug", clear: "Clear",
     toggleSidebar: "Toggle sidebar (Ctrl+B)", togglePanel: "Toggle panel (Ctrl+`)",
     newFile: "New file", importFile: "Import .nx file", exportFile: "Download active file",
-    project: "PROJECT", autosaveNote: "Files autosave inside this app. Run sends the whole project to the engine — sibling imports (use helper;) resolve here. Entry is the active file, or main.nx if it has no fn main.",
+    project: "PROJECT", autosaveNote: "Files autosave in this browser (localStorage). Run sends the whole project to the engine — sibling imports (use helper;) resolve here. Entry is the active file, or main.nx if it has no fn main.",
     theme: "Theme", themeDark: "Dark", themeLight: "Light",
     fontSize: "Editor font size", language: "Interface language",
     wordWrap: "Word wrap", minimap: "Minimap",
-    settingsNote: "Settings and files are stored only in this app.",
+    settingsNote: "Settings and files are stored only in this browser.",
     cancel: "Cancel", retry: "Retry", rename: "Rename", delete: "Delete",
     wasmLoading: "Loading compiler…", wasmReady: "Compiler ready (WASM)",
     wasmError: "Compiler failed to load",
     wasmBanner: "The NEXA compiler (WebAssembly) could not be loaded, so Run is unavailable. Check your connection and retry — your code is safe and autosaved.",
-    monacoBanner: "The bundled Monaco editor could not be loaded, so a plain text editor is shown instead. Run still works.",
+    monacoBanner: "The Monaco editor could not be loaded from the CDN, so a plain text editor is shown instead. Run still works.",
     saved: "Saved", saving: "Saving…",
     newFileTitle: "New file name", renameTitle: "Rename file",
     nameInvalid: "Use letters, digits, _ - . and end with .nx",
@@ -53,6 +54,21 @@ const I18N = {
     notFound: "Not found:", replacedCount: "occurrence(s) replaced",
     langNote: "You can change this anytime from the top bar or Settings. The code editor always stays left-to-right.",
     previewBadge: "v0.4 preview — needs the updated engine",
+    codeOnlyBadge: "code only — run locally with nexac",
+    templatesNote: "Templates above insert the template's NEXA core (main.nx). The full project — manifest and platform shell (Android/Electron/Apple) — is scaffolded locally with nexac new myapp --template <kind>. Server templates/examples are code-only here because a browser page cannot listen on a socket.",
+    templates: "Project templates",
+    dbgStart: "Start", dbgContinue: "Continue", dbgStep: "Step into", dbgNext: "Step over",
+    dbgStop: "Stop", dbgToggleBp: "Toggle breakpoint",
+    dbgStack: "Call stack", dbgLocals: "Locals", dbgBreakpoints: "Breakpoints",
+    dbgNote: "Real stepping via deterministic replay: each advance re-runs the program from the start and stops at the target line, so locals and output are genuine — cost grows the further execution has progressed. Click the editor gutter (or Toggle breakpoint) to set breakpoints. For a local session use nexac debug.",
+    dbgIdle: "Press Start to pause at the first line, or set breakpoints and Continue.",
+    dbgPaused: "Paused", dbgReasonEntry: "at entry", dbgReasonBreakpoint: "breakpoint hit",
+    dbgReasonStep: "step", dbgReasonNext: "step over",
+    dbgExited: "Program exited", dbgError: "Program failed", dbgStopped: "Debugger stopped.",
+    dbgChanged: "Code changed since the session started — press Start to debug the new code.",
+    dbgNoLocals: "(no locals in scope)", dbgNoStack: "(not paused)",
+    dbgNoBreakpoints: "(none — click the editor gutter)",
+    dbgParam: "param", dbgUnavailable: "Debugger unavailable: this engine build has no debugProject (rebuild with studio/build-wasm.sh).",
     terminalPlaceholder: "type a command — try: help",
     termUnknown: "unknown command — type `help`",
     termNoFile: "no such file:",
@@ -65,19 +81,19 @@ const I18N = {
   },
   ar: {
     run: "شغّل", examples: "أمثلة", settings: "الإعدادات", explorer: "الملفات",
-    output: "الناتج", problems: "المشاكل", terminal: "الطرفية", clear: "مسح",
+    output: "الناتج", problems: "المشاكل", terminal: "الطرفية", debug: "التصحيح", clear: "مسح",
     toggleSidebar: "إظهار/إخفاء القائمة (Ctrl+B)", togglePanel: "إظهار/إخفاء اللوحة (Ctrl+`)",
     newFile: "ملف جديد", importFile: "استيراد ملف .nx", exportFile: "تنزيل الملف الحالي",
-    project: "المشروع", autosaveNote: "الملفات تنحفظ تلقائياً داخل التطبيق. التشغيل يدز المشروع كله للمحرك — استيراد ملفات المشروع (use helper;) يشتغل هنا. نقطة البداية الملف الحالي، أو main.nx إذا ما بيه fn main.",
+    project: "المشروع", autosaveNote: "الملفات تنحفظ تلقائياً بهذا المتصفح. التشغيل يدز المشروع كله للمحرك — استيراد ملفات المشروع (use helper;) يشتغل هنا. نقطة البداية الملف الحالي، أو main.nx إذا ما بيه fn main.",
     theme: "المظهر", themeDark: "داكن", themeLight: "فاتح",
     fontSize: "حجم خط المحرر", language: "لغة الواجهة",
     wordWrap: "التفاف الأسطر", minimap: "الخريطة المصغّرة",
-    settingsNote: "الإعدادات والملفات تنحفظ داخل التطبيق فقط.",
+    settingsNote: "الإعدادات والملفات تنحفظ بهذا المتصفح فقط.",
     cancel: "إلغاء", retry: "حاول مرة ثانية", rename: "إعادة تسمية", delete: "حذف",
     wasmLoading: "دا يتحمّل المترجم…", wasmReady: "المترجم جاهز (WASM)",
     wasmError: "فشل تحميل المترجم",
     wasmBanner: "ما كدرنا نحمّل مترجم NEXA (WebAssembly)، فالتشغيل مو متاح هسه. تأكد من النت وحاول مرة ثانية — كودك محفوظ وآمن.",
-    monacoBanner: "ما كدرنا نحمّل محرر Monaco المدمج، فدا نعرض محرر نصي بسيط. التشغيل يشتغل عادي.",
+    monacoBanner: "ما كدرنا نحمّل محرر Monaco من الـCDN، فدا نعرض محرر نصي بسيط. التشغيل يشتغل عادي.",
     saved: "انحفظ", saving: "دا ينحفظ…",
     newFileTitle: "اسم الملف الجديد", renameTitle: "إعادة تسمية الملف",
     nameInvalid: "استعمل حروف وأرقام و _ - . وخلّي النهاية .nx",
@@ -97,6 +113,21 @@ const I18N = {
     notFound: "ما لكيناه:", replacedCount: "موضع تم استبداله",
     langNote: "تكدر تغيّرها بأي وقت من الشريط الفوك أو الإعدادات. محرر الكود يبقى دائماً من اليسار لليمين.",
     previewBadge: "معاينة v0.4 — يحتاج المحرك المحدّث",
+    codeOnlyBadge: "كود فقط — شغّله محلياً بـ nexac",
+    templatesNote: "القوالب فوك تدخّل نواة NEXA مال القالب (main.nx). المشروع الكامل — المانيفست وهيكل المنصة (أندرويد/Electron/آبل) — ينبني محلياً بـ nexac new myapp --template <kind>. قوالب وأمثلة الخوادم كود فقط هنا لأن صفحة المتصفح ما تكدر تستمع على socket.",
+    templates: "قوالب المشاريع",
+    dbgStart: "ابدأ", dbgContinue: "كمّل", dbgStep: "ادخل خطوة", dbgNext: "تخطّى خطوة",
+    dbgStop: "وكّف", dbgToggleBp: "نقطة توقف",
+    dbgStack: "مكدّس الاستدعاءات", dbgLocals: "المتغيرات المحلية", dbgBreakpoints: "نقاط التوقف",
+    dbgNote: "تنقّل حقيقي بإعادة تشغيل حتمية: كل تقدّم يعيد تشغيل البرنامج من البداية ويوكف عند السطر المطلوب، فالمتغيرات والناتج حقيقية — والكلفة تزيد كل ما تقدّم التنفيذ. انقر هامش المحرر (أو زر نقطة توقف) حتى تخلي نقاط توقف. لجلسة محلية استعمل nexac debug.",
+    dbgIdle: "اضغط ابدأ حتى توكف عند أول سطر، أو خلّي نقاط توقف واضغط كمّل.",
+    dbgPaused: "واكف", dbgReasonEntry: "عند البداية", dbgReasonBreakpoint: "نقطة توقف",
+    dbgReasonStep: "خطوة", dbgReasonNext: "تخطّي",
+    dbgExited: "البرنامج خلّص", dbgError: "البرنامج فشل", dbgStopped: "وكّفنا المصحّح.",
+    dbgChanged: "الكود تغيّر من بدت الجلسة — اضغط ابدأ حتى تصحّح الكود الجديد.",
+    dbgNoLocals: "(ماكو متغيرات بالنطاق)", dbgNoStack: "(مو واكف)",
+    dbgNoBreakpoints: "(ماكو — انقر هامش المحرر)",
+    dbgParam: "معامل", dbgUnavailable: "المصحّح مو متاح: نسخة المحرك هاي ما بيها debugProject (أعد البناء بـ studio/build-wasm.sh).",
     terminalPlaceholder: "اكتب أمر — جرّب: help",
     termUnknown: "أمر غير معروف — اكتب `help`",
     termNoFile: "ماكو هيج ملف:",
@@ -188,6 +219,8 @@ const els = {};
  "examples-modal","prompt-modal","prompt-title","prompt-input","prompt-error","prompt-ok",
  "prompt-cancel","toast","file-input","btn-new-file","btn-import","btn-export","splash",
  "set-theme","set-font","set-font-val","set-lang","set-wrap","set-minimap",
+ "panel-debug","debug-status","debug-stack","debug-locals","debug-breakpoints","debug-output",
+ "btn-debug-start","btn-debug-continue","btn-debug-step","btn-debug-next","btn-debug-stop","btn-debug-bp",
  "btn-find","btn-lang","lang-modal","terminal-log","terminal-input",
 ].forEach((id) => { els[id] = $(id); });
 
@@ -259,6 +292,7 @@ function openFile(name, focus = true) {
   project.active = name;
   if (!project.openTabs.includes(name)) project.openTabs.push(name);
   editorApi && editorApi.setFile(activeFile());
+  refreshDebugDecorations();
   renderFiles(); renderTabs(); renderStatusFile();
   persistProjectSoon();
   if (focus && editorApi) editorApi.focus();
@@ -335,21 +369,9 @@ async function deleteFile(name) {
   renderFiles(); renderTabs(); renderStatusFile(); persistProjectSoon();
   logLine(`deleted <b>${esc(name)}</b>`);
 }
-async function importFromDesktop() {
-  if (!window.nexaDesktop?.openFiles) { els["file-input"].click(); return; }
-  const files = await window.nexaDesktop.openFiles();
-  if (files && files.length) {
-    importFiles(files.map((f) => ({ name: f.name, text: async () => f.content })));
-  }
-}
-async function exportActive() {
+function exportActive() {
   syncActiveContent();
   const f = activeFile();
-  if (window.nexaDesktop?.saveFile) {
-    const result = await window.nexaDesktop.saveFile(f.name, f.content);
-    if (!result?.canceled) toast(`${t("saved")} ✓ ${f.name}`);
-    return;
-  }
   const blob = new Blob([f.content], { type: "text/plain;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
@@ -439,24 +461,32 @@ function renderTabs() {
   });
 }
 function renderStatusFile() { els["status-file"].textContent = project.active; }
-function exampleCardHTML(ex) {
+function exampleCardHTML(ex, attr = "data-example") {
   return `
-    <button class="example-card" data-example="${ex.id}">
+    <button class="example-card" ${attr}="${ex.id}">
       <span class="ex-ico">nx</span>
       <h3>${esc(ex.title[lang] || ex.title.en)}</h3>
       <p>${esc(ex.desc[lang] || ex.desc.en)}</p>
-      ${ex.preview ? `<span class="ex-badge">${esc(t("previewBadge"))}</span>` : ""}
+      ${ex.codeOnly ? `<span class="ex-badge">${esc(t("codeOnlyBadge"))}</span>` : ex.preview ? `<span class="ex-badge">${esc(t("previewBadge"))}</span>` : ""}
       <span class="ex-file">${esc(ex.file)}${Array.isArray(ex.files) && ex.files.length > 1 ? ` +${ex.files.length - 1}` : ""}</span>
     </button>`;
 }
 function renderExamples() {
-  const html = EXAMPLES.map(exampleCardHTML).join("");
+  const html = EXAMPLES.map((ex) => exampleCardHTML(ex)).join("") +
+    `<div class="side-subhead">${esc(t("templates"))}</div>` +
+    TEMPLATES.map((tpl) => exampleCardHTML(tpl, "data-template")).join("");
   els["example-list"].innerHTML = html;
   els["example-grid"].innerHTML = html;
   document.querySelectorAll("[data-example]").forEach((card) => {
     card.addEventListener("click", () => {
       const ex = EXAMPLES.find((e) => e.id === card.dataset.example);
       if (ex) openExample(ex);
+    });
+  });
+  document.querySelectorAll("[data-template]").forEach((card) => {
+    card.addEventListener("click", () => {
+      const tpl = TEMPLATES.find((e) => e.id === card.dataset.template);
+      if (tpl) openExample(tpl);
     });
   });
 }
@@ -480,7 +510,7 @@ function switchPanel(name) {
   activePanel = name;
   document.querySelectorAll(".panel-tab").forEach((b) =>
     b.classList.toggle("active", b.dataset.panel === name));
-  ["output", "problems", "terminal"].forEach((p) =>
+  ["output", "problems", "terminal", "debug"].forEach((p) =>
     $(`panel-${p}`).classList.toggle("hidden", p !== name));
   els.panel.classList.remove("collapsed");
   if (name === "terminal") setTimeout(() => els["terminal-input"].focus(), 0);
@@ -536,10 +566,10 @@ let editorApi = null;
 
 const KEYWORDS = ["module","fn","let","var","const","struct","enum","trait","impl","match",
   "if","else","while","for","in","return","break","continue","spawn","await","task",
-  "resource","extern","unsafe","pub","use","as","mut","true","false"];
+  "resource","extern","unsafe","pub","use","as","mut","true","false","async","dyn"];
 const TYPES = ["i8","i16","i32","i64","i128","u8","u16","u32","u64","u128","f32","f64",
   "bool","char","String","Vector","Array","Option","Result","Channel","Self"];
-const BUILTINS = ["print","channel","Some","None","Ok","Err"];
+const BUILTINS = ["print","channel","Some","None","Ok","Err","sleep_ms"];
 const KEYWORD_DOCS = {
   module: "`module main;` — declares the module every NEXA file starts with.",
   fn: "`fn name(args) -> Type { ... }` — declares a function.",
@@ -561,6 +591,9 @@ const KEYWORD_DOCS = {
   use: "`use std::strings;` — imports a standard-library module.",
   print: "`print(value);` — prints a value followed by a newline.",
   channel: "`let ch: Channel<i64> = channel();` — creates a task channel.",
+  async: "`async fn work() -> i64 { ... }` — calling it spawns the task and returns a handle; collect with `await`.",
+  dyn: "`&dyn Shape` — borrowed trait object (fat pointer); method calls dispatch at runtime.",
+  sleep_ms: "`sleep_ms(1);` — sleeps the current task (virtual clock in the browser).",
 };
 
 function registerNexaLanguage(monaco) {
@@ -634,6 +667,8 @@ function registerNexaLanguage(monaco) {
     ["while", "While loop", "while ${1:condition} {\n\t$0\n}"],
     ["for", "For loop", "for ${1:item} in ${2:values} {\n\t$0\n}"],
     ["print", "Print", "print($0);"],
+    ["async", "Async function + await", "async fn ${1:work}(${2:x}: i64) -> i64 {\n\t$0\n}\n\n// print(await ${1:work}(21));"],
+    ["dyn", "Trait object (&dyn)", "fn ${1:describe}(shape: &dyn ${2:Shape}) {\n\tprint(shape.${3:area}());\n}"],
     ["use", "Use std module", "use std::${1|strings,collections,core,io,math,filesystem|};"],
   ];
   monaco.languages.registerCompletionItemProvider("nexa", {
@@ -761,8 +796,10 @@ function createMonacoEditor(monaco) {
     scrollBeyondLastLine: false,
     renderLineHighlight: "all",
     suggest: { showSnippets: true },
+    glyphMargin: true,
     quickSuggestions: { other: true, comments: false, strings: false },
   });
+  const debugDecorations = editor.createDecorationsCollection([]);
   editor.onDidChangeCursorPosition((e) => {
     els["status-pos"].textContent = t("lnCol")(e.position.lineNumber, e.position.column);
   });
@@ -822,6 +859,30 @@ function createMonacoEditor(monaco) {
     },
     focus: () => editor.focus(),
     layout: () => editor.layout(),
+    getCursorLine: () => editor.getPosition()?.lineNumber || 1,
+    // Breakpoint dots in the glyph margin + paused-line highlight
+    // for the active file (debugger panel owns the state).
+    setDebugDecorations(breakpointLines, pausedLine) {
+      const decorations = breakpointLines.map((line) => ({
+        range: new monaco.Range(line, 1, line, 1),
+        options: { glyphMarginClassName: "bp-glyph", glyphMarginHoverMessage: { value: "breakpoint" } },
+      }));
+      if (pausedLine) {
+        decorations.push({
+          range: new monaco.Range(pausedLine, 1, pausedLine, 1),
+          options: { isWholeLine: true, className: "debug-current-line" },
+        });
+      }
+      debugDecorations.set(decorations);
+    },
+    onGutterClick(handler) {
+      editor.onMouseDown((e) => {
+        if (e.target.type === monaco.editor.MouseTargetType.GUTTER_GLYPH_MARGIN &&
+            e.target.position) {
+          handler(e.target.position.lineNumber);
+        }
+      });
+    },
   };
 }
 function applyMarkers(monaco, models) {
@@ -911,6 +972,13 @@ function createFallbackEditor() {
     },
     focus: () => ta.focus(),
     layout() {},
+    getCursorLine() {
+      return ta.value.slice(0, ta.selectionStart).split("\n").length;
+    },
+    // No gutter in the plain editor: breakpoints are managed from
+    // the Debug panel list / Toggle breakpoint button instead.
+    setDebugDecorations() {},
+    onGutterClick() {},
   };
 }
 function loadMonaco() {
@@ -918,7 +986,7 @@ function loadMonaco() {
     if (typeof window.require !== "function") { reject(new Error("loader missing")); return; }
     window.MonacoEnvironment = {
       getWorkerUrl() {
-        const src = `self.MonacoEnvironment={baseUrl:'${MONACO_ROOT}'};` +
+        const src = `self.MonacoEnvironment={baseUrl:'https://cdn.jsdelivr.net/npm/monaco-editor@${MONACO_VERSION}/min/'};` +
           `importScripts('${MONACO_BASE}/base/worker/workerMain.js');`;
         return URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
       },
@@ -972,9 +1040,9 @@ async function loadCompiler() {
 // runProject is loaded, we fall back to single-source run(source)
 // and say so plainly (Arabic + English) when the entry imports
 // sibling files, instead of letting a bare NX0801 be the only
-// explanation. There is still no formatter in the WASM ABI and no
-// debugger (the VM exposes no stepping API), so fmt points at the
-// nexac CLI honestly.
+// explanation. There is still no formatter in the WASM ABI, so fmt
+// points at the nexac CLI honestly. The debugger panel below uses
+// the engine's replay-based debugProject (see wasm/nexa.js).
 function detectProjectImports(content) {
   // Strip comments and string literals so mentions inside them do
   // not count as imports.
@@ -1162,6 +1230,7 @@ function termHelp() {
     ["cat <file>", "عرض محتوى ملف"],
     ["open <file>", "فتح ملف بالمحرر"],
     ["examples", "قائمة الأمثلة"],
+    ["debug", "فتح لوحة التصحيح (نقاط توقف وخطوات)"],
     ["history", "أوامر الطرفية السابقة"],
     ["version", "إصدار NEXA Studio والمحرك"],
     ["clear", "مسح الطرفية"],
@@ -1175,6 +1244,7 @@ function termHelp() {
     ["cat <file>", "print a file's content"],
     ["open <file>", "open a file in the editor"],
     ["examples", "list the example gallery"],
+    ["debug", "open the Debug panel (breakpoints + stepping)"],
     ["history", "previous terminal commands"],
     ["version", "NEXA Studio + engine version"],
     ["clear", "clear the terminal"],
@@ -1204,7 +1274,8 @@ async function execTerminal(raw) {
       termPrint(`NEXA Studio <b>${STUDIO_VERSION}</b>`);
       termPrint(`engine: ${wasmState === "ready" ? "nexac WASM ready (run/check" +
         (typeof nexa.format === "function" ? "/fmt" : "") +
-        (typeof nexa.runProject === "function" ? ", multi-file" : ", single-file") + ")"
+        (typeof nexa.runProject === "function" ? ", multi-file" : ", single-file") +
+        (typeof nexa.debugProject === "function" ? ", debugger" : "") + ")"
         : wasmState}`);
       break;
     case "ls": {
@@ -1249,6 +1320,10 @@ async function execTerminal(raw) {
         termPrint(`  ${index + 1}  ${esc(entry)}`);
       });
       break;
+    case "debug":
+      switchPanel("debug");
+      renderDebug();
+      break;
     case "examples":
       for (const ex of EXAMPLES) {
         const files = Array.isArray(ex.files) && ex.files.length > 1
@@ -1261,7 +1336,7 @@ async function execTerminal(raw) {
   }
 }
 const TERM_COMMANDS = ["help", "run", "check", "fmt", "format", "ls", "cat",
-  "open", "echo", "examples", "history", "version", "clear"];
+  "open", "echo", "examples", "debug", "history", "version", "clear"];
 function completeTerminal(input) {
   const value = input.value;
   const parts = value.split(/\s+/);
@@ -1309,6 +1384,211 @@ function bindTerminal() {
   });
 }
 
+
+/* -------------------------------------------------------------- debugger */
+// Real breakpoints/stepping via the engine's replay-based
+// debugProject: each advance re-executes the deterministic program
+// from the start and aborts at the target pause event (see
+// wasm/nexa.js). Nothing runs between advances, so Stop simply
+// drops the session. Editing code invalidates the session (the
+// replay would no longer match the pause point) and asks for Start.
+let breakpoints = loadJSON(LS_BREAKPOINTS) || {}; // { file: [line, ...] }
+let debugSession = null;   // { entry, hash, debug } while paused
+let debugLast = null;      // last debugProject result, for display
+let debugSelectedFrame = -1; // frames index (outermost first); -1 = top
+let debugBusy = false;
+let debugStatusOverride = null;
+
+function breakpointList() {
+  const list = [];
+  for (const [file, lines] of Object.entries(breakpoints)) {
+    for (const line of lines) list.push({ file, line });
+  }
+  return list.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+}
+function toggleBreakpoint(file, line) {
+  const lines = new Set(breakpoints[file] || []);
+  if (lines.has(line)) lines.delete(line); else lines.add(line);
+  if (lines.size) breakpoints[file] = [...lines].sort((a, b) => a - b);
+  else delete breakpoints[file];
+  localStorage.setItem(LS_BREAKPOINTS, JSON.stringify(breakpoints));
+  refreshDebugDecorations();
+  renderDebug();
+}
+function refreshDebugDecorations() {
+  if (!editorApi || !editorApi.setDebugDecorations) return;
+  const paused = debugSession && debugSession.debug.file === project.active
+    ? debugSession.debug.line : null;
+  editorApi.setDebugDecorations(breakpoints[project.active] || [], paused);
+}
+function projectHash(entry) {
+  syncActiveContent();
+  return entry + "\0" + project.files.map((f) => f.name + "\0" + f.content).join("\0");
+}
+async function debugAdvance(mode) {
+  if (debugBusy) return;
+  switchPanel("debug");
+  if (wasmState !== "ready" || !nexa) { setWasmState(wasmState); return; }
+  if (typeof nexa.debugProject !== "function") {
+    debugStatusOverride = t("dbgUnavailable");
+    renderDebug();
+    return;
+  }
+  let entry, hash, from = null;
+  if (mode === "entry") {
+    const target = resolveTarget();
+    if (!target) return;
+    entry = target.name;
+    hash = projectHash(entry);
+    persistProject();
+  } else {
+    if (!debugSession) return;
+    entry = debugSession.entry;
+    hash = projectHash(entry);
+    if (hash !== debugSession.hash) {
+      debugSession = null;
+      debugStatusOverride = t("dbgChanged");
+      refreshDebugDecorations();
+      renderDebug();
+      return;
+    }
+    from = debugSession.debug;
+  }
+  debugBusy = true;
+  debugStatusOverride = null;
+  renderDebug();
+  let result;
+  try {
+    result = await nexa.debugProject(
+      project.files.map((f) => ({ name: f.name, content: f.content })),
+      entry,
+      { mode, from, breakpoints: breakpointList() });
+  } catch (err) {
+    result = { stdout: "", stderr: "", exitCode: 1,
+      diagnostics: [{ code: "NX-STUDIO", message: String(err && err.message || err), file: entry, line: 1, column: 1 }],
+      debug: { state: "error", reason: "error", file: entry, line: 1, frames: [] } };
+  }
+  debugBusy = false;
+  debugLast = result;
+  diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics : [];
+  diagFile = entry;
+  renderProblems();
+  editorApi && editorApi.setMarkers();
+  const debug = result.debug || {};
+  if (debug.state === "paused") {
+    debugSession = { entry, hash, debug };
+    debugSelectedFrame = -1;
+    if (debug.file && fileByName(debug.file) && debug.file !== project.active) {
+      openFile(debug.file, false);
+    }
+    refreshDebugDecorations();
+    editorApi && editorApi.reveal(debug.line || 1, debug.column || 1);
+  } else {
+    debugSession = null;
+    refreshDebugDecorations();
+  }
+  logLine(`debug ${mode} → ${esc(debug.state || "?")}` +
+    (debug.state === "paused" ? ` ${esc(debug.file)}:${debug.line}` : ""));
+  renderDebug();
+}
+function debugStop() {
+  debugSession = null;
+  debugStatusOverride = t("dbgStopped");
+  refreshDebugDecorations();
+  renderDebug();
+}
+function renderDebug() {
+  const paused = !!debugSession;
+  els["btn-debug-start"].disabled = debugBusy || wasmState !== "ready";
+  els["btn-debug-continue"].disabled = debugBusy || !paused;
+  els["btn-debug-step"].disabled = debugBusy || !paused;
+  els["btn-debug-next"].disabled = debugBusy || !paused;
+  els["btn-debug-stop"].disabled = debugBusy || !paused;
+  const debug = (debugSession && debugSession.debug) ||
+    (debugLast && debugLast.debug) || null;
+  // Status line.
+  let status = debugStatusOverride || "";
+  if (!status && debugBusy) status = t("running") + "…";
+  if (!status && debug && debug.state === "paused") {
+    const reason = { entry: "dbgReasonEntry", breakpoint: "dbgReasonBreakpoint",
+      step: "dbgReasonStep", next: "dbgReasonNext" }[debug.reason];
+    status = `${t("dbgPaused")} (${reason ? t(reason) : debug.reason}) — ` +
+      `<span class="loc">${esc(debug.function)} · ${esc(debug.file)}:${debug.line}</span>`;
+  }
+  if (!status && debug && debug.state === "exited") {
+    status = `${t("dbgExited")} — ${t("exitCode")} ${debugLast.exitCode}`;
+  }
+  if (!status && debug && debug.state === "error") {
+    const diag = (debugLast.diagnostics || [])[debugLast.diagnostics.length - 1];
+    status = `${t("dbgError")}` + (diag
+      ? ` — <span class="loc">${esc(diag.file || "")}:${diag.line || 1} ${esc(diag.code || "")}: ${esc(diag.message || "")}</span>`
+      : "");
+  }
+  els["debug-status"].innerHTML = status || esc(t("dbgIdle"));
+  // Call stack (top frame first) + locals of the selected frame.
+  const frames = (debug && debug.frames) || [];
+  if (!frames.length) {
+    els["debug-stack"].innerHTML = `<div class="debug-empty">${esc(t("dbgNoStack"))}</div>`;
+    els["debug-locals"].innerHTML = `<div class="debug-empty">${esc(t("dbgNoLocals"))}</div>`;
+  } else {
+    const selected = debugSelectedFrame >= 0 && debugSelectedFrame < frames.length
+      ? debugSelectedFrame : frames.length - 1;
+    els["debug-stack"].innerHTML = frames.map((frame, i) => `
+      <button class="debug-row ${i === selected ? "active" : ""}" data-frame="${i}">
+        <span>${esc(frame.function)}</span>
+        <span class="d-loc">${esc(frame.file)}:${frame.line}</span>
+      </button>`).reverse().join("");
+    els["debug-stack"].querySelectorAll("[data-frame]").forEach((row) => {
+      row.addEventListener("click", () => {
+        debugSelectedFrame = Number(row.dataset.frame);
+        const frame = frames[debugSelectedFrame];
+        if (frame && fileByName(frame.file)) {
+          if (frame.file !== project.active) openFile(frame.file, false);
+          editorApi && editorApi.reveal(frame.line || 1, frame.column || 1);
+        }
+        renderDebug();
+      });
+    });
+    const locals = frames[selected].locals || [];
+    els["debug-locals"].innerHTML = locals.length
+      ? locals.map((local) => `
+        <div class="debug-row">
+          <span>${esc(local.name)}${local.param ? ` <span class="d-param">(${esc(t("dbgParam"))})</span>` : ""}</span>
+          <span class="d-val">= ${esc(local.value)}</span>
+        </div>`).join("")
+      : `<div class="debug-empty">${esc(t("dbgNoLocals"))}</div>`;
+  }
+  // Breakpoints list.
+  const bps = breakpointList();
+  els["debug-breakpoints"].innerHTML = bps.length
+    ? bps.map((bp) => `
+      <button class="debug-row" data-bp-file="${esc(bp.file)}" data-bp-line="${bp.line}">
+        <span class="bp-dot">●</span><span>${esc(bp.file)}:${bp.line}</span>
+        <span class="d-loc">✕</span>
+      </button>`).join("")
+    : `<div class="debug-empty">${esc(t("dbgNoBreakpoints"))}</div>`;
+  els["debug-breakpoints"].querySelectorAll("[data-bp-file]").forEach((row) => {
+    row.addEventListener("click", () =>
+      toggleBreakpoint(row.dataset.bpFile, Number(row.dataset.bpLine)));
+  });
+  // Output so far (stdout, then stderr — the VM captures them
+  // separately, so exact interleaving is not recoverable).
+  const out = debugLast
+    ? (debugLast.stdout || "") + (debugLast.stderr || "") : "";
+  els["debug-output"].textContent = out.replace(/\n$/, "");
+}
+function bindDebug() {
+  els["btn-debug-start"].addEventListener("click", () => debugAdvance("entry"));
+  els["btn-debug-continue"].addEventListener("click", () => debugAdvance("continue"));
+  els["btn-debug-step"].addEventListener("click", () => debugAdvance("step"));
+  els["btn-debug-next"].addEventListener("click", () => debugAdvance("next"));
+  els["btn-debug-stop"].addEventListener("click", debugStop);
+  els["btn-debug-bp"].addEventListener("click", () => {
+    const line = editorApi && editorApi.getCursorLine ? editorApi.getCursorLine() : 1;
+    toggleBreakpoint(project.active, line);
+  });
+}
+
 /* ------------------------------------------------------- settings / i18n */
 function applyI18n() {
   document.documentElement.lang = lang;
@@ -1318,7 +1598,7 @@ function applyI18n() {
   document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => { el.placeholder = t(el.dataset.i18nPlaceholder); });
   document.querySelectorAll("[data-studio-version]").forEach((el) => { el.textContent = `v${STUDIO_VERSION}`; });
   els["btn-lang"].textContent = lang === "ar" ? "EN" : "العربية";
-  renderFiles(); renderExamples(); renderProblems();
+  renderFiles(); renderExamples(); renderProblems(); renderDebug();
   if (els["panel-output"].dataset.empty) renderOutputEmpty();
   setWasmState(wasmState);
   setSavedLabel(t("saved") + " ✓");
@@ -1359,24 +1639,12 @@ function bindEvents() {
       else { switchSideView(b.dataset.view); setSidebar(true); }
     }));
   els["btn-new-file"].addEventListener("click", () => createFile(uniqueName("untitled.nx")));
-  els["btn-import"].addEventListener("click", importFromDesktop);
+  els["btn-import"].addEventListener("click", () => els["file-input"].click());
   els["file-input"].addEventListener("change", (e) => {
     importFiles(e.target.files);
     e.target.value = "";
   });
   els["btn-export"].addEventListener("click", exportActive);
-  window.addEventListener("nexa-desktop-menu", (e) => {
-    if (e.detail === "new") createFile(uniqueName("untitled.nx"));
-    else if (e.detail === "open") importFromDesktop();
-    else if (e.detail === "save") exportActive();
-    else if (e.detail === "run") runProgram();
-  });
-  window.addEventListener("nexa-desktop-open-files", (e) => {
-    const files = e.detail || [];
-    if (files.length) {
-      importFiles(files.map((f) => ({ name: f.name, text: async () => f.content })));
-    }
-  });
   els["btn-examples"].addEventListener("click", () => els["examples-modal"].classList.remove("hidden"));
   els["btn-settings"].addEventListener("click", () => els["settings-modal"].classList.remove("hidden"));
   els["btn-find"].addEventListener("click", (e) => editorApi && editorApi.find(e.shiftKey));
@@ -1458,6 +1726,7 @@ async function init() {
 
   bindEvents();
   bindTerminal();
+  bindDebug();
   renderFiles(); renderTabs(); renderExamples(); renderStatusFile();
   renderOutputEmpty(); renderProblems();
   applySettings();
@@ -1477,6 +1746,11 @@ async function init() {
     logLine(`Monaco failed to load (${esc(err && err.message || String(err))}); plain editor fallback active.`);
   }
   editorApi.applySettings();
+  if (editorApi.onGutterClick) {
+    editorApi.onGutterClick((line) => toggleBreakpoint(project.active, line));
+  }
+  refreshDebugDecorations();
+  renderDebug();
   const wait = Math.max(0, 650 - (Date.now() - splashStarted));
   setTimeout(() => els.splash.classList.add("done"), wait);
   loadCompiler();

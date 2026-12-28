@@ -482,3 +482,256 @@ fn main() -> i32 {
   المنصة للبناء/التوقيع (Apple يحتاج Mac، غير متحقق).
 - شبكات UDP وDNS ومهلات TCP، وواجهات `std::gui` محلية.
 - عقد `cpu: N instructions` صار مفروضاً على الـVM لكل مهمة.
+
+## جديد بـ1.0.0: كائنات الـtraits (`&dyn Trait`)
+
+قبل، الـtrait كان إرسالاً ثابتاً بس. هسه تكدر تجمع أنواعاً
+مختلفة بمجموعة وحدة عبر `&dyn Trait` (مؤشر سمين: بيانات +
+vtable)، والإرسال يصير وقت التشغيل على الهدفين VM وnative:
+
+```nexa
+module main;
+
+trait Shape {
+    fn area(self: &Self) -> i64;
+}
+
+struct Square {
+    side: i64,
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+}
+
+impl Shape for Square {
+    fn area(self: &Self) -> i64 {
+        return self.side * self.side;
+    }
+}
+
+impl Shape for Rect {
+    fn area(self: &Self) -> i64 {
+        return self.w * self.h;
+    }
+}
+
+fn main() -> i32 {
+    let square = Square { side: 3 };
+    let rect = Rect { w: 2, h: 5 };
+    let shapes: Vector<&dyn Shape> = [&square, &rect];
+    var total: i64 = 0;
+    for shape in shapes {
+        total += shape.area();
+    }
+    print(total);
+    return 0;
+}
+```
+
+يطبع `19` (متحقق VM وnative). أكو هم `&mut dyn Trait` لطرق
+`&mut self`. بصراحة: ماكو `Box<dyn Trait>` بعد (اللغة ما بيها
+نوع box)، فالكائنات مستعارة بس، و`dyn Trait` وحده بدون `&`
+خطأ. الـtrait غير الآمن للكائنات (طرق عامة أو `Self` بالوسائط/
+النتيجة) يطلع `NX0231`. مثال كامل: `examples/dyn_trait.nx`.
+
+## جديد بـ1.0.0: `async fn` و`await`
+
+```nexa
+module main;
+
+async fn double(x: i64) -> i64 {
+    sleep_ms(1);
+    return x * 2;
+}
+
+async fn quadruple(x: i64) -> i64 {
+    let doubled = await double(x);
+    return doubled * 2;
+}
+
+fn main() -> i32 {
+    print(await double(21));
+    print(await quadruple(10));
+    return 0;
+}
+```
+
+يطبع `42` وبعدين `40` (متحقق VM وnative). انتبه: `async fn`
+**متحمسة (eager)** — النداء نفسه يبدي المهمة فوراً ويرجّع
+مقبض `Task<T>`، و`await` يجمع النتيجة. مو future كسول مثل
+Rust. الـ`await` المتداخل داخل async ثانية يشتغل، و`spawn`
+على async fn نفس الشي. مثال: `examples/async_await.nx`.
+
+والدوال المغلقة صارت تكدر تنادي نفسها (تكرارية) إذا كتبت
+نوعها صراحة، على الهدفين:
+
+```nexa
+module main;
+
+fn main() -> i32 {
+    let fib: fn(i64) -> i64 = |n| {
+        if n < 2 { return n; }
+        return fib(n - 1) + fib(n - 2);
+    };
+    print(fib(15));
+    return 0;
+}
+```
+
+يطبع `610`. حدّ صريح: على الـVM دورة بيئة الدالة المغلقة
+التكرارية ما تُسترجع ذاكرتها.
+
+## جديد بـ1.0.0: HTTPS وويب متزامن
+
+- `std::http` صار يحكي `https://` بشفافية: `http::get_url`
+  ويا إعادة توجيه وفك chunked، و**تحقق حقيقي من الشهادات**
+  (rustls وجذور WebPKI على الـVM، وOpenSSL النظام على native —
+  لازم يكون موجوداً وقت التشغيل). أوضاع `tls_connect_insecure`
+  و`tls_connect_ca` بـ`std::networking` للسيرفرات المحلية/
+  الموقعة ذاتياً، صريحة بالاسم ومو افتراضية أبداً.
+- `std::web`: سيرفر TLS بـ`web::serve_tls` (وWSS)، وتزامن
+  بـ`web::serve_concurrent` (مصنع router ينادى مرة لكل عامل)،
+  وkeep-alive بـHTTP/1.1، وبث WebSocket بـ`web::broadcast`
+  يرسل لكل المتصلين.
+
+هذا المقتطف متحقق من ترجمته (`nexac check`) — هو سيرفر فيبقى
+يشتغل لحد ما توقفه:
+
+```nexa
+module main;
+
+use std::http;
+use std::web;
+
+fn build_router() -> web::Router {
+    var router = web::router();
+    web::get(&mut router, &"/", |req| web::html(&"<h1>hi</h1>"));
+    web::websocket(&mut router, &"/ws", |message| {
+        web::broadcast(message);
+        return f"{message}";
+    });
+    return router;
+}
+
+fn fetch() -> Result<i64, String> {
+    let response = http::get_url(&"https://example.com/")?;
+    return Ok(response.status);
+}
+
+fn main() -> i32 {
+    match web::serve_concurrent(8080, build_router, 4) {
+        Ok(_) => {
+            return 0;
+        }
+        Err(message) => {
+            print(message);
+            return 1;
+        }
+    }
+}
+```
+
+ملاحظة تحقق صريحة: اختبار HTTPS إيجابي ضد CA عامة ما كدر
+يشتغل ببيئة التطوير (البروكسي يعترض TLS)، فالتحقق مثبت
+باختبارات رفض الشهادات الخاطئة ووضع CA-PEM ضد CA محلية.
+
+## جديد بـ1.0.0: قاعدة بيانات وZIP وبيئة وعمليات
+
+- `std::db` — SQLite: مدمجة بالـVM (rusqlite)، وعلى native
+  تُحمّل `libsqlite3` النظام وقت التشغيل. الوسائط مربوطة
+  (prepared) كنصوص TEXT، فما تكدر تحقن SQL أبداً.
+- `std::zip` — NEXA نقية: كتابة stored، وقراءة stored وdeflate
+  ويا فحص CRC، وحماية zip-slip عند الاستخراج. الكتابة بدون
+  ضغط — حدّ صريح.
+- `std::env` — وسائط البرنامج ومتغيرات البيئة والمجلد الحالي
+  ونظام التشغيل/المعمارية.
+- `std::process` — تشغيل برامج خارجية بمصفوفة argv **بدون
+  shell**، فعلامات مثل `;` و`$(...)` بيانات خاملة مو أوامر.
+- `std::test` — مساعدات تأكيد للاختبارات.
+
+```nexa
+module main;
+
+use std::collections;
+use std::db;
+use std::env;
+use std::process;
+use std::zip;
+
+fn main() -> i32 {
+    print(env::os());
+    match db::open(&":memory:") {
+        Ok(database) => {
+            match db::exec0(&database, &"CREATE TABLE t (name TEXT)") {
+                Ok(_) => {}
+                Err(message) => print(message),
+            }
+            var params: Vector<String> = ["sara"];
+            match db::exec(&database, &"INSERT INTO t VALUES (?)", &params) {
+                Ok(_) => {}
+                Err(message) => print(message),
+            }
+            match db::query0(&database, &"SELECT name FROM t") {
+                Ok(rows) => print(db::cell(&rows, 0, 0)),
+                Err(message) => print(message),
+            }
+            db::close(&database);
+        }
+        Err(message) => print(message),
+    }
+    var archive = zip::new_archive();
+    zip::add_text(&mut archive, &"hello.txt", &"hello\n");
+    match zip::write_bytes(&archive) {
+        Ok(bytes) => print(collections::len(&bytes)),
+        Err(message) => print(message),
+    }
+    var argv: Vector<String> = ["echo", "from-process"];
+    match process::run(&argv) {
+        Ok(output) => print(output.stdout),
+        Err(message) => print(message),
+    }
+    return 0;
+}
+```
+
+على لينكس يطبع `linux` وبعدين `sara` وبعدين `122` (حجم
+الأرشيف بالبايت) وبعدين `from-process` — متحقق على الـVM.
+
+## جديد بـ1.0.0: أدوات ونشر
+
+- `nexac fmt` — تنسيق يفهم dyn/async، ويا `--check` للـCI.
+- `nexac test` — دوال `#[test]` ويا مساعدات تأكيد
+  (`assert_eq_i64` وغيرها بدون استيراد)، و`#[should_panic]`
+  للاختبارات اللي لازم تنهار، و`--filter` لتشغيل جزء بس:
+
+```nexa
+module main;
+
+#[test]
+fn adds() {
+    assert_eq_i64(2 + 2, 4, &"addition");
+}
+
+#[test]
+#[should_panic(expected = "boom")]
+fn panics() {
+    panic("boom");
+}
+```
+
+  حطها بـ`tests/math_test.nx` وشغّل `nexac test` — الاثنان
+  ينجحان (متحقق).
+
+- `nexac doc --out-dir docs-out` — صفحة Markdown لكل وحدة من
+  تعليقات `///`.
+- NPMX: حلّال نسخ semver بالتراجع (backtracking)، و
+  `nexac publish` و`nexac search` على فهرس محلي. نشر نفس
+  الاسم+النسخة مرتين مرفوض `NX0912`. بعده ماكو registry
+  مستضاف عام.
+- NEXA Studio 1.0.0: لوحة مصحّح حقيقية (نقاط توقف، خطوة،
+  متغيرات، مكدس نداءات؛ عربي وإنكليزي) وأمثلة dyn/async.
+- وعد الاستقرار للإصدارات 1.x: [stability.md](stability.md).
+  ملاحظات الإصدار الكاملة:
+  [release-notes-v1.0.0.md](release-notes-v1.0.0.md).

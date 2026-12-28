@@ -1,0 +1,1097 @@
+module zip;
+
+// ZIP archives (v1.0.0), implemented in pure NEXA over byte
+// vectors (Vector<i64>, one byte 0..255 per element) on top of
+// the binary filesystem intrinsics. The same code runs on the
+// VM, the native target and in the browser (the *_bytes
+// functions need no filesystem at all).
+//
+//   use std::zip;
+//   var archive = zip::new_archive();
+//   zip::add_text(&mut archive, &"hello.txt", &"hello\n");
+//   zip::add_file(&mut archive, &"data.bin", &"data.bin");
+//   zip::write(&archive, &"out.zip");
+//   match zip::list(&"out.zip") { Ok(entries) => ..., Err(m) => ... }
+//   match zip::read_entry_text(&"out.zip", &"hello.txt") { ... }
+//   zip::extract_all(&"out.zip", &"out-dir");
+//
+// Writing uses the stored method (no compression): archives are
+// valid ZIP readable by unzip / Python zipfile / any other tool,
+// just larger than deflated ones. Reading supports stored and
+// deflate (method 8, the usual ZIP compression) entries, with
+// CRC-32 and size verification on every entry read. Entry names
+// are UTF-8 (flagged as such when writing).
+//
+// Honest limits: no ZIP64 (archives/entries under 4 GiB, at most
+// 65535 entries), no encryption, no multi-disk archives, no
+// compression when writing, timestamps are fixed at 1980-01-01
+// (deterministic output), and whole archives/entries are held in
+// memory as byte vectors. extract_all rejects absolute paths,
+// drive prefixes, backslashes and `..` components (zip-slip
+// protection); if it fails part-way, already-extracted files
+// remain. Non-UTF-8 entry names from other tools decode
+// byte-per-codepoint and may look garbled.
+
+pub struct Entry {
+    pub name: String,
+    pub size: i64,
+    pub compressed_size: i64,
+    pub method: i64,
+    pub crc32: i64,
+    pub is_dir: bool,
+}
+
+pub struct Archive {
+    pub names: Vector<String>,
+    pub contents: Vector<Vector<i64>>,
+}
+
+struct Central {
+    name: String,
+    flags: i64,
+    method: i64,
+    crc: i64,
+    compressed_size: i64,
+    size: i64,
+    local_offset: i64,
+}
+
+// ------------------------------------------------------------------
+// Byte helpers
+// ------------------------------------------------------------------
+
+fn byte_at(bytes: &Vector<i64>, index: i64) -> i64 {
+    if index < 0 || index >= __nexa_vec_len_i64(bytes) {
+        return -1;
+    }
+    return __nexa_vec_get_i64(bytes, index);
+}
+
+fn u16le(bytes: &Vector<i64>, index: i64) -> i64 {
+    let low = byte_at(bytes, index);
+    let high = byte_at(bytes, index + 1);
+    if low < 0 || high < 0 {
+        return -1;
+    }
+    return low | high << 8;
+}
+
+fn u32le(bytes: &Vector<i64>, index: i64) -> i64 {
+    let b0 = byte_at(bytes, index);
+    let b1 = byte_at(bytes, index + 1);
+    let b2 = byte_at(bytes, index + 2);
+    let b3 = byte_at(bytes, index + 3);
+    if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 {
+        return -1;
+    }
+    return b0 | b1 << 8 | b2 << 16 | b3 << 24;
+}
+
+fn push_u16(out: &mut Vector<i64>, value: i64) {
+    __nexa_vec_push_i64(out, value & 255);
+    __nexa_vec_push_i64(out, value >> 8 & 255);
+}
+
+fn push_u32(out: &mut Vector<i64>, value: i64) {
+    __nexa_vec_push_i64(out, value & 255);
+    __nexa_vec_push_i64(out, value >> 8 & 255);
+    __nexa_vec_push_i64(out, value >> 16 & 255);
+    __nexa_vec_push_i64(out, value >> 24 & 255);
+}
+
+fn slice(bytes: &Vector<i64>, start: i64, count: i64) -> Vector<i64> {
+    var out: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < count {
+        __nexa_vec_push_i64(&mut out, __nexa_vec_get_i64(bytes, start + i));
+        i += 1;
+    }
+    return out;
+}
+
+fn copy_bytes(data: &Vector<i64>) -> Vector<i64> {
+    return slice(data, 0, __nexa_vec_len_i64(data));
+}
+
+// CRC-32 (IEEE, the ZIP polynomial), returned as an unsigned
+// 32-bit value in an i64.
+pub fn crc32(bytes: &Vector<i64>) -> i64 {
+    var table: Vector<i64> = [];
+    var n: i64 = 0;
+    while n < 256 {
+        var c = n;
+        var k: i64 = 0;
+        while k < 8 {
+            if c & 1 != 0 {
+                c = 3988292384 ^ c >> 1;
+            } else {
+                c = c >> 1;
+            }
+            k += 1;
+        }
+        __nexa_vec_push_i64(&mut table, c);
+        n += 1;
+    }
+    var crc: i64 = 4294967295;
+    var i: i64 = 0;
+    while i < __nexa_vec_len_i64(bytes) {
+        let index = crc ^ __nexa_vec_get_i64(bytes, i) & 255;
+        crc = __nexa_vec_get_i64(&table, index) ^ crc >> 8;
+        i += 1;
+    }
+    return crc ^ 4294967295;
+}
+
+// ------------------------------------------------------------------
+// UTF-8 encode/decode (entry names and text entries)
+// ------------------------------------------------------------------
+
+fn utf8_encode(text: &String) -> Vector<i64> {
+    var out: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < __nexa_str_len(text) {
+        let cp = __nexa_str_char_at(text, i);
+        if cp < 128 {
+            __nexa_vec_push_i64(&mut out, cp);
+        } else if cp < 2048 {
+            __nexa_vec_push_i64(&mut out, 192 | cp >> 6);
+            __nexa_vec_push_i64(&mut out, 128 | (cp & 63));
+        } else if cp < 65536 {
+            __nexa_vec_push_i64(&mut out, 224 | cp >> 12);
+            __nexa_vec_push_i64(&mut out, 128 | (cp >> 6 & 63));
+            __nexa_vec_push_i64(&mut out, 128 | (cp & 63));
+        } else {
+            __nexa_vec_push_i64(&mut out, 240 | cp >> 18);
+            __nexa_vec_push_i64(&mut out, 128 | (cp >> 12 & 63));
+            __nexa_vec_push_i64(&mut out, 128 | (cp >> 6 & 63));
+            __nexa_vec_push_i64(&mut out, 128 | (cp & 63));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Strict UTF-8 decode; None on invalid/overlong/surrogate input.
+fn utf8_decode(bytes: &Vector<i64>) -> Option<String> {
+    var out: String = "";
+    var chunk: String = "";
+    var i: i64 = 0;
+    let len = __nexa_vec_len_i64(bytes);
+    while i < len {
+        let first = __nexa_vec_get_i64(bytes, i);
+        var cp: i64 = 0;
+        var width: i64 = 0;
+        if first < 128 {
+            cp = first;
+            width = 1;
+        } else if first >= 194 && first <= 223 {
+            cp = first & 31;
+            width = 2;
+        } else if first >= 224 && first <= 239 {
+            cp = first & 15;
+            width = 3;
+        } else if first >= 240 && first <= 244 {
+            cp = first & 7;
+            width = 4;
+        } else {
+            return None;
+        }
+        if i + width > len {
+            return None;
+        }
+        var j: i64 = 1;
+        while j < width {
+            let cont = __nexa_vec_get_i64(bytes, i + j);
+            if cont < 128 || cont > 191 {
+                return None;
+            }
+            cp = cp << 6 | (cont & 63);
+            j += 1;
+        }
+        // Overlong forms, surrogates and out-of-range codepoints.
+        if width == 2 && cp < 128 {
+            return None;
+        }
+        if width == 3 && cp < 2048 {
+            return None;
+        }
+        if width == 4 && (cp < 65536 || cp > 1114111) {
+            return None;
+        }
+        if cp >= 55296 && cp <= 57343 {
+            return None;
+        }
+        chunk = __nexa_str_concat(&chunk, &__nexa_char_to_string(cp as char));
+        if __nexa_str_len(&chunk) >= 1024 {
+            out = __nexa_str_concat(&out, &chunk);
+            chunk = "";
+        }
+        i += width;
+    }
+    return Some(__nexa_str_concat(&out, &chunk));
+}
+
+// Entry-name decode: strict UTF-8, falling back to
+// byte-per-codepoint for legacy non-UTF-8 names.
+fn decode_name(bytes: &Vector<i64>) -> String {
+    match utf8_decode(bytes) {
+        Some(name) => name,
+        None => {
+            var out: String = "";
+            var i: i64 = 0;
+            while i < __nexa_vec_len_i64(bytes) {
+                let byte = __nexa_vec_get_i64(bytes, i);
+                out = __nexa_str_concat(&out, &__nexa_char_to_string(byte as char));
+                i += 1;
+            }
+            out
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Writing
+// ------------------------------------------------------------------
+
+pub fn new_archive() -> Archive {
+    var names: Vector<String> = [];
+    var contents: Vector<Vector<i64>> = [];
+    return Archive { names: names, contents: contents };
+}
+
+// A safe archive-relative name, or an error message. Rejects
+// empty names, absolute paths, drive prefixes, backslashes and
+// `.`/`..`/empty components (one trailing slash for directories
+// is allowed).
+fn validate_name(name: &String) -> Option<String> {
+    let len = __nexa_str_len(name);
+    if len == 0 {
+        return Some("zip entry name is empty");
+    }
+    if __nexa_str_starts_with(name, &"/") {
+        return Some("zip entry name must be relative, not absolute");
+    }
+    if __nexa_str_contains(name, &"\\") {
+        return Some("zip entry name must use '/' separators, not backslashes");
+    }
+    if len >= 2 && __nexa_str_char_at(name, 1) == 58 {
+        return Some("zip entry name must not start with a drive prefix");
+    }
+    let parts = __nexa_str_split(name, &"/");
+    var i: i64 = 0;
+    while i < __nexa_vec_len_str(&parts) {
+        let part = __nexa_vec_get_str(&parts, i);
+        let last = i == __nexa_vec_len_str(&parts) - 1;
+        if part == ".." || part == "." {
+            return Some("zip entry name must not contain '.' or '..' components");
+        }
+        if part == "" && !last {
+            return Some("zip entry name must not contain empty components");
+        }
+        i += 1;
+    }
+    return None;
+}
+
+pub fn add_bytes(archive: &mut Archive, name: &String, data: &Vector<i64>) {
+    __nexa_vec_push_str(&mut archive.names, __nexa_str_concat(name, &""));
+    var copy: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < __nexa_vec_len_i64(data) {
+        __nexa_vec_push_i64(&mut copy, __nexa_vec_get_i64(data, i));
+        i += 1;
+    }
+    __nexa_vec_push(&mut archive.contents, copy);
+}
+
+pub fn add_text(archive: &mut Archive, name: &String, text: &String) {
+    let bytes = utf8_encode(text);
+    add_bytes(archive, name, &bytes);
+}
+
+pub fn add_dir(archive: &mut Archive, name: &String) {
+    var dir_name = __nexa_str_concat(name, &"");
+    if !__nexa_str_ends_with(&dir_name, &"/") {
+        dir_name = __nexa_str_concat(&dir_name, &"/");
+    }
+    var empty: Vector<i64> = [];
+    add_bytes(archive, &dir_name, &empty);
+}
+
+// Add a file's contents under `name`. The file is read now, so
+// later changes to it do not affect the archive.
+pub fn add_file(archive: &mut Archive, name: &String, path: &String) -> Result<Unit, String> {
+    match __nexa_fs_read_bytes(path) {
+        Ok(bytes) => {
+            add_bytes(archive, name, &bytes);
+            Ok(())
+        }
+        Err(message) => Err(message),
+    }
+}
+
+// Serialize the archive (stored entries, fixed 1980-01-01
+// timestamps, so the same archive always produces the same
+// bytes).
+pub fn write_bytes(archive: &Archive) -> Result<Vector<i64>, String> {
+    let count = __nexa_vec_len_str(&archive.names);
+    if count > 65535 {
+        return Err("too many zip entries (ZIP64 is not supported)");
+    }
+    var out: Vector<i64> = [];
+    var offsets: Vector<i64> = [];
+    var crcs: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < count {
+        let name = __nexa_vec_get_str(&archive.names, i);
+        match validate_name(&name) {
+            Some(message) => {
+                return Err(message);
+            }
+            None => {}
+        }
+        var j: i64 = 0;
+        while j < i {
+            if __nexa_vec_get_str(&archive.names, j) == name {
+                return Err(__nexa_str_concat(&"duplicate zip entry name: ", &name));
+            }
+            j += 1;
+        }
+        let data = copy_bytes(&archive.contents[i]);
+        let size = __nexa_vec_len_i64(&data);
+        if size >= 4294967295 {
+            return Err("zip entry too large (ZIP64 is not supported)");
+        }
+        let name_bytes = utf8_encode(&name);
+        if __nexa_vec_len_i64(&name_bytes) > 65535 {
+            return Err("zip entry name too long");
+        }
+        let crc = crc32(&data);
+        __nexa_vec_push_i64(&mut offsets, __nexa_vec_len_i64(&out));
+        __nexa_vec_push_i64(&mut crcs, crc);
+        push_u32(&mut out, 67324752);
+        // local file header signature
+        push_u16(&mut out, 20);
+        // version needed
+        push_u16(&mut out, 2048);
+        // flags: UTF-8 names
+        push_u16(&mut out, 0);
+        // method: stored
+        push_u16(&mut out, 0);
+        // mod time
+        push_u16(&mut out, 33);
+        // mod date: 1980-01-01
+        push_u32(&mut out, crc);
+        push_u32(&mut out, size);
+        push_u32(&mut out, size);
+        push_u16(&mut out, __nexa_vec_len_i64(&name_bytes));
+        push_u16(&mut out, 0);
+        // extra length
+        var k: i64 = 0;
+        while k < __nexa_vec_len_i64(&name_bytes) {
+            __nexa_vec_push_i64(&mut out, __nexa_vec_get_i64(&name_bytes, k));
+            k += 1;
+        }
+        k = 0;
+        while k < size {
+            __nexa_vec_push_i64(&mut out, __nexa_vec_get_i64(&data, k));
+            k += 1;
+        }
+        i += 1;
+    }
+    let central_offset = __nexa_vec_len_i64(&out);
+    if central_offset >= 4294967295 {
+        return Err("zip archive too large (ZIP64 is not supported)");
+    }
+    i = 0;
+    while i < count {
+        let name = __nexa_vec_get_str(&archive.names, i);
+        let data = copy_bytes(&archive.contents[i]);
+        let size = __nexa_vec_len_i64(&data);
+        let name_bytes = utf8_encode(&name);
+        let is_dir = __nexa_str_ends_with(&name, &"/");
+        push_u32(&mut out, 33639248);
+        // central directory signature
+        push_u16(&mut out, 788);
+        // version made by: Unix, 2.0
+        push_u16(&mut out, 20);
+        // version needed
+        push_u16(&mut out, 2048);
+        // flags: UTF-8 names
+        push_u16(&mut out, 0);
+        // method: stored
+        push_u16(&mut out, 0);
+        // mod time
+        push_u16(&mut out, 33);
+        // mod date: 1980-01-01
+        push_u32(&mut out, __nexa_vec_get_i64(&crcs, i));
+        push_u32(&mut out, size);
+        push_u32(&mut out, size);
+        push_u16(&mut out, __nexa_vec_len_i64(&name_bytes));
+        push_u16(&mut out, 0);
+        // extra length
+        push_u16(&mut out, 0);
+        // comment length
+        push_u16(&mut out, 0);
+        // disk number start
+        push_u16(&mut out, 0);
+        // internal attributes
+        if is_dir {
+            push_u32(&mut out, 1106051088);
+            // (0o40775 << 16) | 0x10
+        } else {
+            push_u32(&mut out, 2175008768);
+            // 0o100644 << 16
+        }
+        push_u32(&mut out, __nexa_vec_get_i64(&offsets, i));
+        var k: i64 = 0;
+        while k < __nexa_vec_len_i64(&name_bytes) {
+            __nexa_vec_push_i64(&mut out, __nexa_vec_get_i64(&name_bytes, k));
+            k += 1;
+        }
+        i += 1;
+    }
+    let central_size = __nexa_vec_len_i64(&out) - central_offset;
+    push_u32(&mut out, 101010256);
+    // end of central directory
+    push_u16(&mut out, 0);
+    // disk number
+    push_u16(&mut out, 0);
+    // central directory disk
+    push_u16(&mut out, count);
+    push_u16(&mut out, count);
+    push_u32(&mut out, central_size);
+    push_u32(&mut out, central_offset);
+    push_u16(&mut out, 0);
+    // comment length
+    return Ok(out);
+}
+
+pub fn write(archive: &Archive, path: &String) -> Result<Unit, String> {
+    match write_bytes(archive) {
+        Ok(bytes) => __nexa_fs_write_bytes(path, &bytes),
+        Err(message) => Err(message),
+    }
+}
+
+// ------------------------------------------------------------------
+// Reading
+// ------------------------------------------------------------------
+
+fn parse_central(bytes: &Vector<i64>) -> Result<Vector<Central>, String> {
+    let len = __nexa_vec_len_i64(bytes);
+    if len < 22 {
+        return Err("not a zip archive (file too small)");
+    }
+    // Find the end-of-central-directory record, scanning back over
+    // a possible archive comment (up to 65535 bytes).
+    var eocd: i64 = -1;
+    var start = len - 22;
+    var earliest = len - 22 - 65535;
+    if earliest < 0 {
+        earliest = 0;
+    }
+    var pos = start;
+    while pos >= earliest {
+        if u32le(bytes, pos) == 101010256 && pos + 22 + u16le(bytes, pos + 20) == len {
+            eocd = pos;
+            break;
+        }
+        pos -= 1;
+    }
+    if eocd < 0 {
+        return Err("not a zip archive (no end-of-central-directory record)");
+    }
+    if u16le(bytes, eocd + 4) != 0 || u16le(bytes, eocd + 6) != 0 {
+        return Err("multi-disk zip archives are not supported");
+    }
+    let count = u16le(bytes, eocd + 10);
+    if count == 65535 {
+        return Err("ZIP64 archives are not supported");
+    }
+    let central_size = u32le(bytes, eocd + 12);
+    let central_offset = u32le(bytes, eocd + 16);
+    if central_size == 4294967295 || central_offset == 4294967295 {
+        return Err("ZIP64 archives are not supported");
+    }
+    if central_offset + central_size > len {
+        return Err("corrupt zip archive (central directory out of bounds)");
+    }
+    var entries: Vector<Central> = [];
+    var cursor = central_offset;
+    var i: i64 = 0;
+    while i < count {
+        if u32le(bytes, cursor) != 33639248 {
+            return Err("corrupt zip archive (bad central directory entry)");
+        }
+        let flags = u16le(bytes, cursor + 8);
+        let method = u16le(bytes, cursor + 10);
+        let crc = u32le(bytes, cursor + 16);
+        let compressed_size = u32le(bytes, cursor + 20);
+        let size = u32le(bytes, cursor + 24);
+        let name_len = u16le(bytes, cursor + 28);
+        let extra_len = u16le(bytes, cursor + 30);
+        let comment_len = u16le(bytes, cursor + 32);
+        let local_offset = u32le(bytes, cursor + 42);
+        if compressed_size == 4294967295 || size == 4294967295 || local_offset == 4294967295 {
+            return Err("ZIP64 archives are not supported");
+        }
+        if cursor + 46 + name_len + extra_len + comment_len > len {
+            return Err("corrupt zip archive (central directory entry truncated)");
+        }
+        let name_bytes = slice(bytes, cursor + 46, name_len);
+        __nexa_vec_push(&mut entries, Central { name: decode_name(&name_bytes), flags: flags, method: method, crc: crc, compressed_size: compressed_size, size: size, local_offset: local_offset });
+        cursor += 46 + name_len + extra_len + comment_len;
+        i += 1;
+    }
+    return Ok(entries);
+}
+
+pub fn list_bytes(bytes: &Vector<i64>) -> Result<Vector<Entry>, String> {
+    match parse_central(bytes) {
+        Ok(centrals) => {
+            var entries: Vector<Entry> = [];
+            var i: i64 = 0;
+            while i < __nexa_vec_len(&centrals) {
+                __nexa_vec_push(&mut entries, Entry { name: __nexa_str_concat(&centrals[i].name, &""), size: centrals[i].size, compressed_size: centrals[i].compressed_size, method: centrals[i].method, crc32: centrals[i].crc, is_dir: __nexa_str_ends_with(&centrals[i].name, &"/") });
+                i += 1;
+            }
+            Ok(entries)
+        }
+        Err(message) => Err(message),
+    }
+}
+
+pub fn list(path: &String) -> Result<Vector<Entry>, String> {
+    match __nexa_fs_read_bytes(path) {
+        Ok(bytes) => list_bytes(&bytes),
+        Err(message) => Err(message),
+    }
+}
+
+fn read_central_entry(bytes: &Vector<i64>, central: &Central) -> Result<Vector<i64>, String> {
+    if central.flags & 1 != 0 {
+        return Err("encrypted zip entries are not supported");
+    }
+    let offset = central.local_offset;
+    if u32le(bytes, offset) != 67324752 {
+        return Err("corrupt zip archive (bad local file header)");
+    }
+    let name_len = u16le(bytes, offset + 26);
+    let extra_len = u16le(bytes, offset + 28);
+    if name_len < 0 || extra_len < 0 {
+        return Err("corrupt zip archive (truncated local file header)");
+    }
+    let data_start = offset + 30 + name_len + extra_len;
+    if data_start + central.compressed_size > __nexa_vec_len_i64(bytes) {
+        return Err("corrupt zip archive (entry data out of bounds)");
+    }
+    let compressed = slice(bytes, data_start, central.compressed_size);
+    var data: Vector<i64> = [];
+    if central.method == 0 {
+        data = compressed;
+    } else if central.method == 8 {
+        match inflate(&compressed, central.size) {
+            Ok(inflated) => {
+                data = inflated;
+            }
+            Err(message) => {
+                return Err(message);
+            }
+        }
+    } else {
+        return Err(__nexa_str_concat(&"unsupported zip compression method ", &__nexa_int_to_string(central.method)));
+    }
+    if __nexa_vec_len_i64(&data) != central.size {
+        return Err("corrupt zip archive (entry size mismatch)");
+    }
+    if crc32(&data) != central.crc {
+        return Err("corrupt zip archive (entry CRC-32 mismatch)");
+    }
+    return Ok(data);
+}
+
+pub fn read_entry_bytes(bytes: &Vector<i64>, name: &String) -> Result<Vector<i64>, String> {
+    match parse_central(bytes) {
+        Ok(centrals) => {
+            var i: i64 = 0;
+            while i < __nexa_vec_len(&centrals) {
+                if centrals[i].name == *name {
+                    return read_central_entry(bytes, &centrals[i]);
+                }
+                i += 1;
+            }
+            Err(__nexa_str_concat(&"zip entry not found: ", name))
+        }
+        Err(message) => Err(message),
+    }
+}
+
+pub fn read_entry(path: &String, name: &String) -> Result<Vector<i64>, String> {
+    match __nexa_fs_read_bytes(path) {
+        Ok(bytes) => read_entry_bytes(&bytes, name),
+        Err(message) => Err(message),
+    }
+}
+
+pub fn read_entry_text(path: &String, name: &String) -> Result<String, String> {
+    match read_entry(path, name) {
+        Ok(bytes) => {
+            match utf8_decode(&bytes) {
+                Some(text) => Ok(text),
+                None => Err("zip entry is not valid UTF-8 text"),
+            }
+        }
+        Err(message) => Err(message),
+    }
+}
+
+// Extract every entry under `dir` (created if needed), returning
+// how many files were written. Entry names are validated before
+// anything is written for that entry: absolute paths, drive
+// prefixes, backslashes and `..` components are rejected, so an
+// archive cannot write outside `dir` (zip-slip protection).
+pub fn extract_all(path: &String, dir: &String) -> Result<i64, String> {
+    match __nexa_fs_read_bytes(path) {
+        Ok(bytes) => extract_all_bytes(&bytes, dir),
+        Err(message) => Err(message),
+    }
+}
+
+pub fn extract_all_bytes(bytes: &Vector<i64>, dir: &String) -> Result<i64, String> {
+    match parse_central(bytes) {
+        Ok(centrals) => {
+            match __nexa_fs_mkdir_all(dir) {
+                Ok(_) => {}
+                Err(message) => {
+                    return Err(message);
+                }
+            }
+            var written: i64 = 0;
+            var i: i64 = 0;
+            while i < __nexa_vec_len(&centrals) {
+                match validate_name(&centrals[i].name) {
+                    Some(message) => {
+                        return Err(__nexa_str_concat(&__nexa_str_concat(&"refusing to extract unsafe zip entry ", &centrals[i].name), &__nexa_str_concat(&": ", &message)));
+                    }
+                    None => {}
+                }
+                var target = __nexa_str_concat(dir, &"/");
+                target = __nexa_str_concat(&target, &centrals[i].name);
+                if __nexa_str_ends_with(&centrals[i].name, &"/") {
+                    match __nexa_fs_mkdir_all(&target) {
+                        Ok(_) => {}
+                        Err(message) => {
+                            return Err(message);
+                        }
+                    }
+                } else {
+                    // Create the parent directory chain.
+                    var slash: i64 = -1;
+                    var k: i64 = 0;
+                    while k < __nexa_str_len(&target) {
+                        if __nexa_str_char_at(&target, k) == 47 {
+                            slash = k;
+                        }
+                        k += 1;
+                    }
+                    if slash > 0 {
+                        let parent = __nexa_str_substr(&target, 0, slash);
+                        match __nexa_fs_mkdir_all(&parent) {
+                            Ok(_) => {}
+                            Err(message) => {
+                                return Err(message);
+                            }
+                        }
+                    }
+                    match read_central_entry(bytes, &centrals[i]) {
+                        Ok(data) => {
+                            match __nexa_fs_write_bytes(&target, &data) {
+                                Ok(_) => {
+                                    written += 1;
+                                }
+                                Err(message) => {
+                                    return Err(message);
+                                }
+                            }
+                        }
+                        Err(message) => {
+                            return Err(message);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            Ok(written)
+        }
+        Err(message) => Err(message),
+    }
+}
+
+// ------------------------------------------------------------------
+// Inflate (RFC 1951 deflate decompression)
+// ------------------------------------------------------------------
+
+struct BitReader {
+    data: Vector<i64>,
+    pos: i64,
+    bitbuf: i64,
+    bitcnt: i64,
+    failed: bool,
+}
+
+fn read_bits(reader: &mut BitReader, count: i64) -> i64 {
+    while reader.bitcnt < count {
+        if reader.pos >= __nexa_vec_len_i64(&reader.data) {
+            reader.failed = true;
+            return 0;
+        }
+        reader.bitbuf = reader.bitbuf | __nexa_vec_get_i64(&reader.data, reader.pos) << reader.bitcnt;
+        reader.pos += 1;
+        reader.bitcnt += 8;
+    }
+    let value = reader.bitbuf & (1 << count) - 1;
+    reader.bitbuf = reader.bitbuf >> count;
+    reader.bitcnt -= count;
+    return value;
+}
+
+struct Huffman {
+    counts: Vector<i64>,
+    symbols: Vector<i64>,
+    // 0 = complete code, >0 = incomplete, <0 = over-subscribed.
+    left: i64,
+    coded: i64,
+}
+
+fn huffman_build(lengths: &Vector<i64>, start: i64, count: i64) -> Huffman {
+    var counts: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < 16 {
+        __nexa_vec_push_i64(&mut counts, 0);
+        i += 1;
+    }
+    i = 0;
+    while i < count {
+        let len = __nexa_vec_get_i64(lengths, start + i);
+        let current = __nexa_vec_get_i64(&counts, len);
+        __nexa_vec_set_i64(&mut counts, len, current + 1);
+        i += 1;
+    }
+    let coded = count - __nexa_vec_get_i64(&counts, 0);
+    var left: i64 = 1;
+    var len: i64 = 1;
+    while len < 16 {
+        left = left << 1;
+        left -= __nexa_vec_get_i64(&counts, len);
+        if left < 0 {
+            break;
+        }
+        len += 1;
+    }
+    var offsets: Vector<i64> = [];
+    i = 0;
+    while i < 16 {
+        __nexa_vec_push_i64(&mut offsets, 0);
+        i += 1;
+    }
+    len = 1;
+    while len < 15 {
+        let next_offset = __nexa_vec_get_i64(&offsets, len) + __nexa_vec_get_i64(&counts, len);
+        __nexa_vec_set_i64(&mut offsets, len + 1, next_offset);
+        len += 1;
+    }
+    var symbols: Vector<i64> = [];
+    i = 0;
+    while i < count {
+        __nexa_vec_push_i64(&mut symbols, 0);
+        i += 1;
+    }
+    i = 0;
+    while i < count {
+        let symbol_len = __nexa_vec_get_i64(lengths, start + i);
+        if symbol_len != 0 {
+            let offset = __nexa_vec_get_i64(&offsets, symbol_len);
+            __nexa_vec_set_i64(&mut symbols, offset, i);
+            __nexa_vec_set_i64(&mut offsets, symbol_len, offset + 1);
+        }
+        i += 1;
+    }
+    if coded == 0 {
+        left = 0;
+    }
+    return Huffman { counts: counts, symbols: symbols, left: left, coded: coded };
+}
+
+// A Huffman code is usable when complete, or incomplete with a
+// single coded symbol (the one-distance-code case deflate allows).
+fn huffman_usable(huffman: &Huffman) -> bool {
+    if huffman.left < 0 {
+        return false;
+    }
+    if huffman.left > 0 && huffman.coded != 1 {
+        return false;
+    }
+    return true;
+}
+
+fn huffman_decode(reader: &mut BitReader, huffman: &Huffman) -> i64 {
+    var code: i64 = 0;
+    var first: i64 = 0;
+    var index: i64 = 0;
+    var len: i64 = 1;
+    while len < 16 {
+        code = code | read_bits(reader, 1);
+        if reader.failed {
+            return -1;
+        }
+        let count = __nexa_vec_get_i64(&huffman.counts, len);
+        if code - count < first {
+            return __nexa_vec_get_i64(&huffman.symbols, index + code - first);
+        }
+        index += count;
+        first = first + count << 1;
+        code = code << 1;
+        len += 1;
+    }
+    return -1;
+}
+
+fn length_bases() -> Vector<i64> {
+    return [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+}
+
+fn length_extra() -> Vector<i64> {
+    return [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+}
+
+fn dist_bases() -> Vector<i64> {
+    return [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+}
+
+fn dist_extra() -> Vector<i64> {
+    return [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+}
+
+fn inflate_block(reader: &mut BitReader, out: &mut Vector<i64>, expected: i64, lit: &Huffman, dist: &Huffman) -> bool {
+    let bases = length_bases();
+    let extras = length_extra();
+    let dists = dist_bases();
+    let dist_extras = dist_extra();
+    while true {
+        let symbol = huffman_decode(reader, lit);
+        if symbol < 0 {
+            return false;
+        }
+        if symbol < 256 {
+            __nexa_vec_push_i64(out, symbol);
+            if __nexa_vec_len_i64(out) > expected {
+                return false;
+            }
+        } else if symbol == 256 {
+            return true;
+        } else {
+            if symbol > 285 {
+                return false;
+            }
+            let length_index = symbol - 257;
+            var length = __nexa_vec_get_i64(&bases, length_index);
+            let extra = __nexa_vec_get_i64(&extras, length_index);
+            if extra > 0 {
+                length += read_bits(reader, extra);
+            }
+            let dist_symbol = huffman_decode(reader, dist);
+            if dist_symbol < 0 || dist_symbol > 29 {
+                return false;
+            }
+            var distance = __nexa_vec_get_i64(&dists, dist_symbol);
+            let dist_extra_bits = __nexa_vec_get_i64(&dist_extras, dist_symbol);
+            if dist_extra_bits > 0 {
+                distance += read_bits(reader, dist_extra_bits);
+            }
+            if reader.failed || distance > __nexa_vec_len_i64(out) {
+                return false;
+            }
+            var copied: i64 = 0;
+            while copied < length {
+                let from = __nexa_vec_len_i64(out) - distance;
+                __nexa_vec_push_i64(out, __nexa_vec_get_i64(out, from));
+                copied += 1;
+            }
+            if __nexa_vec_len_i64(out) > expected {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+fn fixed_tables() -> Vector<Huffman> {
+    var lit_lengths: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < 288 {
+        if i < 144 {
+            __nexa_vec_push_i64(&mut lit_lengths, 8);
+        } else if i < 256 {
+            __nexa_vec_push_i64(&mut lit_lengths, 9);
+        } else if i < 280 {
+            __nexa_vec_push_i64(&mut lit_lengths, 7);
+        } else {
+            __nexa_vec_push_i64(&mut lit_lengths, 8);
+        }
+        i += 1;
+    }
+    var dist_lengths: Vector<i64> = [];
+    i = 0;
+    while i < 32 {
+        __nexa_vec_push_i64(&mut dist_lengths, 5);
+        i += 1;
+    }
+    var tables: Vector<Huffman> = [];
+    __nexa_vec_push(&mut tables, huffman_build(&lit_lengths, 0, 288));
+    __nexa_vec_push(&mut tables, huffman_build(&dist_lengths, 0, 32));
+    return tables;
+}
+
+fn dynamic_tables(reader: &mut BitReader) -> Vector<Huffman> {
+    var tables: Vector<Huffman> = [];
+    let hlit = read_bits(reader, 5) + 257;
+    let hdist = read_bits(reader, 5) + 1;
+    let hclen = read_bits(reader, 4) + 4;
+    if reader.failed || hlit > 286 || hdist > 30 {
+        return tables;
+    }
+    let order: Vector<i64> = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    var code_lengths: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < 19 {
+        __nexa_vec_push_i64(&mut code_lengths, 0);
+        i += 1;
+    }
+    i = 0;
+    while i < hclen {
+        let index = __nexa_vec_get_i64(&order, i);
+        __nexa_vec_set_i64(&mut code_lengths, index, read_bits(reader, 3));
+        i += 1;
+    }
+    let code_huffman = huffman_build(&code_lengths, 0, 19);
+    if reader.failed || !huffman_usable(&code_huffman) || code_huffman.coded == 0 {
+        return tables;
+    }
+    let total = hlit + hdist;
+    var lengths: Vector<i64> = [];
+    i = 0;
+    while i < total {
+        __nexa_vec_push_i64(&mut lengths, 0);
+        i += 1;
+    }
+    var index: i64 = 0;
+    while index < total {
+        let symbol = huffman_decode(reader, &code_huffman);
+        if symbol < 0 {
+            return tables;
+        }
+        if symbol < 16 {
+            __nexa_vec_set_i64(&mut lengths, index, symbol);
+            index += 1;
+        } else if symbol == 16 {
+            if index == 0 {
+                return tables;
+            }
+            let previous = __nexa_vec_get_i64(&lengths, index - 1);
+            let repeat = 3 + read_bits(reader, 2);
+            if index + repeat > total {
+                return tables;
+            }
+            var k: i64 = 0;
+            while k < repeat {
+                __nexa_vec_set_i64(&mut lengths, index, previous);
+                index += 1;
+                k += 1;
+            }
+        } else if symbol == 17 {
+            let repeat = 3 + read_bits(reader, 3);
+            if index + repeat > total {
+                return tables;
+            }
+            index += repeat;
+        } else {
+            let repeat = 11 + read_bits(reader, 7);
+            if index + repeat > total {
+                return tables;
+            }
+            index += repeat;
+        }
+        if reader.failed {
+            return tables;
+        }
+    }
+    if __nexa_vec_get_i64(&lengths, 256) == 0 {
+        return tables;
+    }
+    let lit = huffman_build(&lengths, 0, hlit);
+    let dist = huffman_build(&lengths, hlit, hdist);
+    if !huffman_usable(&lit) || !huffman_usable(&dist) {
+        return tables;
+    }
+    __nexa_vec_push(&mut tables, lit);
+    __nexa_vec_push(&mut tables, dist);
+    return tables;
+}
+
+// Decompress a raw deflate stream; `expected` is the exact
+// uncompressed size from the central directory and caps the
+// output (a stream producing more is corrupt, not a zip bomb
+// we keep inflating).
+fn inflate(data: &Vector<i64>, expected: i64) -> Result<Vector<i64>, String> {
+    var reader = BitReader { data: slice(data, 0, __nexa_vec_len_i64(data)), pos: 0, bitbuf: 0, bitcnt: 0, failed: false };
+    var out: Vector<i64> = [];
+    while true {
+        let final_block = read_bits(&mut reader, 1);
+        let block_type = read_bits(&mut reader, 2);
+        if reader.failed {
+            return Err("corrupt deflate stream (unexpected end)");
+        }
+        if block_type == 0 {
+            // Stored: skip to a byte boundary, then LEN/NLEN.
+            let drop = reader.bitcnt % 8;
+            reader.bitbuf = reader.bitbuf >> drop;
+            reader.bitcnt -= drop;
+            let length = read_bits(&mut reader, 16);
+            let complement = read_bits(&mut reader, 16);
+            if reader.failed || length != complement ^ 65535 {
+                return Err("corrupt deflate stream (bad stored block)");
+            }
+            var i: i64 = 0;
+            while i < length {
+                __nexa_vec_push_i64(&mut out, read_bits(&mut reader, 8));
+                i += 1;
+            }
+            if reader.failed || __nexa_vec_len_i64(&out) > expected {
+                return Err("corrupt deflate stream (stored block overruns)");
+            }
+        } else if block_type == 1 || block_type == 2 {
+            var tables: Vector<Huffman> = [];
+            if block_type == 1 {
+                tables = fixed_tables();
+            } else {
+                tables = dynamic_tables(&mut reader);
+            }
+            if __nexa_vec_len(&tables) != 2 {
+                return Err("corrupt deflate stream (bad Huffman tables)");
+            }
+            if !inflate_block(&mut reader, &mut out, expected, &tables[0], &tables[1]) {
+                return Err("corrupt deflate stream");
+            }
+        } else {
+            return Err("corrupt deflate stream (reserved block type)");
+        }
+        if final_block == 1 {
+            break;
+        }
+    }
+    if __nexa_vec_len_i64(&out) != expected {
+        return Err("corrupt deflate stream (size mismatch)");
+    }
+    return Ok(out);
+}

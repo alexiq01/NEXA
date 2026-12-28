@@ -461,25 +461,10 @@ impl Parser {
         let start = self.current().span.start;
         let attributes = self.parse_attributes()?;
         let public = self.eat(&TokenKind::Pub);
-        // `async fn` is not part of the language: concurrency is
-        // `task fn` + `spawn`/`await` (plus `await_timeout` and
-        // channel timeouts). Say so instead of a bare parse error.
-        if matches!(self.kind(), TokenKind::Ident(name) if name == "async") {
-            let span = self.current().span;
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "NX0105",
-                    "`async fn` is not supported in NEXA".to_owned(),
-                    span,
-                )
-                .with_help(
-                    "declare a `task fn`, start it with `spawn`, and collect it with `await` or `handle.await_timeout(ms)`",
-                ),
-            );
-            return Err(());
-        }
+        let is_async_item = matches!(self.kind(), TokenKind::Ident(name) if name == "async");
         let kind = match self.kind() {
             TokenKind::Fn | TokenKind::Task => ItemKind::Fn(self.parse_fn_decl()?),
+            TokenKind::Ident(_) if is_async_item => ItemKind::Fn(self.parse_fn_decl()?),
             TokenKind::Struct => ItemKind::Struct(self.parse_struct_decl()?),
             TokenKind::Enum => ItemKind::Enum(self.parse_enum_decl()?),
             TokenKind::Trait => ItemKind::Trait(self.parse_trait_decl()?),
@@ -494,7 +479,7 @@ impl Parser {
                 self.diagnostics.push(
                     Diagnostic::error("NX0105", format!("expected an item, found {found}"), span)
                         .with_help(
-                        "items are fn, task fn, struct, enum, trait, impl, const, use, resource or extern",
+                        "items are fn, async fn, task fn, struct, enum, trait, impl, const, use, resource or extern",
                     ),
                 );
                 return Err(());
@@ -601,7 +586,41 @@ impl Parser {
     }
 
     fn parse_fn_decl(&mut self) -> PResult<FnDecl> {
+        let async_span = if matches!(self.kind(), TokenKind::Ident(name) if name == "async") {
+            let span = self.current().span;
+            self.advance();
+            Some(span)
+        } else {
+            None
+        };
         let is_task = self.eat(&TokenKind::Task);
+        if is_task {
+            if let Some(span) = async_span {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "NX0105",
+                        "`async task fn` combines two spellings of the same task function"
+                            .to_owned(),
+                        span,
+                    )
+                    .with_help("write either `async fn` (calling it spawns a task) or `task fn` (start it with `spawn`)"),
+                );
+                return Err(());
+            }
+        }
+        // `task async fn` is the same combination in the other order.
+        if is_task && matches!(self.kind(), TokenKind::Ident(name) if name == "async") {
+            let span = self.current().span;
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "NX0105",
+                    "`task async fn` combines two spellings of the same task function".to_owned(),
+                    span,
+                )
+                .with_help("write either `async fn` (calling it spawns a task) or `task fn` (start it with `spawn`)"),
+            );
+            return Err(());
+        }
         self.expect(&TokenKind::Fn)?;
         let name = self.parse_ident()?;
         let generics = self.parse_generics()?;
@@ -610,6 +629,7 @@ impl Parser {
         let body = self.parse_block()?;
         Ok(FnDecl {
             is_task,
+            is_async: async_span.is_some(),
             name,
             generics,
             params,
@@ -870,7 +890,18 @@ impl Parser {
                     _ => None,
                 };
                 let mutable = self.eat(&TokenKind::Mut);
-                let inner = Box::new(self.parse_type()?);
+                let inner = if matches!(self.kind(), TokenKind::Ident(name) if name == "dyn") {
+                    let dyn_start = self.current().span.start;
+                    self.advance();
+                    let trait_path = self.parse_path()?;
+                    let dyn_end = trait_path.span.end;
+                    Box::new(Type {
+                        kind: TypeKind::Dyn { trait_path },
+                        span: Span::new(dyn_start, dyn_end),
+                    })
+                } else {
+                    Box::new(self.parse_type()?)
+                };
                 TypeKind::Reference {
                     lifetime,
                     mutable,
@@ -994,10 +1025,9 @@ impl Parser {
     }
 
     fn parse_named_type(&mut self) -> PResult<TypeKind> {
-        // `dyn Trait` trait objects are not supported: traits are
-        // static bounds (`fn show<T: Area>(x: &T)`), dispatched by
-        // monomorphization with no vtable. Diagnose the intent
-        // instead of failing on the trait name that follows.
+        // Bare `dyn Trait` is unsized and NEXA has no owning box type
+        // yet, so trait objects must be borrowed: `&dyn Trait` /
+        // `&mut dyn Trait` (parsed in the reference arm above).
         if matches!(self.kind(), TokenKind::Ident(name) if name == "dyn") {
             let span = self.current().span;
             self.advance();
@@ -1006,11 +1036,11 @@ impl Parser {
             self.diagnostics.push(
                 Diagnostic::error(
                     "NX0104",
-                    "`dyn Trait` trait objects are not supported in NEXA".to_owned(),
+                    "bare `dyn Trait` cannot be used as a value type".to_owned(),
                     span,
                 )
                 .with_help(
-                    "use a generic trait bound instead, e.g. `fn show<T: Area>(x: &T)`; dispatch is static",
+                    "borrow the trait object: `&dyn Trait` or `&mut dyn Trait`; owned trait objects need a future box type",
                 ),
             );
             return Err(());

@@ -43,6 +43,9 @@
 //!   builtin bounds; user traits are bounds too, `T: MyTrait`)
 //! - `NX0230` trait definition/implementation error (missing, extra or
 //!   mismatched impl method, duplicate impl, unsupported trait shape)
+//! - `NX0231` trait is not object-safe, or invalid `&dyn Trait` use
+//!   (by-value `Self`, `Self` in a signature, `&mut self` method
+//!   through `&dyn`, dereferencing a trait object)
 //! - `NX0401` unsupported foreign ABI (only `extern "C"`)
 //! - `NX0402` type is not FFI-safe in a foreign signature / `repr(C)` struct
 //! - `NX0403` invalid FFI ownership annotation
@@ -71,10 +74,13 @@
 //!   (`fn show<T: Area>(x: &T)`): method calls on `T` resolve through
 //!   the bound, every instantiation must have an `impl Area for Type`,
 //!   and monomorphization rewrites the call to the concrete
-//!   `Type::method`. There are no trait objects (`dyn Trait` is a
-//!   parse diagnostic), no default methods, no associated types and
+//!   `Type::method`. Borrowed trait objects (`&dyn Trait` /
+//!   `&mut dyn Trait`) dispatch through a vtable when the trait is
+//!   object-safe (`NX0231`); bare/owned `dyn Trait` needs a future
+//!   box type. There are no default methods, no associated types and
 //!   no generic traits; impls are validated against the trait
-//!   (`NX0230`).
+//!   (`NX0230`). `async fn` is an eager task function: calling it
+//!   spawns a task and returns `Task<T>`, collected with `await`.
 //! - Closures (`|x| expr`, `|x| { stmts }`) capture by value: `Copy`
 //!   captures are copied, other captures are moved into the closure
 //!   environment, and reference captures capture the reference. A
@@ -150,6 +156,7 @@ pub struct FunctionInfo {
     pub params: Vec<ParamInfo>,
     pub ret: Ty,
     pub is_task: bool,
+    pub is_async: bool,
     pub generics: Vec<String>,
     pub span: Span,
     /// Declared in an `extern "C"` block (no NEXA body).
@@ -217,6 +224,20 @@ pub struct ClosureInfo {
     pub params: Vec<(String, Ty, bool)>, // name, type, mutable
     pub ret: Ty,
     pub captures: Vec<CaptureInfo>,
+    /// For a recursive closure (`let fib: fn(i64) -> i64 = |n| ... fib ...`),
+    /// the binding name captured from its own environment slot.
+    pub recursive_name: Option<String>,
+}
+
+/// A recorded `&Concrete` -> `&dyn Trait` coercion at an expected-type
+/// site, for HIR lowering (fat-pointer construction).
+#[derive(Debug, Clone)]
+pub struct DynCoercionInfo {
+    pub trait_name: String,
+    /// Pointee type of the source reference (`Circle`, or `dyn Trait`
+    /// for a `&mut dyn` -> `&dyn` reborrow).
+    pub concrete_ty: Ty,
+    pub mutable: bool,
 }
 
 #[derive(Debug, Default)]
@@ -233,6 +254,8 @@ pub struct SemanticResult {
     pub methods: HashMap<String, Vec<FunctionInfo>>,
     /// Resolved closure signatures/captures keyed by closure span.
     pub closures: HashMap<(u32, u32), ClosureInfo>,
+    /// `&dyn Trait` coercions keyed by the coerced expression span.
+    pub dyn_coercions: HashMap<(u32, u32), DynCoercionInfo>,
 }
 
 impl SemanticResult {
@@ -284,6 +307,7 @@ pub fn analyze(program: &Program) -> SemanticResult {
         definitions,
         methods,
         closures: analyzer.closures,
+        dyn_coercions: analyzer.dyn_coercions,
     }
 }
 
@@ -332,6 +356,7 @@ struct FnSig {
     params: Vec<(String, Ty, bool)>, // name, type, mutable
     ret: Ty,
     is_task: bool,
+    is_async: bool,
     generics: Vec<String>,
     /// Bounds per generic parameter (`Ord`/`Eq`/user traits).
     bounds: Vec<(String, Vec<Bound>)>,
@@ -358,6 +383,7 @@ impl FnSig {
             params,
             ret,
             is_task,
+            is_async: false,
             generics,
             bounds: Vec::new(),
             span,
@@ -396,6 +422,7 @@ impl FunctionInfo {
                 .collect(),
             ret: sig.ret.clone(),
             is_task: sig.is_task,
+            is_async: sig.is_async,
             generics: sig.generics.clone(),
             span: sig.span,
             is_extern: sig.is_extern,
@@ -462,6 +489,7 @@ impl Symbol {
     fn kind(&self) -> &'static str {
         match self {
             Self::Fn(sig) if sig.is_task => "task function",
+            Self::Fn(sig) if sig.is_async => "async function",
             Self::Fn(_) => "function",
             Self::Struct { .. } => "struct",
             Self::Enum { .. } => "enum",
@@ -508,6 +536,14 @@ struct Analyzer {
     unsafe_depth: usize,
     expr_types: HashMap<(u32, u32), Ty>,
     type_types: HashMap<(u32, u32), Ty>,
+    dyn_coercions: HashMap<(u32, u32), DynCoercionInfo>,
+    /// `dyn Trait` uses recorded during collection, validated for
+    /// object safety once every trait definition is filled.
+    dyn_uses: Vec<(String, Span)>,
+    dyn_validated: Vec<String>,
+    traits_filled: bool,
+    /// Name of the recursive-closure binding currently being checked.
+    recursive_closure_name: Option<String>,
 }
 
 impl Analyzer {
@@ -808,6 +844,78 @@ impl Analyzer {
             }
         }
         self.validate_repr_c_structs();
+        self.traits_filled = true;
+        let uses = std::mem::take(&mut self.dyn_uses);
+        for (name, span) in uses {
+            self.validate_object_safety(&name, span);
+        }
+    }
+
+    /// Object safety for `&dyn Trait`: every method takes
+    /// `self: &Self` / `self: &mut Self`, and `Self` appears nowhere
+    /// else in the signature. Reported once per trait as `NX0231`.
+    fn validate_object_safety(&mut self, trait_name: &str, span: Span) {
+        fn mentions_self(ty: &Ty, trait_name: &str) -> bool {
+            match ty {
+                Ty::Named { name, args } => {
+                    name == trait_name || args.iter().any(|a| mentions_self(a, trait_name))
+                }
+                Ty::Reference { inner, .. }
+                | Ty::Pointer { inner, .. }
+                | Ty::Array { element: inner, .. }
+                | Ty::Range { element: inner, .. }
+                | Ty::TaskHandle(inner) => mentions_self(inner, trait_name),
+                Ty::Tuple(items) => items.iter().any(|t| mentions_self(t, trait_name)),
+                Ty::Fn { params, ret, .. } | Ty::FnPointer { params, ret, .. } => {
+                    params.iter().any(|t| mentions_self(t, trait_name))
+                        || mentions_self(ret, trait_name)
+                }
+                _ => false,
+            }
+        }
+        if self.dyn_validated.iter().any(|n| n == trait_name) {
+            return;
+        }
+        let Some(Symbol::Trait { methods, .. }) = self.symbols.get(trait_name).cloned() else {
+            return; // import / unknown: diagnosed at resolve time
+        };
+        self.dyn_validated.push(trait_name.to_owned());
+        for method in &methods {
+            let receiver_ok = method.params.first().is_some_and(|(name, ty, _)| {
+                name == "self"
+                    && matches!(ty, Ty::Reference { inner, .. }
+                        if matches!(&**inner, Ty::Named { name, args }
+                            if name == trait_name && args.is_empty()))
+            });
+            if !receiver_ok {
+                self.error_help(
+                    "NX0231",
+                    format!(
+                        "trait `{trait_name}` is not object-safe: method `{}` does not take `self: &Self` or `self: &mut Self`",
+                        method.name
+                    ),
+                    span,
+                    "a trait object cannot be passed by value; use a generic bound `T: Trait` for by-value receivers, or change the receiver to `&Self`",
+                );
+                return;
+            }
+            let bad = method.params[1..]
+                .iter()
+                .any(|(_, ty, _)| mentions_self(ty, trait_name))
+                || mentions_self(&method.ret, trait_name);
+            if bad {
+                self.error_help(
+                    "NX0231",
+                    format!(
+                        "trait `{trait_name}` is not object-safe: method `{}` mentions `Self` outside its receiver",
+                        method.name
+                    ),
+                    span,
+                    "vtable dispatch cannot name the concrete type; use a generic bound `T: Trait` instead",
+                );
+                return;
+            }
+        }
     }
 
     // -- FFI (Milestone 6) --------------------------------------------------
@@ -1192,7 +1300,7 @@ impl Analyzer {
                     self.ffi_unsafe_reason(element, true)
                 }
             }
-            Ty::Range { .. } | Ty::TaskHandle(_) | Ty::Fn { .. } => {
+            Ty::Range { .. } | Ty::TaskHandle(_) | Ty::Fn { .. } | Ty::Dyn(_) => {
                 Some("not a C-compatible type")
             }
         }
@@ -1272,6 +1380,7 @@ impl Analyzer {
             )
         });
         sig.bounds = bounds;
+        sig.is_async = decl.is_async;
         sig
     }
 
@@ -1479,6 +1588,14 @@ impl Analyzer {
         let saved_self = self.self_type.replace(self_ty.clone());
         let mut sigs: Vec<FnSig> = Vec::new();
         for method in &decl.methods {
+            if method.is_async {
+                self.error_help(
+                    "NX0217",
+                    "async methods are not supported yet",
+                    method.name.span,
+                    "declare a free `async fn` taking the receiver as a parameter, or a plain method returning a task handle from `spawn`",
+                );
+            }
             let sig = self.fn_sig_with(method, &decl.generics);
             if let Some(name) = &type_name {
                 let entry = self.methods.entry(name.clone()).or_default();
@@ -1628,6 +1745,33 @@ impl Analyzer {
                 params: params.iter().map(|t| self.resolve_type(t)).collect(),
                 ret: Box::new(self.resolve_type(ret)),
             },
+            TypeKind::Dyn { trait_path } => {
+                let name = trait_path.last().to_owned();
+                match self.symbols.get(&name) {
+                    Some(Symbol::Trait { .. }) => {
+                        if self.traits_filled {
+                            self.validate_object_safety(&name, ty.span);
+                        } else {
+                            self.dyn_uses.push((name.clone(), ty.span));
+                        }
+                        Ty::Dyn(name)
+                    }
+                    Some(Symbol::Import { .. }) => Ty::Dyn(name),
+                    Some(_) => {
+                        self.error(
+                            "NX0202",
+                            format!("`{name}` is not a trait, so `dyn {name}` is invalid"),
+                            trait_path.span,
+                        );
+                        Ty::Unknown
+                    }
+                    None if trait_path.segments.len() > 1 => Ty::Dyn(name),
+                    None => {
+                        self.undefined_type_error(&name, trait_path.span);
+                        Ty::Unknown
+                    }
+                }
+            }
         }
     }
 
@@ -2048,7 +2192,12 @@ impl Analyzer {
         let ret_ok = decl.return_type.as_ref().is_some_and(
             |t| matches!(&t.kind, TypeKind::Named { path, .. } if path.last() == "i32"),
         );
-        if decl.is_task || !decl.params.is_empty() || !ret_ok || !decl.generics.is_empty() {
+        if decl.is_task
+            || decl.is_async
+            || !decl.params.is_empty()
+            || !ret_ok
+            || !decl.generics.is_empty()
+        {
             self.error_help(
                 "NX0219",
                 "`main` must be declared as `fn main() -> i32`",
@@ -2310,7 +2459,7 @@ impl Analyzer {
         }
         match bound {
             Bound::Ord => ty.is_orderable(),
-            Bound::Eq => ty.is_equatable() && !contains_closure_ty(ty),
+            Bound::Eq => ty.is_equatable() && !contains_closure_ty(ty) && !ty.contains_dyn(),
             Bound::Trait(trait_name) => {
                 // An imported trait in a single-file check: its impls
                 // live in the merged program the driver builds.
@@ -2451,6 +2600,7 @@ impl Analyzer {
         ty
     }
 
+    #[allow(clippy::too_many_lines)]
     fn check_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
             StmtKind::Let {
@@ -2460,7 +2610,63 @@ impl Analyzer {
                 value,
             } => {
                 let annotation = ty.as_ref().map(|t| self.resolve_type(t));
-                let got = self.check_expr(value, annotation.as_ref());
+                // Recursive closure: `let fib: fn(i64) -> i64 = |n| ... fib ...;`
+                // (or a fully annotated closure) pre-binds the name so
+                // the body can capture itself from its environment.
+                let recursive_ty = match (&value.kind, &annotation) {
+                    (
+                        ExprKind::Closure(_),
+                        Some(Ty::FnPointer {
+                            extern_c: false, ..
+                        }),
+                    ) => annotation.clone(),
+                    (ExprKind::Closure(closure), None)
+                        if closure.params.iter().all(|p| p.ty.is_some())
+                            && closure.return_type.is_some() =>
+                    {
+                        let params = closure
+                            .params
+                            .iter()
+                            .map(|p| self.resolve_type(p.ty.as_ref().unwrap()))
+                            .collect();
+                        let ret = self.resolve_type(closure.return_type.as_ref().unwrap());
+                        Some(Ty::FnPointer {
+                            extern_c: false,
+                            params,
+                            ret: Box::new(ret),
+                        })
+                    }
+                    _ => None,
+                };
+                let prebound = if let Some(rec_ty) = &recursive_ty {
+                    if *mutable {
+                        self.error_help(
+                            "NX0228",
+                            "a recursive closure binding must be immutable",
+                            name.span,
+                            "use `let`, not `var`: reassigning the binding would leave the closure environment pointing at the old closure",
+                        );
+                    }
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.insert(
+                            name.name.clone(),
+                            Binding {
+                                ty: rec_ty.clone(),
+                                mutable: false,
+                            },
+                        );
+                    }
+                    let saved = self.recursive_closure_name.replace(name.name.clone());
+                    let got = self.check_expr(value, Some(rec_ty));
+                    self.recursive_closure_name = saved;
+                    Some(got)
+                } else {
+                    None
+                };
+                let got = match prebound {
+                    Some(got) => got,
+                    None => self.check_expr(value, annotation.as_ref()),
+                };
                 if let Some(expected) = &annotation {
                     if !got.compatible_with(expected) {
                         self.error(
@@ -2581,9 +2787,96 @@ impl Analyzer {
     /// error by itself (callers compare).
     fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
         let ty = self.check_expr_inner(expr, expected);
+        let ty = match expected {
+            Some(expected) => self.maybe_dyn_coerce(expr, ty, expected),
+            None => ty,
+        };
         self.expr_types
             .insert((expr.span.start, expr.span.end), ty.clone());
         ty
+    }
+
+    /// `&Concrete` where `&dyn Trait` is expected (and the `&mut`
+    /// forms): validate the impl and record the coercion for HIR.
+    /// Same-type and `&mut dyn` -> `&dyn` reborrows are recorded too
+    /// (the latter is a fat-pointer copy in the backends).
+    fn maybe_dyn_coerce(&mut self, expr: &Expr, got: Ty, expected: &Ty) -> Ty {
+        let Ty::Reference {
+            mutable: want_mut,
+            inner: want_inner,
+        } = expected
+        else {
+            return got;
+        };
+        let Ty::Dyn(trait_name) = &**want_inner else {
+            return got;
+        };
+        if got.contains_unknown() {
+            return got;
+        }
+        let Ty::Reference {
+            mutable: got_mut,
+            inner: got_inner,
+        } = &got
+        else {
+            return got;
+        };
+        // Already a trait object of this trait.
+        if let Ty::Dyn(got_trait) = &**got_inner {
+            if got_trait == trait_name {
+                if *want_mut && !got_mut {
+                    self.error_help(
+                        "NX0231",
+                        format!("cannot coerce &dyn {trait_name} to &mut dyn {trait_name}"),
+                        expr.span,
+                        "a shared trait object cannot become exclusive; borrow the concrete value mutably instead",
+                    );
+                    return expected.clone();
+                }
+                if *got_mut && !want_mut {
+                    self.dyn_coercions.insert(
+                        (expr.span.start, expr.span.end),
+                        DynCoercionInfo {
+                            trait_name: trait_name.clone(),
+                            concrete_ty: Ty::Dyn(trait_name.clone()),
+                            mutable: false,
+                        },
+                    );
+                }
+                return expected.clone();
+            }
+            return got;
+        }
+        if *want_mut && !got_mut {
+            self.error_help(
+                "NX0231",
+                format!("cannot coerce &{got_inner} to &mut dyn {trait_name}"),
+                expr.span,
+                "borrow the value mutably (`&mut value`) to build a &mut dyn trait object",
+            );
+            return expected.clone();
+        }
+        let concrete = (**got_inner).clone();
+        if !self.bound_satisfied(&concrete, &Bound::Trait(trait_name.clone())) {
+            self.error_help(
+                "NX0229",
+                format!(
+                    "type {concrete} does not implement trait `{trait_name}`, so it cannot be used as &dyn {trait_name}"
+                ),
+                expr.span,
+                format!("add `impl {trait_name} for {concrete} {{ ... }}`"),
+            );
+            return expected.clone();
+        }
+        self.dyn_coercions.insert(
+            (expr.span.start, expr.span.end),
+            DynCoercionInfo {
+                trait_name: trait_name.clone(),
+                concrete_ty: concrete,
+                mutable: *want_mut,
+            },
+        );
+        expected.clone()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2795,7 +3088,7 @@ impl Analyzer {
                     if let Some(else_expr) = else_block {
                         self.check_expr(else_expr, expected);
                     }
-                    return Ty::Unknown;
+                    return expected.cloned().unwrap_or(Ty::Unknown);
                 }
                 if let Some(else_expr) = else_block {
                     let else_ty = self.check_expr(else_expr, expected.or(Some(&then_ty)));
@@ -2905,7 +3198,7 @@ impl Analyzer {
                             "NX0217",
                             format!("cannot await a value of type {other}"),
                             expr.span,
-                            "await expects a task handle returned by spawn",
+                            "await expects a task handle returned by `spawn` or by calling an `async fn`",
                         );
                         Ty::Unknown
                     }
@@ -3003,6 +3296,15 @@ impl Analyzer {
                 Some(Symbol::Const { ty, .. }) => return ty.clone(),
                 Some(Symbol::Fn(sig)) => {
                     let sig = sig.clone();
+                    if sig.is_async {
+                        self.error_help(
+                            "NX0217",
+                            format!("async function `{name}` cannot be used as a value"),
+                            path.span,
+                            "call it directly (calling spawns a task and returns Task<T>) and `await` the handle",
+                        );
+                        return Ty::Unknown;
+                    }
                     if !sig.generics.is_empty() {
                         if let Some(
                             Ty::Fn { params, ret, .. } | Ty::FnPointer { params, ret, .. },
@@ -3130,6 +3432,15 @@ impl Analyzer {
     }
 
     fn field_type(&mut self, base_ty: &Ty, name: &Ident, span: Span) -> Ty {
+        if let Ty::Dyn(trait_name) = deref_ty(base_ty) {
+            self.error_help(
+                "NX0231",
+                format!("trait object &dyn {trait_name} has no accessible fields"),
+                span,
+                "call a trait method on the trait object instead",
+            );
+            return Ty::Unknown;
+        }
         match deref_ty(base_ty) {
             Ty::Named {
                 name: type_name,
@@ -3503,7 +3814,15 @@ impl Analyzer {
                         );
                     }
                     for arg in args {
-                        self.check_expr(arg, None);
+                        let arg_ty = self.check_expr(arg, None);
+                        if arg_ty.contains_dyn() {
+                            self.error_help(
+                                "NX0231",
+                                format!("a trait object cannot be passed to `{name}`"),
+                                arg.span,
+                                "print a trait method result instead, e.g. `print(shape.name())`",
+                            );
+                        }
                     }
                     return if name == "panic" {
                         Ty::Unknown
@@ -3524,7 +3843,13 @@ impl Analyzer {
                     // `let g: TaskGroup<i64> = group_new();`.
                     let mut seed: HashMap<String, Ty> = HashMap::new();
                     if let Some(expected) = expected {
-                        infer_generics(&sig.ret, expected, &sig.generics, &mut seed);
+                        if sig.is_async {
+                            if let Ty::TaskHandle(inner) = expected {
+                                infer_generics(&sig.ret, inner, &sig.generics, &mut seed);
+                            }
+                        } else {
+                            infer_generics(&sig.ret, expected, &sig.generics, &mut seed);
+                        }
                         // An expected type that is itself an inference
                         // variable (e.g. `unwrap(wrap(7))`, where the
                         // outer call's `T` is not yet known) must not
@@ -3533,7 +3858,15 @@ impl Analyzer {
                             !ty.contains_unknown() && !self.contains_inference_var(ty)
                         });
                     }
-                    return self.check_call_args_seeded(&sig, args, span, 0, seed);
+                    let ret = self.check_call_args_seeded(&sig, args, span, 0, seed);
+                    return if sig.is_async {
+                        // Calling an async fn spawns its task eagerly
+                        // and returns the handle (documented semantics;
+                        // there is no lazy future/poll protocol).
+                        Ty::TaskHandle(Box::new(ret))
+                    } else {
+                        ret
+                    };
                 }
                 // Bare tuple variant constructor.
                 if let Some((enum_name, generics, tys)) = self.find_tuple_variant(name) {
@@ -4134,6 +4467,52 @@ impl Analyzer {
         if let Some(ty) = self.check_runtime_method(&base_ty, name, args, span) {
             return ty;
         }
+        if let Ty::Dyn(trait_name) = deref_ty(&base_ty) {
+            // Receiver mutability: the reference directly wrapping
+            // `dyn` (`&&dyn` is shared even if the outer ref is mut).
+            let receiver_mutable = match &base_ty {
+                Ty::Reference { mutable, inner } if matches!(&**inner, Ty::Dyn(_)) => *mutable,
+                _ => false,
+            };
+            let methods = match self.symbols.get(&trait_name) {
+                Some(Symbol::Trait { methods, .. }) => methods.clone(),
+                _ => Vec::new(),
+            };
+            if let Some(sig) = methods.iter().find(|m| m.name == name.name) {
+                let sig = sig.clone();
+                let needs_mut = matches!(
+                    sig.params.first().map(|(_, ty, _)| ty),
+                    Some(Ty::Reference { mutable: true, .. })
+                );
+                if needs_mut && !receiver_mutable {
+                    self.error_help(
+                            "NX0231",
+                            format!(
+                                "method `{}` of trait `{trait_name}` takes `self: &mut Self`, but the trait object is &dyn {trait_name}",
+                                name.name
+                            ),
+                            name.span,
+                            "use a &mut dyn trait object to call &mut self methods",
+                        );
+                }
+                return self.check_call_args(&sig, args, span, 1);
+            }
+            {
+                let candidates: Vec<String> = methods.iter().map(|m| m.name.clone()).collect();
+                self.error_suggest(
+                    "NX0212",
+                    format!("trait `{trait_name}` has no method `{}`", name.name),
+                    name.span,
+                    &name.name,
+                    candidates.iter().map(String::as_str),
+                    "only trait methods are callable through a trait object",
+                );
+                for arg in args {
+                    self.check_expr(arg, None);
+                }
+                return Ty::Unknown;
+            }
+        }
         let receiver_ty = deref_ty(&base_ty);
         let type_name = impl_type_name(&receiver_ty);
         if let Some(type_name) = &type_name {
@@ -4324,6 +4703,11 @@ impl Analyzer {
     /// recorded by `record_capture` while the body is checked.
     #[allow(clippy::too_many_lines)]
     fn check_closure(&mut self, closure: &Closure, expected: Option<&Ty>, span: Span) -> Ty {
+        let recursive_candidate = if self.closure_contexts.is_empty() {
+            self.recursive_closure_name.clone()
+        } else {
+            None
+        };
         let (expected_params, expected_ret) = match expected {
             Some(
                 Ty::FnPointer {
@@ -4530,6 +4914,8 @@ impl Analyzer {
             ClosureInfo {
                 params: param_tys,
                 ret,
+                recursive_name: recursive_candidate
+                    .filter(|name| context.captures.iter().any(|c| &c.name == name)),
                 captures: context.captures,
             },
         );
@@ -4624,7 +5010,7 @@ impl Analyzer {
             if let ExprKind::Path(path) = &callee.kind {
                 if path.segments.len() == 1 {
                     if let Some(Symbol::Fn(sig)) = self.symbols.get(path.last()).cloned() {
-                        if sig.is_task {
+                        if sig.is_task || sig.is_async {
                             let ret = self.check_call_args(&sig, args, inner.span, 0);
                             return Ty::TaskHandle(Box::new(ret));
                         }
@@ -4632,7 +5018,7 @@ impl Analyzer {
                             "NX0217",
                             format!("`{}` is not a task function", sig.name),
                             span,
-                            "only `task fn` functions can be spawned",
+                            "only `task fn` and `async fn` functions can be spawned",
                         );
                         self.check_call_args(&sig, args, inner.span, 0);
                         return Ty::Unknown;
@@ -4642,9 +5028,9 @@ impl Analyzer {
         }
         self.error_help(
             "NX0217",
-            "spawn expects a call to a task function, e.g. `spawn worker(1)`",
+            "spawn expects a call to a task or async function, e.g. `spawn worker(1)`",
             span,
-            "declare the function with `task fn` and spawn a call to it",
+            "declare the function with `task fn` (or `async fn`) and spawn a call to it",
         );
         self.check_expr(inner, None);
         Ty::Unknown
@@ -4663,6 +5049,61 @@ impl Analyzer {
 
     fn check_cast(&mut self, from: &Ty, to: &Ty, span: Span) {
         if from.contains_unknown() || to.contains_unknown() || from == to {
+            return;
+        }
+        if from.contains_dyn() || to.contains_dyn() {
+            // The one legal dyn cast is the explicit coercion
+            // `&value as &dyn Trait` (or `&mut` forms / reborrow).
+            let legal = match (from, to) {
+                (
+                    Ty::Reference {
+                        mutable: from_mut,
+                        inner: from_inner,
+                    },
+                    Ty::Reference {
+                        mutable: to_mut,
+                        inner: to_inner,
+                    },
+                ) => match (&**from_inner, &**to_inner) {
+                    (Ty::Dyn(a), Ty::Dyn(b)) => a == b && (!to_mut || *from_mut),
+                    (concrete, Ty::Dyn(trait_name)) => {
+                        (!to_mut || *from_mut)
+                            && self.bound_satisfied(concrete, &Bound::Trait(trait_name.clone()))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if legal {
+                if let (
+                    Ty::Reference {
+                        inner: from_inner, ..
+                    },
+                    Ty::Reference {
+                        mutable: to_mut,
+                        inner: to_inner,
+                    },
+                ) = (from, to)
+                {
+                    if let Ty::Dyn(trait_name) = &**to_inner {
+                        self.dyn_coercions.insert(
+                            (span.start, span.end),
+                            DynCoercionInfo {
+                                trait_name: trait_name.clone(),
+                                concrete_ty: (**from_inner).clone(),
+                                mutable: *to_mut,
+                            },
+                        );
+                    }
+                }
+            } else {
+                self.error_help(
+                    "NX0231",
+                    format!("cannot cast {from} to {to}"),
+                    span,
+                    "the only trait-object cast is `&value as &dyn Trait` where the type implements the trait",
+                );
+            }
             return;
         }
         let numeric = |t: &Ty| t.is_numeric() || *t == Ty::Char || *t == Ty::Bool;
@@ -4782,6 +5223,15 @@ impl Analyzer {
             UnaryOp::Deref => {
                 let ty = self.check_expr(operand, None);
                 match ty {
+                    Ty::Reference { inner, .. } if matches!(&*inner, Ty::Dyn(_)) => {
+                        self.error_help(
+                            "NX0231",
+                            format!("cannot dereference trait object {inner}"),
+                            span,
+                            "a trait object is unsized; call a trait method on it instead",
+                        );
+                        Ty::Unknown
+                    }
                     Ty::Reference { inner, .. } => *inner,
                     Ty::Pointer { inner, .. } => {
                         self.require_unsafe("dereferencing a raw pointer", span);
@@ -4881,6 +5331,15 @@ impl Analyzer {
             } => {
                 let ty = self.check_expr(operand, None);
                 match ty {
+                    Ty::Reference { inner, .. } if matches!(&*inner, Ty::Dyn(_)) => {
+                        self.error_help(
+                            "NX0231",
+                            format!("cannot dereference trait object {inner}"),
+                            expr.span,
+                            "a trait object is unsized; call a trait method on it instead",
+                        );
+                        (Ty::Unknown, false)
+                    }
                     Ty::Reference { mutable, inner } => (*inner, mutable),
                     Ty::Pointer { mutable, inner } => {
                         self.require_unsafe("dereferencing a raw pointer", expr.span);
@@ -5089,7 +5548,14 @@ impl Analyzer {
             B::Eq | B::NotEq => {
                 let generic_eq =
                     self.is_generic_param(&lhs_ty) && self.bound_satisfied(&lhs_ty, &Bound::Eq);
-                if contains_closure_ty(&lhs_ty) || contains_closure_ty(&rhs_ty) {
+                if lhs_ty.contains_dyn() || rhs_ty.contains_dyn() {
+                    self.error_help(
+                        "NX0208",
+                        "trait objects cannot be compared for equality",
+                        span,
+                        "compare a value returned by a trait method instead",
+                    );
+                } else if contains_closure_ty(&lhs_ty) || contains_closure_ty(&rhs_ty) {
                     self.error_help(
                         "NX0228",
                         "closures cannot be compared for equality",
@@ -5380,7 +5846,7 @@ impl Analyzer {
                 MatchBody::Block(b) => block_definitely_returns(b),
             })
         {
-            return Ty::Unknown;
+            return expected.cloned().unwrap_or(Ty::Unknown);
         }
         if !has_catch_all {
             let missing: Vec<String> = required

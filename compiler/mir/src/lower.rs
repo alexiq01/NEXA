@@ -200,7 +200,7 @@ fn lower_function(function: &HirFunction, type_defs: &HashMap<String, TypeDef>) 
         .collect();
     Body {
         name: function.qualified_name.clone(),
-        is_task: function.is_task,
+        is_task: function.is_task || function.is_async,
         generics: function.generics.clone(),
         params,
         locals: builder.locals,
@@ -668,7 +668,11 @@ impl Builder<'_> {
                     mode,
                 )
             }
-            HirExprKind::Closure { function, captures } => {
+            HirExprKind::Closure {
+                function,
+                captures,
+                recursive_capture,
+            } => {
                 let operands: Vec<Operand> = captures
                     .iter()
                     .map(|c| self.lower_expr(c, Mode::Consume))
@@ -677,11 +681,68 @@ impl Builder<'_> {
                     Rvalue::Closure {
                         function: function.clone(),
                         captures: operands,
+                        recursive_capture: *recursive_capture,
                     },
                     expr.ty.clone(),
                     span,
                     mode,
                 )
+            }
+            HirExprKind::DynCoerce {
+                value,
+                trait_name,
+                concrete_ty,
+                methods,
+            } => {
+                let operand = self.lower_expr(value, Mode::Read);
+                self.temp_rvalue(
+                    Rvalue::DynCoerce {
+                        operand,
+                        trait_name: trait_name.clone(),
+                        concrete_ty: concrete_ty.clone(),
+                        methods: methods.clone(),
+                    },
+                    expr.ty.clone(),
+                    span,
+                    mode,
+                )
+            }
+            HirExprKind::VirtualCall {
+                receiver,
+                trait_name,
+                slot,
+                method,
+                params,
+                ret,
+                args,
+            } => {
+                let receiver_operand = self.lower_expr(receiver, Mode::Read);
+                let operands: Vec<Operand> = args
+                    .iter()
+                    .map(|a| {
+                        if matches!(a.ty, Ty::Reference { .. }) {
+                            self.lower_expr(a, Mode::Read)
+                        } else {
+                            self.lower_expr(a, Mode::Consume)
+                        }
+                    })
+                    .collect();
+                let destination = self.temp(expr.ty.clone(), span);
+                let target = self.new_block();
+                self.terminate(Terminator::CallVirtual {
+                    receiver: receiver_operand,
+                    trait_name: trait_name.clone(),
+                    slot: *slot,
+                    method: method.clone(),
+                    params: params.clone(),
+                    ret: ret.clone(),
+                    args: operands,
+                    destination: Place::local(destination, expr.ty.clone(), span),
+                    target,
+                    span,
+                });
+                self.switch_to(target);
+                self.temp_operand(destination, span, mode)
             }
             HirExprKind::Return(value) => {
                 let operand = self.lower_expr(value, Mode::Consume);

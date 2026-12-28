@@ -1,27 +1,46 @@
 module http;
 
-// A small blocking HTTP client over the TCP intrinsics.
+// A small blocking HTTP/HTTPS client over the TCP/TLS intrinsics.
 //
-// Honest limits: this speaks HTTP/1.0 with `Connection: close` and
-// reads the response until the server closes. There is no TLS
-// (https URLs do not work): real TLS needs certificate
-// verification against a trust store, and NEXA has no subprocess
-// intrinsic, so a pure-NEXA module cannot shell out to
-// curl/openssl either — that would take a new intrinsic across
-// the VM, native and WASM targets. No redirect following, no chunked
-// transfer decoding (HTTP/1.0 servers do not chunk), no compression,
-// and no timeout of its own — wrap the call in a `resource` timeout
-// contract if the peer might hang. Every operation blocks the
-// calling task; on the VM it blocks the whole VM during host IO,
-// like `std::networking`. Request bodies are measured in chars, so
-// send ASCII bodies (JSON text is fine) until byte-length strings
-// exist. Response bodies are decoded as UTF-8 lossily and truncated
-// at an embedded NUL on the native target, like all networking.
+//   use std::http;
+//   let response = http::get_url(&"https://example.com/")?;
+//   print(response.status);
+//   print(response.body);
+//
+// `get_url`/`post_url`/`request_url` parse the URL, speak HTTP/1.1
+// with `Connection: close`, decode chunked transfer encoding, and
+// follow up to 5 redirects. https URLs use TLS with real
+// certificate verification (WebPKI roots on the VM, the OS trust
+// store natively); there is no insecure mode in this module — for
+// a local self-signed test server use `std::networking`'s
+// `tls_connect_insecure` / `tls_connect_ca` directly. The older
+// host/port functions (`get`, `post`, `request`) remain and speak
+// plain HTTP; `request_secure` is their TLS counterpart.
+//
+// Honest limits: no compression (Accept-Encoding: identity), no
+// connection reuse, no cookies, no client certificates, and
+// response bodies are decoded as UTF-8 lossily (truncated at an
+// embedded NUL on the native target, like all networking; chunked
+// framing counts bytes, so a chunked body with non-ASCII text may
+// fail to decode). Every
+// operation blocks the calling task; on the VM it blocks the whole
+// VM during host IO, like `std::networking`. A 30 second socket
+// timeout bounds each read/write.
+
+use std::base64;
 
 pub struct Response {
     pub status: i64,
     pub headers: String,
     pub body: String,
+}
+
+pub struct Url {
+    pub scheme: String,
+    pub host: String,
+    pub port: i64,
+    // Path plus query string, always starting with '/'.
+    pub path: String,
 }
 
 // Index of `needle` in `text` (char index), or -1.
@@ -41,6 +60,160 @@ fn index_of(text: &String, needle: &String) -> i64 {
     return -1;
 }
 
+// Parse `http://host[:port][/path]` / `https://...`. The host may
+// be an IPv6 literal in brackets. Userinfo (`user@host`) is not
+// supported and is rejected rather than silently dropped.
+pub fn parse_url(url: &String) -> Result<Url, String> {
+    var scheme: String = "";
+    var rest: String = "";
+    if __nexa_str_starts_with(url, &"https://") {
+        scheme = "https";
+        rest = __nexa_str_substr(url, 8, __nexa_str_len(url) - 8);
+    } else if __nexa_str_starts_with(url, &"http://") {
+        scheme = "http";
+        rest = __nexa_str_substr(url, 7, __nexa_str_len(url) - 7);
+    } else {
+        return Err("URL must start with http:// or https://");
+    }
+    var authority = __nexa_str_concat(&rest, &"");
+    var path: String = "/";
+    let slash = index_of(&rest, &"/");
+    if slash >= 0 {
+        authority = __nexa_str_substr(&rest, 0, slash);
+        path = __nexa_str_substr(&rest, slash, __nexa_str_len(&rest) - slash);
+    }
+    if index_of(&authority, &"@") >= 0 {
+        return Err("URL userinfo is not supported");
+    }
+    var host = __nexa_str_concat(&authority, &"");
+    var port: i64 = 80;
+    if scheme == "https" {
+        port = 443;
+    }
+    if __nexa_str_starts_with(&authority, &"[") {
+        let close = index_of(&authority, &"]");
+        if close < 0 {
+            return Err("malformed IPv6 host in URL");
+        }
+        host = __nexa_str_substr(&authority, 1, close - 1);
+        if __nexa_str_len(&authority) > close + 1 {
+            if __nexa_str_substr(&authority, close + 1, 1) != ":" {
+                return Err("malformed authority in URL");
+            }
+            let port_text = __nexa_str_substr(&authority, close + 2, __nexa_str_len(&authority) - close - 2);
+            match __nexa_str_parse_int(&port_text) {
+                Some(value) => {
+                    port = value;
+                }
+                None => {
+                    return Err("malformed port in URL");
+                }
+            }
+        }
+    } else {
+        let colon = index_of(&authority, &":");
+        if colon >= 0 {
+            host = __nexa_str_substr(&authority, 0, colon);
+            let port_text = __nexa_str_substr(&authority, colon + 1, __nexa_str_len(&authority) - colon - 1);
+            match __nexa_str_parse_int(&port_text) {
+                Some(value) => {
+                    port = value;
+                }
+                None => {
+                    return Err("malformed port in URL");
+                }
+            }
+        }
+    }
+    if __nexa_str_len(&host) == 0 {
+        return Err("URL has no host");
+    }
+    if port < 1 || port > 65535 {
+        return Err("URL port out of range");
+    }
+    return Ok(Url { scheme: scheme, host: host, port: port, path: path });
+}
+
+// Case-insensitive header lookup in a header block; "" when absent.
+fn header_value(headers: &String, name: &String) -> String {
+    let wanted = __nexa_str_lower(name);
+    let lines = __nexa_str_split(headers, &"\r\n");
+    var i: i64 = 0;
+    while i < __nexa_vec_len_str(&lines) {
+        let line = __nexa_vec_get_str(&lines, i);
+        let colon = index_of(&line, &":");
+        if colon > 0 {
+            let key = __nexa_str_lower(&__nexa_str_trim(&__nexa_str_substr(&line, 0, colon)));
+            if key == wanted {
+                return __nexa_str_trim(&__nexa_str_substr(&line, colon + 1, __nexa_str_len(&line) - colon - 1));
+            }
+        }
+        i += 1;
+    }
+    return "";
+}
+
+fn hex_value(code: i64) -> i64 {
+    if code >= 48 && code <= 57 {
+        return code - 48;
+    }
+    if code >= 97 && code <= 102 {
+        return code - 87;
+    }
+    if code >= 65 && code <= 70 {
+        return code - 55;
+    }
+    return -1;
+}
+
+// Decode a chunked transfer-encoded body. Malformed framing is an
+// error, never a silently truncated body.
+fn decode_chunked(raw: &String) -> Result<String, String> {
+    var out: String = "";
+    var pos: i64 = 0;
+    let total = __nexa_str_len(raw);
+    while true {
+        let line_end = index_of(&__nexa_str_substr(raw, pos, total - pos), &"\r\n");
+        if line_end < 0 {
+            return Err("malformed chunked body: no chunk size line");
+        }
+        let size_text = __nexa_str_trim(&__nexa_str_substr(raw, pos, line_end));
+        // Chunk extensions after ';' are ignored.
+        var digits = __nexa_str_concat(&size_text, &"");
+        let semi = index_of(&size_text, &";");
+        if semi >= 0 {
+            digits = __nexa_str_trim(&__nexa_str_substr(&size_text, 0, semi));
+        }
+        if __nexa_str_len(&digits) == 0 {
+            return Err("malformed chunked body: empty chunk size");
+        }
+        var size: i64 = 0;
+        var i: i64 = 0;
+        while i < __nexa_str_len(&digits) {
+            let digit = hex_value(__nexa_str_char_at(&digits, i));
+            if digit < 0 {
+                return Err("malformed chunked body: bad chunk size");
+            }
+            size = size * 16 + digit;
+            i += 1;
+        }
+        pos += line_end + 2;
+        if size == 0 {
+            return Ok(out);
+        }
+        if pos + size + 2 > total {
+            return Err("malformed chunked body: truncated chunk");
+        }
+        out = __nexa_str_concat(&out, &__nexa_str_substr(raw, pos, size));
+        pos += size;
+        if __nexa_str_substr(raw, pos, 2) != "\r\n" {
+            return Err("malformed chunked body: missing chunk terminator");
+        }
+        pos += 2;
+    }
+    return Err("malformed chunked body");
+}
+
 fn parse_response(raw: &String) -> Result<Response, String> {
     let header_end = index_of(raw, &"\r\n\r\n");
     if header_end < 0 {
@@ -48,8 +221,7 @@ fn parse_response(raw: &String) -> Result<Response, String> {
     }
     let headers = __nexa_str_substr(raw, 0, header_end);
     let body_start = header_end + 4;
-    let body = __nexa_str_substr(raw, body_start, __nexa_str_len(raw) - body_start);
-    // Status line: `HTTP/1.x NNN ...`.
+    var body = __nexa_str_substr(raw, body_start, __nexa_str_len(raw) - body_start);
     if !__nexa_str_starts_with(&headers, &"HTTP/") {
         return Err("malformed HTTP response: bad status line");
     }
@@ -64,29 +236,49 @@ fn parse_response(raw: &String) -> Result<Response, String> {
             return Err("malformed HTTP response: bad status code");
         }
     };
+    let encoding = __nexa_str_lower(&header_value(&headers, &"transfer-encoding"));
+    if __nexa_str_contains(&encoding, &"chunked") {
+        body = decode_chunked(&body)?;
+    } else {
+        let length_text = header_value(&headers, &"content-length");
+        if __nexa_str_len(&length_text) > 0 {
+            match __nexa_str_parse_int(&length_text) {
+                Some(length) => {
+                    if length >= 0 && __nexa_str_len(&body) > length {
+                        body = __nexa_str_substr(&body, 0, length);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
     return Ok(Response { status: status, headers: headers, body: body });
 }
 
-// Send one request and read the whole response. `path` must start
-// with `/`. `body` may be "" for a bodyless request; when non-empty
-// it is sent with `Content-Type: content_type` (or text/plain when
-// `content_type` is "").
-pub fn request(method: &String, host: &String, port: i64, path: &String, body: &String, content_type: &String) -> Result<Response, String> {
-    if !__nexa_str_starts_with(path, &"/") {
-        return Err("HTTP path must start with '/'");
+// Send one request on an already-connected handle (plain or TLS)
+// and read the whole response. The handle is always closed.
+fn exchange(handle: i64, method: &String, host_header: &String, path: &String, body: &String, content_type: &String) -> Result<Response, String> {
+    match __nexa_tcp_set_timeout(handle, 30000) {
+        Ok(_) => {}
+        Err(_) => {}
     }
-    let handle = __nexa_tcp_connect(host, port)?;
-    var text = f"{method} {path} HTTP/1.0\r\nHost: {host}:{port}\r\nAccept-Encoding: identity\r\nConnection: close\r\n";
-    if __nexa_str_len(body) > 0 {
+    let body_bytes = base64::bytes_of(body);
+    var head = f"{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: nexa-http\r\nAccept-Encoding: identity\r\nConnection: close\r\n";
+    if __nexa_vec_len_i64(&body_bytes) > 0 {
         var kind = __nexa_str_concat(content_type, &"");
         if __nexa_str_len(&kind) == 0 {
             kind = "text/plain";
         }
-        text = __nexa_str_concat(&text, &f"Content-Type: {kind}\r\nContent-Length: {__nexa_str_len(body)}\r\n");
+        head = __nexa_str_concat(&head, &f"Content-Type: {kind}\r\nContent-Length: {__nexa_vec_len_i64(&body_bytes)}\r\n");
     }
-    text = __nexa_str_concat(&text, &"\r\n");
-    text = __nexa_str_concat(&text, body);
-    match __nexa_tcp_send(handle, &text) {
+    head = __nexa_str_concat(&head, &"\r\n");
+    var wire = base64::bytes_of(&head);
+    var i: i64 = 0;
+    while i < __nexa_vec_len_i64(&body_bytes) {
+        __nexa_vec_push_i64(&mut wire, __nexa_vec_get_i64(&body_bytes, i));
+        i += 1;
+    }
+    match __nexa_tcp_send_bytes(handle, &wire) {
         Ok(_) => {}
         Err(message) => {
             __nexa_tcp_close(handle);
@@ -111,10 +303,115 @@ pub fn request(method: &String, host: &String, port: i64, path: &String, body: &
     return parse_response(&raw);
 }
 
+fn host_header(host: &String, port: i64, scheme: &String) -> String {
+    var shown = __nexa_str_concat(host, &"");
+    if __nexa_str_contains(host, &":") {
+        shown = f"[{host}]";
+    }
+    let is_default = *scheme == "https" && port == 443 || *scheme == "http" && port == 80;
+    if is_default {
+        return shown;
+    }
+    return f"{shown}:{port}";
+}
+
+// Send one plain-HTTP request and read the whole response. `path`
+// must start with `/`. `body` may be "" for a bodyless request;
+// when non-empty it is sent with `Content-Type: content_type` (or
+// text/plain when `content_type` is "").
+pub fn request(method: &String, host: &String, port: i64, path: &String, body: &String, content_type: &String) -> Result<Response, String> {
+    if !__nexa_str_starts_with(path, &"/") {
+        return Err("HTTP path must start with '/'");
+    }
+    let handle = __nexa_tcp_connect(host, port)?;
+    return exchange(handle, method, &host_header(host, port, &"http"), path, body, content_type);
+}
+
+// Like `request`, but over TLS with certificate verification.
+pub fn request_secure(method: &String, host: &String, port: i64, path: &String, body: &String, content_type: &String) -> Result<Response, String> {
+    if !__nexa_str_starts_with(path, &"/") {
+        return Err("HTTP path must start with '/'");
+    }
+    let handle = __nexa_tls_connect(host, port, 0, &"")?;
+    return exchange(handle, method, &host_header(host, port, &"https"), path, body, content_type);
+}
+
 pub fn get(host: &String, port: i64, path: &String) -> Result<Response, String> {
     return request(&"GET", host, port, path, &"", &"");
 }
 
 pub fn post(host: &String, port: i64, path: &String, body: &String, content_type: &String) -> Result<Response, String> {
     return request(&"POST", host, port, path, body, content_type);
+}
+
+// Resolve a redirect Location against the current URL.
+fn resolve_location(current: &Url, location: &String) -> Result<Url, String> {
+    if __nexa_str_starts_with(location, &"http://") || __nexa_str_starts_with(location, &"https://") {
+        return parse_url(location);
+    }
+    if __nexa_str_starts_with(location, &"//") {
+        return parse_url(&f"{current.scheme}:{location}");
+    }
+    if __nexa_str_starts_with(location, &"/") {
+        var next = Url { scheme: current.scheme, host: current.host, port: current.port, path: __nexa_str_concat(location, &"") };
+        return Ok(next);
+    }
+    // Relative to the current path's directory.
+    var dir = current.path;
+    let query = index_of(&dir, &"?");
+    if query >= 0 {
+        dir = __nexa_str_substr(&dir, 0, query);
+    }
+    var cut: i64 = -1;
+    var i: i64 = 0;
+    while i < __nexa_str_len(&dir) {
+        if __nexa_str_char_at(&dir, i) == 47 {
+            cut = i;
+        }
+        i += 1;
+    }
+    var base: String = "/";
+    if cut >= 0 {
+        base = __nexa_str_substr(&dir, 0, cut + 1);
+    }
+    var next = Url { scheme: current.scheme, host: current.host, port: current.port, path: __nexa_str_concat(&base, location) };
+    return Ok(next);
+}
+
+// Request a full http:// or https:// URL, following up to 5
+// redirects (301/302/303 turn a POST into a GET without a body;
+// 307/308 keep the method and body).
+pub fn request_url(method: &String, url: &String, body: &String, content_type: &String) -> Result<Response, String> {
+    var current = parse_url(url)?;
+    var current_method = __nexa_str_concat(method, &"");
+    var current_body = __nexa_str_concat(body, &"");
+    var redirects: i64 = 0;
+    while true {
+        let response = if current.scheme == "https" { request_secure(&current_method, &current.host, current.port, &current.path, &current_body, content_type)? } else { request(&current_method, &current.host, current.port, &current.path, &current_body, content_type)? };
+        let is_redirect = response.status == 301 || response.status == 302 || response.status == 303 || response.status == 307 || response.status == 308;
+        if !is_redirect || redirects >= 5 {
+            return Ok(response);
+        }
+        let location = header_value(&response.headers, &"location");
+        if __nexa_str_len(&location) == 0 {
+            return Ok(response);
+        }
+        if response.status == 301 || response.status == 302 || response.status == 303 {
+            if current_method != "GET" && current_method != "HEAD" {
+                current_method = "GET";
+                current_body = "";
+            }
+        }
+        current = resolve_location(&current, &location)?;
+        redirects += 1;
+    }
+    return Err("too many redirects");
+}
+
+pub fn get_url(url: &String) -> Result<Response, String> {
+    return request_url(&"GET", url, &"", &"");
+}
+
+pub fn post_url(url: &String, body: &String, content_type: &String) -> Result<Response, String> {
+    return request_url(&"POST", url, body, content_type);
 }

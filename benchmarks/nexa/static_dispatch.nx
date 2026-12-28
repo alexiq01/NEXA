@@ -1,0 +1,44 @@
+module main;
+
+// v1.0 baseline for dyn_dispatch.nx: 1,000,000 direct trait-method
+// calls on concrete types (static dispatch, no vtable, no wrapper).
+trait Shape {
+    fn area(self: &Self) -> i64;
+}
+
+struct Square {
+    side: i64,
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+}
+
+impl Shape for Square {
+    fn area(self: &Self) -> i64 {
+        return self.side * self.side;
+    }
+}
+
+impl Shape for Rect {
+    fn area(self: &Self) -> i64 {
+        return self.w * self.h;
+    }
+}
+
+fn main() -> i32 {
+    let square = Square { side: 3 };
+    let rect = Rect { w: 2, h: 5 };
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while i < 250000 {
+        total += square.area();
+        total += rect.area();
+        total += square.area();
+        total += rect.area();
+        i += 1;
+    }
+    print(total);
+    return 0;
+}

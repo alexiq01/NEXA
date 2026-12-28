@@ -42,13 +42,18 @@ Commands:
         [file|dir] [-- args...]
     compile [--emit bytecode|ir] Emit bytecode (default) or LLVM IR text
             [-o out] [file|dir]
-    test [dir]                   Run tests/*.nx (#[test] fns or main) on the VM
+    test [--filter text] [dir]   Run tests/*.nx (#[test] fns or main) on the VM
     fmt [--check] [files|dir]    Format .nx sources in place
     bench [--runs N] [file|dir]  Time VM runs (default 10, output suppressed)
     debug [file|dir] [-- args]   Debug on the VM (stdin REPL: break/run/step)
-    doc [-o out.md] [file|dir]   Markdown docs from /// comments + pub items
+    doc [-o out.md|--out-dir dir] [file|dir]
+                                 Markdown docs from /// comments + pub items
     add <pkg>[@constraint]       Add a registry package (local index)
           [--index path|file://]
+    publish [--index path] [--force] [--dry-run] [dir]
+                                 Publish a library package into a local index
+    search [query] [--index path]
+                                 List/search packages in the local index
     update [dir]                 Re-resolve dependencies, rewrite nexa.lock
     tree [dir]                   Print the dependency tree
     target                       List targets and their capabilities
@@ -66,6 +71,7 @@ The interactive command is `nexa` (REPL).
 Exit codes: 0 ok, 1 compile/runtime error, 2 usage error.
 ";
 
+#[allow(clippy::too_many_lines)] // one arm per command; splitting hurts readability
 fn command_help(command: &str) -> Option<&'static str> {
     Some(match command {
         "new" => {
@@ -98,22 +104,25 @@ HIR, MIR and ownership checks without producing output.
         }
         "build" => {
             "\
-Usage: nexac build [--target vm|native] [-o out] [file|dir]
+Usage: nexac build [--target vm|native] [-O0|-O1|-O2|-O3] [-o out] [file|dir]
 
 Default target is vm, producing a .nxbc bytecode file. The native
-target produces an executable via LLVM IR + clang. Default output:
+target produces an executable via LLVM IR + clang, optimized at
+-O2 by default (use -O0 for faster builds/debugging). Default output:
 target/<name>[.nxbc] in a project, beside the source file otherwise.
 "
         }
         "run" => {
             "\
-Usage: nexac run [--target vm|native] [file|dir] [-- args...]
+Usage: nexac run [--target vm|native] [-O0|-O1|-O2|-O3] [file|dir] [-- args...]
 
 Build and run (default target vm). Arguments after -- are visible
 to the program via std::io::args; stdin is inherited, so
 std::io::read_line works on both targets. The program's exit code
 becomes nexac's exit code. VM output is captured and printed when
-the program finishes; native output streams.
+the program finishes; native output streams. Long-running VM
+servers: set NEXA_VM_MAX_INSTRUCTIONS (0 = unlimited) to raise the
+default 100M instruction guard.
 "
         }
         "compile" => {
@@ -127,15 +136,31 @@ project, beside the source file otherwise.
         }
         "test" => {
             "\
-Usage: nexac test [dir]
+Usage: nexac test [--filter text] [dir]
 
-Discover tests/*.nx under the project (default: current directory)
-and run each file on the VM. Tests may use std::..., the project's
-own modules (use <package>::<module>::...) and its dependencies.
-A file either defines #[test]
-functions (no arguments; return nothing or an i32 exit code;
-assert/panic fails the test) or a main returning 0. Prints per-test
-results and a summary; exit 1 if any test fails.
+Discover tests/*.nx under the project (default: current directory;
+a single .nx file also works) and run each test on the VM. Tests
+may use std::..., the project's own modules
+(use <package>::<module>::...) and its dependencies. A file either
+defines #[test] functions (no arguments; return nothing or an i32
+exit code) or a main returning 0. --filter runs only tests whose
+name (file::function) contains the text.
+
+In #[test] files the harness provides assertion helpers (no import
+needed; define your own function with the same name to override):
+    assert_true(condition, &\"message\")
+    assert_false(condition, &\"message\")
+    assert_eq_i64(actual, expected, &\"message\")
+    assert_ne_i64(actual, unexpected, &\"message\")
+    assert_eq_str(&actual, &expected, &\"message\")
+A failed assertion panics with the message plus expected/actual
+values. std::core::assert(condition, &\"message\") also works.
+#[should_panic] above a #[test] function passes only when the test
+panics; #[should_panic(expected = \"text\")] also requires the
+panic message to contain the text.
+
+Prints per-test results and a summary; exit 1 if any test fails
+or no tests (matching the filter) are found.
 "
         }
         "fmt" => {
@@ -160,10 +185,13 @@ is suppressed and stdin is empty, so benchmarks never block.
         }
         "doc" => {
             "\
-Usage: nexac doc [-o out.md] [file|dir]
+Usage: nexac doc [-o out.md | --out-dir dir] [file|dir]
 
-Generate Markdown from /// doc comments and pub item signatures.
-A project documents every .nx under src/. Default output is stdout.
+Generate Markdown from /// doc comments and pub item signatures
+(//! lines at the top of a file become the module description).
+A project documents every .nx under src/. Default output is one
+Markdown document on stdout; -o writes it to a file; --out-dir
+writes one page per module plus an index.md linking them.
 "
         }
         "add" => {
@@ -176,12 +204,45 @@ index, pin it in nexa.toml as a git dependency (exact commit +
 checksum) and rewrite nexa.lock. The constraint is a version
 constraint (^1.2, >=1.2, <2, …); a bare full version (1.2.0)
 means exactly that version; with no constraint the highest listed
-version is added. The index comes from --index, else the
+version is added. Selection uses the version solver: when the
+highest matching version's own registry dependencies (from the
+index metadata) cannot be satisfied, a lower version that works
+is chosen instead, and unsatisfiable sets report every
+conflicting requirement. The index comes from --index, else the
 NEXA_INDEX environment variable, else [registry] index in
 nexa.toml, else ./nexa-index.toml. There is no hosted registry:
 the index is a local TOML file listing each package version's git
 repository and checksum (see docs/npmx.md). Run in a project
 directory. On any failure nexa.toml is left unchanged.
+"
+        }
+        "publish" => {
+            "\
+Usage: nexac publish [--index <path|file://...>] [--force] [--dry-run] [dir]
+
+Publish the library package in dir (default: current directory)
+into a local registry index: copy nexa.toml + src/**/*.nx (+
+README.md) to packages/<name>-<version>/ beside the index file as
+a small git repository, and append the [[package]] entry with the
+source checksum and registry-dependency metadata for the solver.
+The index comes from --index, else NEXA_INDEX, else [registry]
+index in the package's nexa.toml, else ./nexa-index.toml (created
+when missing). Publishing the same name+version twice is refused
+unless --force replaces the entry. Path dependencies cannot be
+published; convert them to registry dependencies first.
+--dry-run prints the entry without writing anything. There is no
+hosted registry: sharing the index directory is up to you.
+"
+        }
+        "search" => {
+            "\
+Usage: nexac search [query] [--index <path|file://...>]
+
+List packages in the local registry index, newest version first,
+optionally filtered to names containing query (case-insensitive).
+The index comes from --index, else NEXA_INDEX, else [registry]
+index in ./nexa.toml, else ./nexa-index.toml. Exit 1 when no
+index is configured or nothing matches.
 "
         }
         "update" => {
@@ -247,7 +308,7 @@ Print the nexac version (also --version / -V).
 
 const COMMANDS: &[&str] = &[
     "init", "new", "check", "build", "run", "compile", "test", "fmt", "bench", "doc", "add",
-    "update", "tree", "target", "lsp", "debug", "version", "help",
+    "publish", "search", "update", "tree", "target", "lsp", "debug", "version", "help",
 ];
 
 /// Closest candidate within edit distance 2 (or a prefix of one),
@@ -306,7 +367,7 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "init" | "new" | "check" | "build" | "run" | "compile" | "test" | "fmt" | "bench"
-        | "doc" | "add" | "update" | "tree" | "target" | "lsp" | "debug" => {
+        | "doc" | "add" | "publish" | "search" | "update" | "tree" | "target" | "lsp" | "debug" => {
             if wants_help(rest) {
                 if let Some(help) = command_help(command) {
                     print!("{help}");
@@ -325,6 +386,8 @@ pub fn run(args: &[String]) -> i32 {
                 "bench" => cmd_bench(rest),
                 "doc" => cmd_doc(rest),
                 "add" => cmd_add(rest),
+                "publish" => cmd_publish(rest),
+                "search" => cmd_search(rest),
                 "update" => cmd_update(rest),
                 "tree" => cmd_tree(rest),
                 "debug" => cmd_debug(rest),
@@ -372,12 +435,27 @@ struct Opts {
     path: Option<PathBuf>,
     index: Option<String>,
     template: Option<String>,
+    filter: Option<String>,
+    out_dir: Option<PathBuf>,
+    force: bool,
+    dry_run: bool,
+    opt_level: Option<u8>,
     program_args: Vec<String>,
 }
 
 /// Parse options; `allowed` names the flags this command accepts
-/// ("target", "output", "emit", "runs", "check", "path", "index").
+/// ("target", "output", "emit", "runs", "check", "path", "index",
+/// "template", "filter", "out-dir", "force", "dry-run", "opt-level").
 /// Errors are usage errors (exit 2 at the call site).
+fn parse_opt_level(value: &str) -> Result<u8, String> {
+    match value {
+        "0" | "1" | "2" | "3" => Ok(value.parse().expect("single digit")),
+        other => Err(format!(
+            "unknown optimization level `{other}` (expected 0, 1, 2 or 3)"
+        )),
+    }
+}
+
 #[allow(clippy::too_many_lines)] // one arm per flag; splitting hurts readability
 fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
     let mut opts = Opts::default();
@@ -451,6 +529,35 @@ fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             "--template" if allowed.contains(&"template") => {
                 opts.template = Some(take_value("--template")?);
             }
+            "--filter" if allowed.contains(&"filter") => {
+                opts.filter = Some(take_value("--filter")?);
+            }
+            "--out-dir" if allowed.contains(&"out-dir") => {
+                opts.out_dir = Some(PathBuf::from(take_value("--out-dir")?));
+            }
+            "--force" if allowed.contains(&"force") => {
+                if inline_value.is_some() {
+                    return Err("--force takes no value".to_owned());
+                }
+                opts.force = true;
+            }
+            "-O" | "--opt-level" if allowed.contains(&"opt-level") => {
+                let value = take_value("--opt-level")?;
+                opts.opt_level = Some(parse_opt_level(&value)?);
+            }
+            _ if allowed.contains(&"opt-level")
+                && flag.starts_with("-O")
+                && flag.len() == 3
+                && inline_value.is_none() =>
+            {
+                opts.opt_level = Some(parse_opt_level(&flag[2..])?);
+            }
+            "--dry-run" if allowed.contains(&"dry-run") => {
+                if inline_value.is_some() {
+                    return Err("--dry-run takes no value".to_owned());
+                }
+                opts.dry_run = true;
+            }
             _ if flag.starts_with('-') && flag != "-" => {
                 let spellings: Vec<&str> = allowed
                     .iter()
@@ -463,6 +570,11 @@ fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
                         "path" => "--path",
                         "index" => "--index",
                         "template" => "--template",
+                        "filter" => "--filter",
+                        "out-dir" => "--out-dir",
+                        "force" => "--force",
+                        "dry-run" => "--dry-run",
+                        "opt-level" => "--opt-level",
                         _ => "--help",
                     })
                     .chain(["--help"])
@@ -759,6 +871,7 @@ fn build_to(
     prepared: &Prepared,
     target: Target,
     output: &Path,
+    opt_level: Option<u8>,
 ) -> Result<(), i32> {
     let loaded = load(resolved, prepared);
     if let Some(parent) = output.parent() {
@@ -785,6 +898,7 @@ fn build_to(
                 output: output.to_path_buf(),
                 // [link] libs from the project and its dependencies.
                 libraries: prepared.link_libs.clone(),
+                opt_level: opt_level.unwrap_or(2),
                 ..CompileOptions::default()
             };
             match nexa_driver::compile_native(&loaded, &options) {
@@ -811,7 +925,7 @@ fn build_to(
 }
 
 fn cmd_build(args: &[String]) -> i32 {
-    let opts = match parse_opts(args, &["target", "output"]) {
+    let opts = match parse_opts(args, &["target", "output", "opt-level"]) {
         Ok(opts) => opts,
         Err(message) => return usage_error("build", &message),
     };
@@ -831,7 +945,7 @@ fn cmd_build(args: &[String]) -> i32 {
         .output
         .clone()
         .unwrap_or_else(|| resolved.default_output(target == Target::Native));
-    match build_to(&resolved, &prepared, target, &output) {
+    match build_to(&resolved, &prepared, target, &output, opts.opt_level) {
         Ok(()) => {
             eprintln!(
                 "built {} ({})",
@@ -849,7 +963,7 @@ fn cmd_build(args: &[String]) -> i32 {
 }
 
 fn cmd_run(args: &[String]) -> i32 {
-    let opts = match parse_opts(args, &["target"]) {
+    let opts = match parse_opts(args, &["target", "opt-level"]) {
         Ok(opts) => opts,
         Err(message) => return usage_error("run", &message),
     };
@@ -899,7 +1013,13 @@ fn cmd_run(args: &[String]) -> i32 {
                     resolved.name
                 ))
             };
-            if let Err(code) = build_to(&resolved, &prepared, Target::Native, &output) {
+            if let Err(code) = build_to(
+                &resolved,
+                &prepared,
+                Target::Native,
+                &output,
+                opts.opt_level,
+            ) {
                 return code;
             }
             match Command::new(&output).args(&opts.program_args).status() {
@@ -939,7 +1059,7 @@ fn cmd_compile(args: &[String]) -> i32 {
             eprintln!("error: bytecode is binary; pass -o <file> (only --emit ir supports -o -)");
             return 1;
         }
-        return match build_to(&resolved, &prepared, Target::Vm, &output) {
+        return match build_to(&resolved, &prepared, Target::Vm, &output, None) {
             Ok(()) => {
                 eprintln!("built {} (vm)", output.display());
                 0
@@ -1002,12 +1122,20 @@ struct TestOutcome {
     failure: Option<String>,
 }
 
+/// Outcome of one VM test run, distinguishing compile errors
+/// from runtime panics (`#[should_panic]` cares).
+enum TestRun {
+    Exited { stdout: String, code: i32 },
+    CompileError(String),
+    RuntimeError(String),
+}
+
 fn run_test_source(
     display_name: &str,
     source: &str,
     entry_dir: &Path,
     roots: &[ModuleRoot],
-) -> Result<(String, i32), String> {
+) -> TestRun {
     let loaded = nexa_driver::load_program_str(display_name, source, entry_dir, roots);
     let config = VmConfig {
         args: Vec::new(),
@@ -1015,16 +1143,102 @@ fn run_test_source(
         ..VmConfig::default()
     };
     match nexa_driver::run_vm(&loaded, config) {
-        Ok(output) => Ok((output.stdout, output.exit_code)),
-        Err(VmError::Diagnostics(diagnostics)) => Err(diagnostics
-            .iter()
-            .map(|d| loaded.render_diagnostic(d))
-            .collect::<String>()),
-        Err(VmError::Runtime(error)) => Err(format!("{error}\n")),
+        Ok(output) => TestRun::Exited {
+            stdout: output.stdout,
+            code: output.exit_code,
+        },
+        Err(VmError::Diagnostics(diagnostics)) => TestRun::CompileError(
+            diagnostics
+                .iter()
+                .map(|d| loaded.render_diagnostic(d))
+                .collect::<String>(),
+        ),
+        Err(VmError::Runtime(error)) => TestRun::RuntimeError(format!("{error}\n")),
     }
 }
 
-fn test_file_outcomes(path: &Path, roots: &[ModuleRoot]) -> Vec<TestOutcome> {
+/// Assertion helpers injected into every `#[test]` file's harness
+/// (std-independent from the test author's point of view: no
+/// import needed, messages carry expected/actual values). A helper
+/// the file already defines is not injected, so a project can
+/// override any of them. This is the stopgap until a real
+/// `std::test` module exists; see docs/cli.md.
+const TEST_HELPERS: &[(&str, &str)] = &[
+    (
+        "assert_true",
+        "fn assert_true(condition: bool, message: &String) {\n    \
+         if !condition { __nexa_test_core::panic(message); }\n}\n",
+    ),
+    (
+        "assert_false",
+        "fn assert_false(condition: bool, message: &String) {\n    \
+         if condition { __nexa_test_core::panic(message); }\n}\n",
+    ),
+    (
+        "assert_eq_i64",
+        "fn assert_eq_i64(actual: i64, expected: i64, message: &String) {\n    \
+         if actual != expected {\n        \
+         let detail = __nexa_test_strings::concat(message, &\": expected \");\n        \
+         let detail = __nexa_test_strings::concat(&detail, &__nexa_test_strings::to_string(expected));\n        \
+         let detail = __nexa_test_strings::concat(&detail, &\", got \");\n        \
+         let detail = __nexa_test_strings::concat(&detail, &__nexa_test_strings::to_string(actual));\n        \
+         __nexa_test_core::panic(&detail);\n    }\n}\n",
+    ),
+    (
+        "assert_ne_i64",
+        "fn assert_ne_i64(actual: i64, unexpected: i64, message: &String) {\n    \
+         if actual == unexpected {\n        \
+         let detail = __nexa_test_strings::concat(message, &\": both are \");\n        \
+         let detail = __nexa_test_strings::concat(&detail, &__nexa_test_strings::to_string(actual));\n        \
+         __nexa_test_core::panic(&detail);\n    }\n}\n",
+    ),
+    (
+        "assert_eq_str",
+        "fn assert_eq_str(actual: &String, expected: &String, message: &String) {\n    \
+         if *actual != *expected {\n        \
+         let detail = __nexa_test_strings::concat(message, &\": expected \\\"\");\n        \
+         let detail = __nexa_test_strings::concat(&detail, expected);\n        \
+         let detail = __nexa_test_strings::concat(&detail, &\"\\\", got \\\"\");\n        \
+         let detail = __nexa_test_strings::concat(&detail, actual);\n        \
+         let detail = __nexa_test_strings::concat(&detail, &\"\\\"\");\n        \
+         __nexa_test_core::panic(&detail);\n    }\n}\n",
+    ),
+];
+
+/// Harness source for one `#[test]` function: the file, aliased
+/// std imports for the helpers (aliases cannot collide with the
+/// file's own imports), the helpers the file does not define, and
+/// a generated `main` calling the test.
+fn test_harness(
+    source: &str,
+    defined_fns: &[String],
+    test_name: &str,
+    returns_code: bool,
+) -> String {
+    let mut harness = String::from(source);
+    harness.push_str(
+        "\nuse std::core as __nexa_test_core;\nuse std::strings as __nexa_test_strings;\n",
+    );
+    for (name, body) in TEST_HELPERS {
+        if !defined_fns.iter().any(|defined| defined == name) {
+            harness.push_str(body);
+        }
+    }
+    if returns_code {
+        let _ = write!(
+            harness,
+            "fn main() -> i32 {{\n    return {test_name}();\n}}\n"
+        );
+    } else {
+        let _ = write!(
+            harness,
+            "fn main() -> i32 {{\n    {test_name}();\n    return 0;\n}}\n"
+        );
+    }
+    harness
+}
+
+fn test_file_outcomes(path: &Path, roots: &[ModuleRoot], filter: Option<&str>) -> Vec<TestOutcome> {
     let stem = path
         .file_stem()
         .map_or_else(|| "test".to_owned(), |n| n.to_string_lossy().into_owned());
@@ -1032,6 +1246,7 @@ fn test_file_outcomes(path: &Path, roots: &[ModuleRoot]) -> Vec<TestOutcome> {
         name,
         failure: Some(detail),
     };
+    let matches_filter = |name: &str| filter.map_or(true, |filter| name.contains(filter));
     let source = match std::fs::read_to_string(path) {
         Ok(source) => source,
         Err(e) => return vec![fail(stem, format!("cannot read {}: {e}", path.display()))],
@@ -1049,14 +1264,16 @@ fn test_file_outcomes(path: &Path, roots: &[ModuleRoot]) -> Vec<TestOutcome> {
     }
     let entry_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut test_fns = Vec::new();
+    let mut defined_fns = Vec::new();
     let mut has_main = false;
     for item in &parsed.program.items {
         if let nexa_parser::ast::ItemKind::Fn(decl) = &item.kind {
+            defined_fns.push(decl.name.name.clone());
             if decl.name.name == "main" {
                 has_main = true;
             }
             if item.attributes.iter().any(|attr| attr.name.name == "test") {
-                test_fns.push(decl);
+                test_fns.push((decl, item));
             }
         }
     }
@@ -1073,48 +1290,98 @@ fn test_file_outcomes(path: &Path, roots: &[ModuleRoot]) -> Vec<TestOutcome> {
                 "no #[test] functions and no main in this file".to_owned(),
             )];
         }
+        if !matches_filter(&stem) {
+            return Vec::new();
+        }
         return vec![match run_test_source(&display, &source, entry_dir, roots) {
-            Ok((_, 0)) => TestOutcome {
+            TestRun::Exited { code: 0, .. } => TestOutcome {
                 name: stem,
                 failure: None,
             },
-            Ok((stdout, code)) => fail(
+            TestRun::Exited { stdout, code } => fail(
                 stem,
                 format!("main exited with code {code}\nstdout:\n{stdout}"),
             ),
-            Err(detail) => fail(stem, detail),
+            TestRun::CompileError(detail) | TestRun::RuntimeError(detail) => fail(stem, detail),
         }];
     }
     test_fns
         .iter()
-        .map(|decl| {
-            let name = format!("{stem}::{}", decl.name.name);
-            if !decl.params.is_empty() {
-                return fail(name, "#[test] functions must take no arguments".to_owned());
-            }
-            let harness = if decl.return_type.is_some() {
-                format!(
-                    "{source}\nfn main() -> i32 {{\n    return {}();\n}}\n",
-                    decl.name.name
-                )
-            } else {
-                format!(
-                    "{source}\nfn main() -> i32 {{\n    {}();\n    return 0;\n}}\n",
-                    decl.name.name
-                )
-            };
-            match run_test_source(&display, &harness, entry_dir, roots) {
-                Ok((_, 0)) => TestOutcome {
-                    name,
-                    failure: None,
-                },
-                Ok((stdout, code)) => {
-                    fail(name, format!("exited with code {code}\nstdout:\n{stdout}"))
-                }
-                Err(detail) => fail(name, detail),
-            }
+        .filter(|(decl, _)| matches_filter(&format!("{stem}::{}", decl.name.name)))
+        .map(|(decl, item)| {
+            run_one_test_fn(
+                &format!("{stem}::{}", decl.name.name),
+                decl,
+                item,
+                &source,
+                &defined_fns,
+                &display,
+                entry_dir,
+                roots,
+            )
         })
         .collect()
+}
+
+/// Run one `#[test]` function in its generated harness and judge
+/// the outcome, honoring `#[should_panic]` / `expected = "..."`.
+#[allow(clippy::too_many_arguments)] // one test's full context, no natural grouping
+fn run_one_test_fn(
+    name: &str,
+    decl: &nexa_parser::ast::FnDecl,
+    item: &nexa_parser::ast::Item,
+    source: &str,
+    defined_fns: &[String],
+    display: &str,
+    entry_dir: &Path,
+    roots: &[ModuleRoot],
+) -> TestOutcome {
+    let name = name.to_owned();
+    let fail = |name: String, detail: String| TestOutcome {
+        name,
+        failure: Some(detail),
+    };
+    if !decl.params.is_empty() {
+        return fail(name, "#[test] functions must take no arguments".to_owned());
+    }
+    let should_panic = item
+        .attributes
+        .iter()
+        .find(|attr| attr.name.name == "should_panic");
+    let expected = should_panic.and_then(|attr| attr.value_of("expected"));
+    let harness = test_harness(
+        source,
+        defined_fns,
+        &decl.name.name,
+        decl.return_type.is_some(),
+    );
+    match run_test_source(display, &harness, entry_dir, roots) {
+        TestRun::Exited { code: 0, .. } if should_panic.is_some() => fail(
+            name,
+            "test did not panic, but #[should_panic] requires a panic".to_owned(),
+        ),
+        TestRun::Exited { code: 0, .. } => TestOutcome {
+            name,
+            failure: None,
+        },
+        TestRun::Exited { stdout, code } => {
+            fail(name, format!("exited with code {code}\nstdout:\n{stdout}"))
+        }
+        TestRun::RuntimeError(detail) if should_panic.is_some() => match expected {
+            Some(text) if !detail.contains(text) => fail(
+                name,
+                format!(
+                    "panicked, but the message does not contain \
+                     #[should_panic(expected = \"{text}\")]:\n{detail}"
+                ),
+            ),
+            _ => TestOutcome {
+                name,
+                failure: None,
+            },
+        },
+        TestRun::CompileError(detail) | TestRun::RuntimeError(detail) => fail(name, detail),
+    }
 }
 
 /// Module roots for project tests: every dependency plus the
@@ -1141,7 +1408,7 @@ fn test_roots(root: &Path, single_file: bool) -> Result<Vec<ModuleRoot>, i32> {
 }
 
 fn cmd_test(args: &[String]) -> i32 {
-    let opts = match parse_opts(args, &[]) {
+    let opts = match parse_opts(args, &["filter"]) {
         Ok(opts) => opts,
         Err(message) => return usage_error("test", &message),
     };
@@ -1193,7 +1460,7 @@ fn cmd_test(args: &[String]) -> i32 {
     let mut passed = 0_usize;
     let mut failures: Vec<TestOutcome> = Vec::new();
     for file in &files {
-        for outcome in test_file_outcomes(file, &roots) {
+        for outcome in test_file_outcomes(file, &roots, opts.filter.as_deref()) {
             if outcome.failure.is_none() {
                 passed += 1;
                 println!("test {} ... ok", outcome.name);
@@ -1215,6 +1482,13 @@ fn cmd_test(args: &[String]) -> i32 {
             }
         }
     }
+    if passed == 0 && failures.is_empty() {
+        match &opts.filter {
+            Some(filter) => eprintln!("error: no tests matched --filter \"{filter}\""),
+            None => eprintln!("error: no tests found"),
+        }
+        return 1;
+    }
     println!(
         "\ntest result: {} passed; {} failed; {} total",
         passed,
@@ -1222,6 +1496,154 @@ fn cmd_test(args: &[String]) -> i32 {
         passed + failures.len()
     );
     i32::from(!failures.is_empty())
+}
+
+// ---------------------------------------------------------------------
+// publish / search (NPMX local registry)
+// ---------------------------------------------------------------------
+
+fn cmd_publish(args: &[String]) -> i32 {
+    let opts = match parse_opts(args, &["index", "force", "dry-run"]) {
+        Ok(opts) => opts,
+        Err(message) => return usage_error("publish", &message),
+    };
+    if opts.positional.len() > 1 {
+        return usage_error("publish", "expected at most one package directory");
+    }
+    let dir = match opts.positional.first() {
+        Some(arg) => {
+            let path = Path::new(arg);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                cwd().join(path)
+            }
+        }
+        None => cwd(),
+    };
+    if !dir.is_dir() {
+        eprintln!("error: {} does not exist", dir.display());
+        return 1;
+    }
+    let options = nexa_npmx::PublishOptions {
+        index: opts.index.clone(),
+        force: opts.force,
+        dry_run: opts.dry_run,
+    };
+    match nexa_npmx::publish_package(&dir, &cwd(), &options) {
+        Ok(published) => {
+            for warning in &published.warnings {
+                eprintln!("{warning}");
+            }
+            if opts.dry_run {
+                println!(
+                    "dry run: would publish {} {} to {}",
+                    published.name,
+                    published.version,
+                    published.index_path.display()
+                );
+                println!(
+                    "package sources would be copied to {}",
+                    published.package_dir.display()
+                );
+                print!("{}", published.entry_text);
+            } else {
+                println!(
+                    "{} {} {} to {}",
+                    if published.replaced {
+                        "republished"
+                    } else {
+                        "published"
+                    },
+                    published.name,
+                    published.version,
+                    published.index_path.display()
+                );
+                println!("package: {}", published.package_dir.display());
+                if let Some(commit) = &published.commit {
+                    println!("commit: {commit}");
+                }
+                println!("checksum: {}", published.checksum);
+            }
+            0
+        }
+        Err(error) => package_error(&error),
+    }
+}
+
+fn cmd_search(args: &[String]) -> i32 {
+    let opts = match parse_opts(args, &["index"]) {
+        Ok(opts) => opts,
+        Err(message) => return usage_error("search", &message),
+    };
+    if opts.positional.len() > 1 {
+        return usage_error("search", "expected at most one query");
+    }
+    let dir = cwd();
+    let manifest_index = nexa_npmx::load_root_manifest(&dir)
+        .ok()
+        .and_then(|manifest| manifest.registry_index);
+    let options = nexa_npmx::ResolveOptions {
+        cache_dir: None,
+        index: opts.index.clone(),
+    };
+    let Some(location) =
+        nexa_npmx::registry::index_location(&dir, manifest_index.as_deref(), &options)
+    else {
+        eprintln!(
+            "error[NX0905]: no registry index is configured; NPMX has no hosted \
+             registry — pass --index <path|file://...>, set NEXA_INDEX, add \
+             [registry] index = \"nexa-index.toml\" to nexa.toml, or place a \
+             nexa-index.toml in the current directory (see docs/npmx.md)"
+        );
+        return 1;
+    };
+    let index = match nexa_npmx::registry::load_index(&location, &dir) {
+        Ok(index) => index,
+        Err(error) => return package_error(&error),
+    };
+    let query = opts.positional.first().map(|q| q.to_lowercase());
+    let mut by_name: std::collections::BTreeMap<&str, Vec<&nexa_npmx::IndexEntry>> =
+        std::collections::BTreeMap::new();
+    for entry in &index.entries {
+        if query
+            .as_ref()
+            .map_or(true, |query| entry.name.to_lowercase().contains(query))
+        {
+            by_name.entry(&entry.name).or_default().push(entry);
+        }
+    }
+    if by_name.is_empty() {
+        match &opts.positional.first() {
+            Some(query) => {
+                eprintln!("no packages matching \"{query}\" in {}", index.source);
+            }
+            None => eprintln!("no packages listed in {}", index.source),
+        }
+        return 1;
+    }
+    for (name, mut entries) in by_name {
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.version));
+        println!("{name}");
+        for (position, entry) in entries.iter().enumerate() {
+            let latest = if position == 0 { " (latest)" } else { "" };
+            let deps = if entry.dependencies.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " — depends on {}",
+                    entry
+                        .dependencies
+                        .iter()
+                        .map(|dep| format!("{} {}", dep.name, dep.constraint.raw))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            println!("  {}{latest}{deps}", entry.version);
+        }
+    }
+    0
 }
 
 // ---------------------------------------------------------------------
@@ -1375,6 +1797,32 @@ fn add_select_entry(
     };
     let index =
         nexa_npmx::registry::load_index(&location, dir).map_err(|error| package_error(&error))?;
+    // The solver picks the version: highest matching the
+    // constraint whose own registry dependencies (index metadata)
+    // can also be satisfied. `select` first, only to keep the
+    // precise NX0905 diagnostics for unlisted/no-match packages.
+    if index.select(name, constraint).is_some() {
+        let requirement = nexa_npmx::Requirement::new(
+            "nexac add",
+            name,
+            constraint
+                .cloned()
+                .unwrap_or_else(nexa_npmx::Constraint::any),
+        );
+        match nexa_npmx::solve_versions(&index, &[requirement]) {
+            Ok(solved) => {
+                let version = solved[name];
+                let entry = index
+                    .entries
+                    .iter()
+                    .find(|entry| entry.name == name && entry.version == version)
+                    .expect("solver picked a listed version")
+                    .clone();
+                return Ok((index, entry));
+            }
+            Err(error) => return Err(package_error(&error)),
+        }
+    }
     let Some(entry) = index.select(name, constraint).cloned() else {
         let available = index.versions_of(name);
         if available.is_empty() {
@@ -2001,7 +2449,30 @@ fn item_heading(item: &nexa_parser::ast::Item) -> String {
     }
 }
 
-fn doc_for_file(path: &Path) -> Result<String, String> {
+/// `//!` module documentation lines at the top of a file (before
+/// the `module` declaration).
+fn module_doc_lines(source: &str) -> Vec<String> {
+    let mut docs = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("//!") {
+            docs.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+        } else if trimmed.starts_with("module ")
+            || trimmed.starts_with("module\t")
+            || (!trimmed.is_empty() && !docs.is_empty())
+        {
+            // The module declaration, or the first real item after
+            // the module docs: stop, so a stray //! later in the
+            // file is not module documentation.
+            break;
+        }
+    }
+    docs
+}
+
+/// Markdown section for one file, plus its module name (for
+/// `--out-dir` page naming/linking).
+fn doc_for_file(path: &Path) -> Result<(String, String), String> {
     let display = path.display().to_string();
     let source =
         std::fs::read_to_string(path).map_err(|e| format!("cannot read {display}: {e}"))?;
@@ -2022,6 +2493,14 @@ fn doc_for_file(path: &Path) -> Result<String, String> {
         path.file_name()
             .map_or_else(|| display.clone(), |n| n.to_string_lossy().into_owned())
     );
+    let module_docs = module_doc_lines(&source);
+    if !module_docs.is_empty() {
+        for line in &module_docs {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
     let mut documented = 0_usize;
     for item in &parsed.program.items {
         let is_impl = matches!(item.kind, nexa_parser::ast::ItemKind::Impl(_));
@@ -2058,14 +2537,17 @@ fn doc_for_file(path: &Path) -> Result<String, String> {
     if documented == 0 {
         out.push_str("_No public items._\n\n");
     }
-    Ok(out)
+    Ok((parsed.program.module.name.clone(), out))
 }
 
 fn cmd_doc(args: &[String]) -> i32 {
-    let opts = match parse_opts(args, &["output"]) {
+    let opts = match parse_opts(args, &["output", "out-dir"]) {
         Ok(opts) => opts,
         Err(message) => return usage_error("doc", &message),
     };
+    if opts.output.is_some() && opts.out_dir.is_some() {
+        return usage_error("doc", "-o and --out-dir are mutually exclusive");
+    }
     let resolved = match resolve_positional("doc", &opts) {
         Ok(resolved) => resolved,
         Err(code) => return code,
@@ -2074,19 +2556,26 @@ fn cmd_doc(args: &[String]) -> i32 {
         Some(dir) => collect_nx_files(&dir.join("src")),
         None => vec![resolved.entry.clone()],
     };
-    let mut markdown = format!("# {} documentation\n\n", resolved.name);
-    let _ = writeln!(
-        markdown,
-        "Generated by `nexac doc` (nexac {VERSION}) from `///` comments and public signatures.\n"
-    );
+    let mut sections: Vec<(String, String)> = Vec::new();
     for file in &files {
         match doc_for_file(file) {
-            Ok(section) => markdown.push_str(&section),
+            Ok(section) => sections.push(section),
             Err(detail) => {
                 eprint!("{detail}");
                 return 1;
             }
         }
+    }
+    if let Some(out_dir) = &opts.out_dir {
+        return write_doc_dir(&resolved.name, &sections, out_dir);
+    }
+    let mut markdown = format!("# {} documentation\n\n", resolved.name);
+    let _ = writeln!(
+        markdown,
+        "Generated by `nexac doc` (nexac {VERSION}) from `///` comments and public signatures.\n"
+    );
+    for (_, section) in &sections {
+        markdown.push_str(section);
     }
     if let Some(path) = &opts.output {
         if let Some(parent) = path.parent() {
@@ -2107,6 +2596,49 @@ fn cmd_doc(args: &[String]) -> i32 {
     } else {
         print!("{markdown}");
         0
+    }
+}
+
+/// `--out-dir`: one page per module (`<module>.md`, deduplicated
+/// with a numeric suffix) plus `index.md` linking them.
+fn write_doc_dir(name: &str, sections: &[(String, String)], out_dir: &Path) -> i32 {
+    if let Err(e) = std::fs::create_dir_all(out_dir) {
+        eprintln!("error: cannot create {}: {e}", out_dir.display());
+        return 1;
+    }
+    let mut used: Vec<String> = vec!["index".to_owned()];
+    let mut index = format!("# {name} documentation\n\n");
+    let _ = writeln!(
+        index,
+        "Generated by `nexac doc` (nexac {VERSION}) from `///` comments and public signatures.\n"
+    );
+    for (module, section) in sections {
+        let mut page = module.clone();
+        let mut suffix = 2;
+        while used.contains(&page) {
+            page = format!("{module}-{suffix}");
+            suffix += 1;
+        }
+        used.push(page.clone());
+        let _ = writeln!(index, "- [module {module}]({page}.md)");
+        let path = out_dir.join(format!("{page}.md"));
+        let text = format!("# {name} documentation\n\n{section}");
+        if let Err(e) = std::fs::write(&path, text) {
+            eprintln!("error: cannot write {}: {e}", path.display());
+            return 1;
+        }
+        eprintln!("wrote {}", path.display());
+    }
+    let index_path = out_dir.join("index.md");
+    match std::fs::write(&index_path, index) {
+        Ok(()) => {
+            eprintln!("wrote {}", index_path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("error: cannot write {}: {e}", index_path.display());
+            1
+        }
     }
 }
 

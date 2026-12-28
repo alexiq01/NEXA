@@ -1,4 +1,6 @@
-# NEXA Grammar v1 (Draft)
+# NEXA Grammar v1
+
+Status: stable for NEXA 1.0.0; see `docs/stability.md`.
 
 EBNF for the surface syntax. Terminals in quotes are keywords/punctuation;
 `IDENT`, `INT`, `FLOAT`, `STRING`, `CHAR`, `LIFETIME` are lexical tokens
@@ -10,6 +12,7 @@ program        = module_decl { item } ;
 module_decl    = "module" IDENT ";" ;
 
 item           = { attribute } [ "pub" ] ( fn_decl | task_fn_decl
+                           | async_fn_decl
                            | struct_decl | enum_decl | trait_decl
                            | impl_decl | const_decl | use_decl
                            | resource_decl | extern_block ) ;
@@ -35,6 +38,10 @@ const_decl     = "const" IDENT ":" type "=" expr ";" ;
 fn_decl        = "fn" IDENT [ generics ] "(" [ params ] ")"
                  [ "->" type ] block ;
 task_fn_decl   = "task" fn_decl ;
+async_fn_decl  = "async" fn_decl ;  (* v1.0: eager task; calling it
+                    spawns and returns Task<T>. "async task fn" and
+                    "task async fn" are NX0105. Impl methods may
+                    parse "async" but are NX0217 semantically. *)
 params         = param { "," param } [ "," ] ;
 param          = [ "var" ] IDENT ":" type ;
 generics       = "<" generic { "," generic } ">" ;
@@ -53,10 +60,9 @@ trait_decl     = "trait" IDENT [ generics ] "{" { fn_signature } "}" ;
                  (* generics on a trait parse but are NX0230; trait
                     methods must take self: Self / &Self / &mut Self.
                     A generic bound path may name a user trait
-                    (static dispatch) as well as Ord/Eq. There is
-                    no `dyn Trait` type and no `async fn`: both are
-                    diagnosed with pointers to trait bounds and
-                    task fn + spawn/await_timeout respectively. *)
+                    (static dispatch) as well as Ord/Eq. Borrowed
+                    trait objects "&dyn Trait" / "&mut dyn Trait"
+                    exist (v1.0); bare "dyn Trait" is NX0104. *)
 fn_signature   = "fn" IDENT "(" [ params ] ")" [ "->" type ] ";" ;
 impl_decl      = "impl" [ generics ] [ path "for" ] type "{" { fn_decl } "}" ;
 
@@ -64,7 +70,7 @@ resource_decl  = "resource" IDENT "{" { resource_entry } "}" ;
 resource_entry = IDENT ":" INT IDENT ";" ;   (* e.g. memory: 256 MiB; *)
 
 type           = path [ "<" type { "," type } ">" ]
-               | "&" [ LIFETIME ] [ "mut" ] type
+               | "&" [ LIFETIME ] [ "mut" ] ( "dyn" path | type )
                | "*" ( "const" | "mut" ) type      (* raw pointer *)
                | [ "extern" STRING ] "fn" "(" [ type { "," type } ] ")"
                  [ "->" type ]                      (* function pointer *)
@@ -168,3 +174,16 @@ Notes:
 - Generic bounds (v0.4): `generic = IDENT [ ":" path { "+" path } ]`
   where each bound path must be the builtin `Ord` or `Eq`; anything
   else is `NX0229`. See language-spec-v1.md section 5b.
+
+- `async fn` (v1.0) declares an eager task function: calling it
+  spawns the task and returns `Task<T>`; `await` collects the
+  result. It is not a lazy future. See language-spec-v1.md
+  section 10.
+- `&dyn Trait` / `&mut dyn Trait` (v1.0) are borrowed trait
+  objects (fat pointers with a vtable). `dyn` is only valid
+  directly after `&`/`&mut` (optionally with a lifetime); bare
+  `dyn Trait` is `NX0104`. Object-safety and coercion rules are
+  in language-spec-v1.md section 5c.
+- A self-recursive closure (v1.0) needs its type known up front:
+  `let fib: fn(i64) -> i64 = |n| { ... fib(n - 1) ... };` or a
+  fully annotated closure. The binding must be `let`, not `var`.

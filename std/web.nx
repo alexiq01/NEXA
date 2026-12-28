@@ -1,13 +1,14 @@
 module web;
 
 // A small HTTP/1.1 web framework with routing, JSON responses,
-// static files and WebSocket text echo, built on the TCP byte
-// intrinsics (so bodies and frames are binary-safe at the socket
-// layer; request/response bodies themselves are UTF-8 text).
+// static files, WebSocket text echo + broadcast, keep-alive,
+// optional TLS, and an optional concurrent worker pool, built on
+// the TCP/TLS byte intrinsics (bodies and frames are binary-safe
+// at the socket layer; request/response bodies are UTF-8 text).
 //
 //   use std::web;
 //
-//   fn main() -> i32 {
+//   fn build_router() -> web::Router {
 //       var router = web::router();
 //       web::get(&mut router, &"/", |req| web::html(&"<h1>hi</h1>"));
 //       web::get(&mut router, &"/users/:id", |req| {
@@ -15,44 +16,79 @@ module web;
 //       });
 //       web::static_files(&mut router, &"/static", &"static");
 //       web::websocket(&mut router, &"/ws", |message| *message);
-//       match web::serve(8080, router) {
+//       return router;
+//   }
+//
+//   fn main() -> i32 {
+//       // Sequential, plain HTTP:
+//       //   web::serve(8080, build_router())
+//       // Concurrent (4 workers), plain HTTP:
+//       //   web::serve_concurrent(8080, build_router, 4)
+//       // Sequential HTTPS from PEM files:
+//       //   web::serve_tls(8443, build_router(), &"cert.pem", &"key.pem")
+//       // Concurrent HTTPS:
+//       //   web::serve_tls_concurrent(8443, build_router, 4, &"cert.pem", &"key.pem")
+//       match web::serve_concurrent(8080, build_router, 4) {
 //           Ok(_) => 0,
 //           Err(message) => { print(message); 1 }
 //       }
 //   }
 //
+// Why a router *factory* for the concurrent server: handler
+// closures are move-only values that cannot be cloned or shared
+// between tasks (spawning a second task with the same closure is
+// NX0301), so one Router cannot be handed to several workers.
+// The factory is called once per worker and each worker owns its
+// router; workers share only the listener handle and two shared
+// atomic counters (stop flag + served count). Named `fn` handlers
+// and capture-free closures make factories trivial; a factory
+// that captures state must give each worker its own copy, which
+// is exactly the honest semantics. On the native target workers
+// are OS threads; on the VM they are cooperative tasks and the
+// server polls sockets with short timeouts, yielding between
+// polls, so a handler that `sleep_ms`s or waits on a slow client
+// does not stall the other workers (a handler stuck in other
+// blocking host IO still blocks the whole VM — see below).
+//
+// WebSocket broadcast: every upgraded connection is registered;
+// `web::broadcast(&"text")` sends one text frame to all of them
+// (including the caller's own connection when called from a
+// WebSocket handler) and returns how many sends succeeded. Frame
+// sends are serialized by the runtime, so broadcasts from other
+// workers can never interleave bytes inside a reply frame.
+//
 // Honest limits, by design and by language:
-// - Sequential: one connection at a time. A `Router` holds handler
-//   closures in a vector, and closures are move-only values that
-//   cannot be cloned or shared between tasks (verified: spawning a
-//   second task with the same closure is NX0301), so there is no
-//   honest way to hand the same router to per-connection tasks.
-//   Socket handles are plain i64 and could cross tasks, and named
-//   `fn` handlers could too, but the router as a whole cannot. On
-//   the VM a blocking recv blocks the whole VM anyway. A slow or
-//   idle client therefore stalls the server; accepted sockets get
-//   a 10 second read/write timeout, except upgraded WebSocket
-//   connections, which own the server until they close.
-// - No keep-alive and no pipelining: every response carries
-//   `Connection: close` and the socket closes after one request
-//   (HEAD is answered from the GET route with the body suppressed).
-// - No TLS, no chunked request bodies (501), no compression, no
-//   WebSocket subprotocol negotiation, no binary WebSocket
-//   messages (close 1003), and no broadcast: with one connection
-//   at a time there is nobody to broadcast to. WebSocket handlers
-//   transform one text message into one reply text message.
+// - Keep-alive is HTTP/1.1 persistent connections with correct
+//   Content-Length; `Connection: close` is honored, HTTP/1.0
+//   closes unless it asks for keep-alive, idle keep-alive
+//   connections close after 5 seconds, and there is no pipelining
+//   beyond answering requests already buffered. No chunked
+//   request bodies (501), no compression, no WebSocket
+//   subprotocol negotiation, no binary WebSocket messages
+//   (close 1003). WebSocket handlers transform one text message
+//   into one reply text message (always sent, even when empty).
+// - TLS needs PEM certificate/key files; there is no automatic
+//   certificate provisioning and no client-certificate auth.
+//   Native TLS uses the system OpenSSL loaded at runtime (a
+//   clear error when it is absent); the VM uses rustls.
 // - Request headers are capped at 64 KiB, bodies and WebSocket
 //   messages at 1 MiB. Static files are read as UTF-8 text, so
 //   binary assets (images, fonts) do not survive; `..` segments
 //   are rejected, but symlinks inside the served directory are
 //   followed. Serve only directories you mean to publish.
-// - A handler that panics stops the server (there is no per-request
-//   panic recovery); return an error response instead.
+// - A handler that panics stops its worker (the sequential
+//   server stops entirely); there is no per-request panic
+//   recovery. Return an error response instead.
+// - `serve_n`/`serve_concurrent_n` count *requests* (a WebSocket
+//   session counts as one). The concurrent variant may serve a
+//   few requests past the limit that were already in flight on
+//   other workers when the limit was reached.
 // - In the browser (WASM) every socket operation fails with
 //   "networking is not available in the browser", so `serve`
-//   returns that error instead of pretending to listen. On the VM,
-//   request logs go to the host-captured stdout, so they appear
-//   when the program exits, not live.
+//   returns that error instead of pretending to listen, and
+//   `broadcast` delivers to nobody. On the VM, request logs go
+//   to the host-captured stdout, so they appear when the program
+//   exits, not live.
 
 use std::base64;
 use std::crypto;
@@ -108,6 +144,18 @@ pub struct Router {
 pub struct Server {
     listener_handle: i64,
     router: Router,
+    tls: bool,
+    pub port: i64,
+}
+
+// A concurrent server that is bound but not serving yet, so the
+// caller can read the actual port (port 0 picks an ephemeral one)
+// before serving. `factory` is called once per worker.
+pub struct ConcurrentServer {
+    listener_handle: i64,
+    tls: bool,
+    factory: fn() -> Router,
+    workers: i64,
     pub port: i64,
 }
 
@@ -569,6 +617,7 @@ struct Parsed {
     status: i64,
     request: Request,
     leftover: Vector<i64>,
+    keep_alive: bool,
 }
 
 fn empty_request() -> Request {
@@ -579,7 +628,14 @@ fn empty_request() -> Request {
 
 fn parsed_error(status: i64) -> Parsed {
     var leftover: Vector<i64> = __nexa_vec_new_i64();
-    return Parsed { status: status, request: empty_request(), leftover: leftover };
+    return Parsed { status: status, request: empty_request(), leftover: leftover, keep_alive: false };
+}
+
+fn stop_requested(stop: i64) -> bool {
+    if stop == 0 {
+        return false;
+    }
+    return __nexa_shared_i64_get(stop) != 0;
 }
 
 // Index just past the CRLFCRLF header terminator, or -1.
@@ -613,16 +669,32 @@ fn append_bytes(target: &mut Vector<i64>, source: &Vector<i64>) {
     }
 }
 
-fn read_request(handle: i64) -> Parsed {
-    var buffer: Vector<i64> = __nexa_vec_new_i64();
-    var end: i64 = -1;
+// Read one request. `initial` carries bytes already read past the
+// previous request on a keep-alive connection. Socket reads poll
+// with a short timeout (set by the caller) so the VM scheduler can
+// run other workers between polls; `deadline_ms` (wall clock)
+// bounds the whole read, and a set `stop` cell ends an idle wait.
+// A clean EOF or idle timeout before any byte is status -1.
+fn read_request(handle: i64, initial: Vector<i64>, deadline_ms: i64, stop: i64) -> Parsed {
+    var buffer = initial;
+    var end: i64 = header_end(&buffer);
     while end < 0 {
         if __nexa_vec_len_i64(&buffer) > MAX_HEADER_BYTES {
             return parsed_error(431);
         }
         let chunk = match __nexa_tcp_recv_bytes(handle, 8192) {
             Ok(bytes) => bytes,
-            Err(_) => {
+            Err(message) => {
+                if message == "timed out" {
+                    if stop_requested(stop) || time::now_ms() >= deadline_ms {
+                        if __nexa_vec_len_i64(&buffer) == 0 {
+                            return parsed_error(-1);
+                        }
+                        return parsed_error(400);
+                    }
+                    time::sleep_ms(1);
+                    continue;
+                }
                 return parsed_error(-1);
             }
         };
@@ -688,6 +760,16 @@ fn read_request(handle: i64) -> Parsed {
     request.query = query;
     request.headers = headers;
 
+    // Keep-alive: HTTP/1.1 persists unless `Connection: close`;
+    // HTTP/1.0 closes unless `Connection: keep-alive`.
+    let connection = __nexa_str_lower(&header(&request, &"connection"));
+    var keep_alive = false;
+    if version == "HTTP/1.1" {
+        keep_alive = !__nexa_str_contains(&connection, &"close");
+    } else if __nexa_str_contains(&connection, &"keep-alive") {
+        keep_alive = true;
+    }
+
     if __nexa_str_contains(&__nexa_str_lower(&header(&request, &"transfer-encoding")), &"chunked") {
         return parsed_error(501);
     }
@@ -721,7 +803,11 @@ fn read_request(handle: i64) -> Parsed {
     while __nexa_vec_len_i64(&buffer) - end < content_length {
         let chunk = match __nexa_tcp_recv_bytes(handle, 8192) {
             Ok(bytes) => bytes,
-            Err(_) => {
+            Err(message) => {
+                if message == "timed out" && time::now_ms() < deadline_ms {
+                    time::sleep_ms(1);
+                    continue;
+                }
                 return parsed_error(-1);
             }
         };
@@ -738,10 +824,10 @@ fn read_request(handle: i64) -> Parsed {
         }
     };
     let leftover = slice_bytes(&buffer, end + content_length, __nexa_vec_len_i64(&buffer) - end - content_length);
-    return Parsed { status: 0, request: request, leftover: leftover };
+    return Parsed { status: 0, request: request, leftover: leftover, keep_alive: keep_alive };
 }
 
-fn write_response(handle: i64, resp: &Response, head_only: bool) {
+fn write_response(handle: i64, resp: &Response, head_only: bool, keep_alive: bool) -> bool {
     var body = clone(&resp.body);
     if resp.status == 204 || resp.status == 304 {
         body = "";
@@ -752,7 +838,11 @@ fn write_response(handle: i64, resp: &Response, head_only: bool) {
         status = 500;
     }
     let content_type = sanitize_header(&resp.content_type);
-    var head = f"HTTP/1.1 {status} {reason(status)}\r\nContent-Type: {content_type}\r\nContent-Length: {__nexa_vec_len_i64(&body_bytes)}\r\nConnection: close\r\n";
+    var connection: String = "close";
+    if keep_alive {
+        connection = "keep-alive";
+    }
+    var head = f"HTTP/1.1 {status} {reason(status)}\r\nContent-Type: {content_type}\r\nContent-Length: {__nexa_vec_len_i64(&body_bytes)}\r\nConnection: {connection}\r\n";
     head = __nexa_str_concat(&head, &resp.headers);
     head = __nexa_str_concat(&head, &"\r\n");
     var wire = base64::bytes_of(&head);
@@ -760,8 +850,8 @@ fn write_response(handle: i64, resp: &Response, head_only: bool) {
         append_bytes(&mut wire, &body_bytes);
     }
     match __nexa_tcp_send_bytes(handle, &wire) {
-        Ok(_) => {}
-        Err(_) => {}
+        Ok(_) => true,
+        Err(_) => false,
     }
 }
 
@@ -777,29 +867,22 @@ pub fn websocket_accept_key(key: &String) -> String {
     return base64::encode_bytes(&digest);
 }
 
+// Frame sends go through the runtime intrinsic so they are
+// serialized against broadcasts from other workers: frame bytes
+// can never interleave on the wire.
 fn ws_send_frame(handle: i64, opcode: i64, payload: &Vector<i64>) -> bool {
-    var frame: Vector<i64> = __nexa_vec_new_i64();
-    __nexa_vec_push_i64(&mut frame, 0x80 | opcode);
-    let length = __nexa_vec_len_i64(payload);
-    if length < 126 {
-        __nexa_vec_push_i64(&mut frame, length);
-    } else if length <= 65535 {
-        __nexa_vec_push_i64(&mut frame, 126);
-        __nexa_vec_push_i64(&mut frame, length >> 8 & 0xFF);
-        __nexa_vec_push_i64(&mut frame, length & 0xFF);
-    } else {
-        __nexa_vec_push_i64(&mut frame, 127);
-        var shift: i64 = 56;
-        while shift >= 0 {
-            __nexa_vec_push_i64(&mut frame, length >> shift & 0xFF);
-            shift -= 8;
-        }
-    }
-    append_bytes(&mut frame, payload);
-    match __nexa_tcp_send_bytes(handle, &frame) {
+    match __nexa_ws_send_frame(handle, opcode, payload) {
         Ok(_) => true,
         Err(_) => false,
     }
+}
+
+// Send one text message to every connected WebSocket client on
+// this server (all workers), including the caller's own
+// connection when called from a WebSocket handler. Returns how
+// many sends succeeded; dead connections are pruned.
+pub fn broadcast(message: &String) -> i64 {
+    return __nexa_ws_broadcast(message);
 }
 
 fn ws_send_close(handle: i64, code: i64) {
@@ -824,11 +907,18 @@ struct ByteReader {
 
 // Read exactly `count` bytes, or an empty vector on EOF/error.
 // (A zero count also yields empty; callers only ask for > 0.)
-fn read_exact(handle: i64, reader: &mut ByteReader, count: i64) -> Vector<i64> {
+fn read_exact(handle: i64, reader: &mut ByteReader, count: i64, stop: i64) -> Vector<i64> {
     while __nexa_vec_len_i64(&reader.buffer) - reader.pos < count {
         let chunk = match __nexa_tcp_recv_bytes(handle, 8192) {
             Ok(bytes) => bytes,
-            Err(_) => {
+            Err(message) => {
+                if message == "timed out" && !stop_requested(stop) {
+                    // Poll again; the sleep yields the VM scheduler
+                    // so other workers (and broadcasts) can run
+                    // while this session is idle.
+                    time::sleep_ms(1);
+                    continue;
+                }
                 var empty: Vector<i64> = __nexa_vec_new_i64();
                 return empty;
             }
@@ -854,8 +944,8 @@ fn frame_error(handle: i64, code: i64) -> Frame {
     return Frame { ok: false, fin: true, opcode: 8, payload: payload };
 }
 
-fn ws_read_frame(handle: i64, reader: &mut ByteReader) -> Frame {
-    let head = read_exact(handle, reader, 2);
+fn ws_read_frame(handle: i64, reader: &mut ByteReader, stop: i64) -> Frame {
+    let head = read_exact(handle, reader, 2, stop);
     if __nexa_vec_len_i64(&head) < 2 {
         var payload: Vector<i64> = __nexa_vec_new_i64();
         return Frame { ok: false, fin: true, opcode: 8, payload: payload };
@@ -873,13 +963,13 @@ fn ws_read_frame(handle: i64, reader: &mut ByteReader) -> Frame {
     }
     var length = second & 0x7F;
     if length == 126 {
-        let extended = read_exact(handle, reader, 2);
+        let extended = read_exact(handle, reader, 2, stop);
         if __nexa_vec_len_i64(&extended) < 2 {
             return frame_error(handle, 1002);
         }
         length = __nexa_vec_get_i64(&extended, 0) << 8 | __nexa_vec_get_i64(&extended, 1);
     } else if length == 127 {
-        let extended = read_exact(handle, reader, 8);
+        let extended = read_exact(handle, reader, 8, stop);
         if __nexa_vec_len_i64(&extended) < 8 {
             return frame_error(handle, 1002);
         }
@@ -903,13 +993,13 @@ fn ws_read_frame(handle: i64, reader: &mut ByteReader) -> Frame {
     if opcode >= 8 && (!fin || length > 125) {
         return frame_error(handle, 1002);
     }
-    let mask = read_exact(handle, reader, 4);
+    let mask = read_exact(handle, reader, 4, stop);
     if __nexa_vec_len_i64(&mask) < 4 {
         return frame_error(handle, 1002);
     }
     var payload: Vector<i64> = __nexa_vec_new_i64();
     if length > 0 {
-        payload = read_exact(handle, reader, length);
+        payload = read_exact(handle, reader, length, stop);
         if __nexa_vec_len_i64(&payload) < length {
             var empty: Vector<i64> = __nexa_vec_new_i64();
             return Frame { ok: false, fin: true, opcode: 8, payload: empty };
@@ -924,18 +1014,22 @@ fn ws_read_frame(handle: i64, reader: &mut ByteReader) -> Frame {
     return Frame { ok: true, fin: fin, opcode: opcode, payload: payload };
 }
 
-// Run one upgraded connection until close/EOF/error. The socket
-// timeout is cleared: the session owns the (sequential) server.
-fn ws_session(handle: i64, leftover: Vector<i64>, handler: fn(&String) -> String) {
-    match __nexa_tcp_set_timeout(handle, 0) {
-        Ok(_) => {}
-        Err(_) => {}
-    }
+// Run one upgraded connection until close/EOF/error or server
+// stop. The connection is registered for `broadcast` for the
+// whole session. Reads poll with the caller's short socket
+// timeout, so an idle session does not stall other workers.
+fn ws_session(handle: i64, leftover: Vector<i64>, handler: fn(&String) -> String, stop: i64) {
+    __nexa_ws_register(handle);
+    ws_session_inner(handle, leftover, handler, stop);
+    __nexa_ws_unregister(handle);
+}
+
+fn ws_session_inner(handle: i64, leftover: Vector<i64>, handler: fn(&String) -> String, stop: i64) {
     var reader = ByteReader { buffer: leftover, pos: 0 };
     var fragment_opcode: i64 = -1;
     var fragment: Vector<i64> = __nexa_vec_new_i64();
     while true {
-        let frame = ws_read_frame(handle, &mut reader);
+        let frame = ws_read_frame(handle, &mut reader, stop);
         if !frame.ok {
             return;
         }
@@ -1002,22 +1096,19 @@ fn ws_session(handle: i64, leftover: Vector<i64>, handler: fn(&String) -> String
 // Dispatch and serving.
 
 struct Outcome {
-    status: i64,
-    method: String,
-    path: String,
+    // Requests answered on this connection (a WebSocket session
+    // counts as one).
+    requests: i64,
 }
 
-fn handle_connection(router: &Router, handle: i64) -> Outcome {
-    let parsed = read_request(handle);
-    if parsed.status == -1 {
-        return Outcome { status: 0, method: "", path: "" };
-    }
-    if parsed.status != 0 {
-        let resp = error_json(parsed.status, &reason(parsed.status));
-        write_response(handle, &resp, false);
-        return Outcome { status: parsed.status, method: "", path: "" };
-    }
-    var request = parsed.request;
+struct Dispatch {
+    status: i64,
+    // True when the connection may take another request.
+    keep_alive: bool,
+}
+
+fn dispatch(router: &Router, handle: i64, request: Request, leftover: Vector<i64>, keep_alive: bool, stop: i64) -> Dispatch {
+    var request = request;
     let head_only = request.method == "HEAD";
     var path_matched = false;
     var i: i64 = 0;
@@ -1033,8 +1124,8 @@ fn handle_connection(router: &Router, handle: i64) -> Outcome {
                 path_matched = true;
                 if request.method == "GET" || head_only {
                     let resp = static_response(&prefix, &dir, &request.path);
-                    write_response(handle, &resp, head_only);
-                    return Outcome { status: resp.status, method: clone(&request.method), path: clone(&request.path) };
+                    let sent = write_response(handle, &resp, head_only, keep_alive);
+                    return Dispatch { status: resp.status, keep_alive: keep_alive && sent };
                 }
             }
         } else if match_pattern(&router.routes[i].pattern, &request.path, &mut names, &mut values) {
@@ -1044,33 +1135,33 @@ fn handle_connection(router: &Router, handle: i64) -> Outcome {
                 let key = header(&request, &"sec-websocket-key");
                 if request.method != "GET" || !__nexa_str_contains(&upgrade, &"websocket") || __nexa_str_len(&key) == 0 {
                     let resp = with_header(error_json(426, &"websocket upgrade required"), &"Upgrade", &"websocket");
-                    write_response(handle, &resp, false);
-                    return Outcome { status: 426, method: clone(&request.method), path: clone(&request.path) };
+                    let sent = write_response(handle, &resp, false, keep_alive);
+                    return Dispatch { status: 426, keep_alive: keep_alive && sent };
                 }
                 let version = header(&request, &"sec-websocket-version");
                 if __nexa_str_len(&version) > 0 && version != "13" {
                     let resp = with_header(error_json(426, &"websocket version 13 required"), &"Sec-WebSocket-Version", &"13");
-                    write_response(handle, &resp, false);
-                    return Outcome { status: 426, method: clone(&request.method), path: clone(&request.path) };
+                    let sent = write_response(handle, &resp, false, keep_alive);
+                    return Dispatch { status: 426, keep_alive: keep_alive && sent };
                 }
                 let accept = websocket_accept_key(&key);
                 let handshake = f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n";
                 match __nexa_tcp_send_bytes(handle, &base64::bytes_of(&handshake)) {
                     Ok(_) => {}
                     Err(_) => {
-                        return Outcome { status: 101, method: clone(&request.method), path: clone(&request.path) };
+                        return Dispatch { status: 101, keep_alive: false };
                     }
                 }
-                ws_session(handle, parsed.leftover, router.routes[i].ws_handler);
-                return Outcome { status: 101, method: clone(&request.method), path: clone(&request.path) };
+                ws_session(handle, leftover, router.routes[i].ws_handler, stop);
+                return Dispatch { status: 101, keep_alive: false };
             }
             let route_method = clone(&router.routes[i].method);
             if request.method == route_method || head_only && route_method == "GET" {
                 request.param_names = names;
                 request.param_values = values;
                 let resp = router.routes[i].handler(&request);
-                write_response(handle, &resp, head_only);
-                return Outcome { status: resp.status, method: clone(&request.method), path: clone(&request.path) };
+                let sent = write_response(handle, &resp, head_only, keep_alive);
+                return Dispatch { status: resp.status, keep_alive: keep_alive && sent };
             }
         }
         i += 1;
@@ -1080,17 +1171,70 @@ fn handle_connection(router: &Router, handle: i64) -> Outcome {
         resp = with_header(resp, &"Access-Control-Allow-Origin", &"*");
         resp = with_header(resp, &"Access-Control-Allow-Methods", &"GET, POST, PUT, DELETE, OPTIONS");
         resp = with_header(resp, &"Access-Control-Allow-Headers", &"Content-Type, Authorization");
-        write_response(handle, &resp, false);
-        return Outcome { status: 204, method: clone(&request.method), path: clone(&request.path) };
+        let sent = write_response(handle, &resp, false, keep_alive);
+        return Dispatch { status: 204, keep_alive: keep_alive && sent };
     }
     if path_matched {
         let resp = error_json(405, &"method not allowed");
-        write_response(handle, &resp, head_only);
-        return Outcome { status: 405, method: clone(&request.method), path: clone(&request.path) };
+        let sent = write_response(handle, &resp, head_only, keep_alive);
+        return Dispatch { status: 405, keep_alive: keep_alive && sent };
     }
     let resp = error_json(404, &"not found");
-    write_response(handle, &resp, head_only);
-    return Outcome { status: 404, method: clone(&request.method), path: clone(&request.path) };
+    let sent = write_response(handle, &resp, head_only, keep_alive);
+    return Dispatch { status: 404, keep_alive: keep_alive && sent };
+}
+
+// Serve one connection: requests in a keep-alive loop until the
+// client closes, asks to close, idles past the deadline, or the
+// server stops. `counter` (when non-zero) is the shared served
+// count the concurrent server coordinates with; it is incremented
+// after each answered request.
+fn handle_connection(router: &Router, handle: i64, stop: i64, counter: i64) -> Outcome {
+    var leftover: Vector<i64> = __nexa_vec_new_i64();
+    var requests: i64 = 0;
+    var first = true;
+    while true {
+        var budget: i64 = 5000;
+        if first {
+            budget = 10000;
+        }
+        let started = time::now_ms();
+        let parsed = read_request(handle, leftover, started + budget, stop);
+        if parsed.status == -1 {
+            return Outcome { requests: requests };
+        }
+        if parsed.status != 0 {
+            let resp = error_json(parsed.status, &reason(parsed.status));
+            write_response(handle, &resp, false, false);
+            requests += 1;
+            if counter != 0 {
+                __nexa_shared_i64_add(counter, 1);
+            }
+            if router.log {
+                let elapsed = time::now_ms() - started;
+                router.logger(&f"[web] - - {parsed.status} {elapsed}ms");
+            }
+            return Outcome { requests: requests };
+        }
+        let method = clone(&parsed.request.method);
+        let path = clone(&parsed.request.path);
+        let next_leftover = slice_bytes(&parsed.leftover, 0, __nexa_vec_len_i64(&parsed.leftover));
+        let outcome = dispatch(router, handle, parsed.request, parsed.leftover, parsed.keep_alive, stop);
+        requests += 1;
+        if counter != 0 {
+            __nexa_shared_i64_add(counter, 1);
+        }
+        if router.log {
+            let elapsed = time::now_ms() - started;
+            router.logger(&f"[web] {method} {path} {outcome.status} {elapsed}ms");
+        }
+        if !outcome.keep_alive || stop_requested(stop) {
+            return Outcome { requests: requests };
+        }
+        leftover = next_leftover;
+        first = false;
+    }
+    return Outcome { requests: requests };
 }
 
 // Bind a server without serving yet, so the caller can read the
@@ -1099,7 +1243,21 @@ pub fn listen(port: i64, router: Router) -> Result<Server, String> {
     match networking::listen(port) {
         Ok(listener) => {
             let bound = networking::local_port(&listener);
-            Ok(Server { listener_handle: listener.handle, router: router, port: bound })
+            Ok(Server { listener_handle: listener.handle, router: router, tls: false, port: bound })
+        }
+        Err(message) => Err(message),
+    }
+}
+
+// Bind an HTTPS server. `cert_path` and `key_path` are PEM files
+// (certificate chain and private key).
+pub fn listen_tls(port: i64, router: Router, cert_path: &String, key_path: &String) -> Result<Server, String> {
+    let cert_pem = filesystem::read_file(cert_path)?;
+    let key_pem = filesystem::read_file(key_path)?;
+    match __nexa_tls_listen(port, &cert_pem, &key_pem) {
+        Ok(handle) => {
+            let bound = __nexa_tcp_local_port(handle);
+            Ok(Server { listener_handle: handle, router: router, tls: true, port: bound })
         }
         Err(message) => Err(message),
     }
@@ -1109,29 +1267,45 @@ pub fn server_port(server: &Server) -> i64 {
     return server.port;
 }
 
+pub fn concurrent_server_port(server: &ConcurrentServer) -> i64 {
+    return server.port;
+}
+
+// Accept one connection on a plain or TLS listener, waiting at
+// most `millis`. Errors are the intrinsic messages ("timed out"
+// for a timeout, a handshake message for a failed TLS handshake).
+fn accept_one(listener_handle: i64, tls: bool, millis: i64) -> Result<i64, String> {
+    if tls {
+        return __nexa_tls_accept_timeout(listener_handle, millis);
+    }
+    return __nexa_tcp_accept_timeout(listener_handle, millis);
+}
+
 fn serve_loop(server: Server, max_requests: i64) -> Result<Unit, String> {
     var served: i64 = 0;
     while max_requests < 0 || served < max_requests {
-        let stream = match __nexa_tcp_accept(server.listener_handle) {
+        let stream = match accept_one(server.listener_handle, server.tls, 100) {
             Ok(handle) => handle,
             Err(message) => {
+                if message == "timed out" {
+                    continue;
+                }
+                if server.tls && __nexa_str_starts_with(&message, &"TLS handshake failed") {
+                    // A plain-HTTP probe or a bad client must not
+                    // kill the server; drop it and keep serving.
+                    continue;
+                }
                 __nexa_tcp_close(server.listener_handle);
                 return Err(message);
             }
         };
-        match __nexa_tcp_set_timeout(stream, 10000) {
+        match __nexa_tcp_set_timeout(stream, 5) {
             Ok(_) => {}
             Err(_) => {}
         }
-        let started = time::now_ms();
-        let outcome = handle_connection(&server.router, stream);
+        let outcome = handle_connection(&server.router, stream, 0, 0);
         __nexa_tcp_close(stream);
-        served += 1;
-        if server.router.log && outcome.status != 0 {
-            let elapsed = time::now_ms() - started;
-            let line = f"[web] {outcome.method} {outcome.path} {outcome.status} {elapsed}ms";
-            server.router.logger(&line);
-        }
+        served += outcome.requests;
     }
     __nexa_tcp_close(server.listener_handle);
     return Ok(());
@@ -1142,8 +1316,9 @@ pub fn serve_server(server: Server) -> Result<Unit, String> {
     return serve_loop(server, -1);
 }
 
-// Serve exactly `max_requests` connections, then return. This is
-// what tests and demos use; a WebSocket session counts as one.
+// Serve exactly `max_requests` requests, then return. This is
+// what tests and demos use; a WebSocket session counts as one,
+// and keep-alive requests on one connection each count.
 pub fn serve_server_n(server: Server, max_requests: i64) -> Result<Unit, String> {
     return serve_loop(server, max_requests);
 }
@@ -1156,4 +1331,147 @@ pub fn serve(port: i64, router: Router) -> Result<Unit, String> {
 pub fn serve_n(port: i64, router: Router, max_requests: i64) -> Result<Unit, String> {
     let server = listen(port, router)?;
     return serve_server_n(server, max_requests);
+}
+
+// Serve HTTPS forever from PEM certificate/key files.
+pub fn serve_tls(port: i64, router: Router, cert_path: &String, key_path: &String) -> Result<Unit, String> {
+    let server = listen_tls(port, router, cert_path, key_path)?;
+    return serve_server(server);
+}
+
+pub fn serve_tls_n(port: i64, router: Router, cert_path: &String, key_path: &String, max_requests: i64) -> Result<Unit, String> {
+    let server = listen_tls(port, router, cert_path, key_path)?;
+    return serve_server_n(server, max_requests);
+}
+
+// ------------------------------------------------------------------
+// Concurrent serving: a bounded worker pool. Each worker owns a
+// router from the factory (see the module header for why), and
+// workers share the listener plus stop/counter cells.
+
+pub fn listen_concurrent(port: i64, factory: fn() -> Router, workers: i64) -> Result<ConcurrentServer, String> {
+    match networking::listen(port) {
+        Ok(listener) => {
+            let bound = networking::local_port(&listener);
+            Ok(ConcurrentServer { listener_handle: listener.handle, tls: false, factory: factory, workers: workers, port: bound })
+        }
+        Err(message) => Err(message),
+    }
+}
+
+pub fn listen_tls_concurrent(port: i64, factory: fn() -> Router, workers: i64, cert_path: &String, key_path: &String) -> Result<ConcurrentServer, String> {
+    let cert_pem = filesystem::read_file(cert_path)?;
+    let key_pem = filesystem::read_file(key_path)?;
+    match __nexa_tls_listen(port, &cert_pem, &key_pem) {
+        Ok(handle) => {
+            let bound = __nexa_tcp_local_port(handle);
+            Ok(ConcurrentServer { listener_handle: handle, tls: true, factory: factory, workers: workers, port: bound })
+        }
+        Err(message) => Err(message),
+    }
+}
+
+task fn conn_worker(listener_handle: i64, tls: bool, router: Router, stop: i64, counter: i64, max_requests: i64) -> i64 {
+    var served: i64 = 0;
+    while !stop_requested(stop) {
+        var stream: i64 = -1;
+        match accept_one(listener_handle, tls, 10) {
+            Ok(handle) => {
+                stream = handle;
+            }
+            Err(message) => {
+                if message == "timed out" {
+                    // Yield: on the VM an accept poll blocks the
+                    // whole scheduler for its duration, so workers
+                    // must sleep between polls or one worker's
+                    // polling loop starves the others.
+                    time::sleep_ms(1);
+                } else {
+                    // Failed TLS handshake or a transient accept
+                    // error: drop it and keep serving. The short
+                    // sleep bounds the spin if the listener dies.
+                    time::sleep_ms(10);
+                }
+            }
+        }
+        if stream < 0 {
+            continue;
+        }
+        match __nexa_tcp_set_timeout(stream, 5) {
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        let outcome = handle_connection(&router, stream, stop, counter);
+        __nexa_tcp_close(stream);
+        served += outcome.requests;
+        if max_requests >= 0 && __nexa_shared_i64_get(counter) >= max_requests {
+            __nexa_shared_i64_add(stop, 1);
+        }
+    }
+    return served;
+}
+
+fn serve_concurrent_loop(server: ConcurrentServer, max_requests: i64) -> Result<Unit, String> {
+    var workers = server.workers;
+    if workers < 1 {
+        workers = 1;
+    }
+    if workers > 64 {
+        workers = 64;
+    }
+    let stop = __nexa_shared_i64_new(0);
+    let counter = __nexa_shared_i64_new(0);
+    var handles: Vector<Task<i64>> = [];
+    var i: i64 = 0;
+    while i < workers {
+        let router = server.factory();
+        __nexa_vec_push(&mut handles, spawn conn_worker(server.listener_handle, server.tls, router, stop, counter, max_requests));
+        i += 1;
+    }
+    if max_requests >= 0 {
+        while __nexa_shared_i64_get(counter) < max_requests {
+            time::sleep_ms(2);
+        }
+        __nexa_shared_i64_add(stop, 1);
+    }
+    while __nexa_vec_len(&handles) > 0 {
+        let handle = __nexa_vec_pop(&mut handles);
+        await handle;
+    }
+    __nexa_tcp_close(server.listener_handle);
+    return Ok(());
+}
+
+// Serve forever with `workers` concurrent workers (clamped to
+// 1..64). The factory is called once per worker.
+pub fn serve_concurrent_server(server: ConcurrentServer) -> Result<Unit, String> {
+    return serve_concurrent_loop(server, -1);
+}
+
+// Serve until `max_requests` requests have been answered, then
+// stop the workers and return. Requests already in flight on
+// other workers may finish past the limit.
+pub fn serve_concurrent_server_n(server: ConcurrentServer, max_requests: i64) -> Result<Unit, String> {
+    return serve_concurrent_loop(server, max_requests);
+}
+
+pub fn serve_concurrent(port: i64, factory: fn() -> Router, workers: i64) -> Result<Unit, String> {
+    let server = listen_concurrent(port, factory, workers)?;
+    return serve_concurrent_server(server);
+}
+
+pub fn serve_concurrent_n(port: i64, factory: fn() -> Router, workers: i64, max_requests: i64) -> Result<Unit, String> {
+    let server = listen_concurrent(port, factory, workers)?;
+    return serve_concurrent_server_n(server, max_requests);
+}
+
+// Concurrent HTTPS from PEM certificate/key files.
+pub fn serve_tls_concurrent(port: i64, factory: fn() -> Router, workers: i64, cert_path: &String, key_path: &String) -> Result<Unit, String> {
+    let server = listen_tls_concurrent(port, factory, workers, cert_path, key_path)?;
+    return serve_concurrent_server(server);
+}
+
+pub fn serve_tls_concurrent_n(port: i64, factory: fn() -> Router, workers: i64, cert_path: &String, key_path: &String, max_requests: i64) -> Result<Unit, String> {
+    let server = listen_tls_concurrent(port, factory, workers, cert_path, key_path)?;
+    return serve_concurrent_server_n(server, max_requests);
 }

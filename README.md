@@ -80,75 +80,98 @@ ABI classification lands.
 
 ## Status
 
-NEXA **v0.7.0** (2026-12-27) is the current release; v0.1.0
-(2026-12-26) was the first, with all ten milestones below
-implemented and tested, and v0.2.0 (2026-12-27) added native
-memory freeing, generics monomorphization and the Windows runtime
-shim. v0.3.0 adds f-string interpolation (`f"hi {name}"`), match
-guards (`Some(x) if x > 10 => ...`), stricter `?` checking (the
-function must return the same `Option`/`Result` kind, with the
-same error type), stored inclusive ranges that iterate correctly
-(`let r = 1..=4; for i in r`), did-you-mean diagnostics,
-`std::json` (validate/encode/read members, pure NEXA), a blocking
-`std::http` client (HTTP/1.0, no TLS), and
-`strings::parse_float`/`bool_to_string`/`char_to_string`/
-`uint_to_string`. See `CHANGELOG.md` and
-[docs/release-notes-v0.3.0.md](docs/release-notes-v0.3.0.md). v0.4.0 adds closures with captures (`|x| x + 1`), generic `Vector<T>` with `T: Ord`/`T: Eq` bounds, `nexac lsp` + a VS Code extension (`editors/vscode/`), `std::crypto`/`std::base64`/`std::datetime`, and Studio 0.4.0 (terminal, find/replace, Arabic UI choice). See [docs/release-notes-v0.4.0.md](docs/release-notes-v0.4.0.md). v0.5.0 adds traits with static dispatch (`trait`/`impl Trait for Type`/`T: Area` bounds, no `dyn`), structured concurrency (`try_recv`/`recv_timeout`/`await_timeout`, task groups, `select2`), NPMX git/registry dependencies with `nexac add`, a VM debugger (`nexac debug`), native aggregate equality and `const String` fixes, and multi-file Studio projects in the browser. See [docs/release-notes-v0.5.0.md](docs/release-notes-v0.5.0.md). v0.6.0 is an audit/fix release (LSP/NPMX/debugger hardening) with `std::regex`/`csv`/`xml`. v0.7.0 adds the `std::web` server framework (routing, JSON, static files, WebSocket), UDP/DNS networking, `std::gui` localhost UI, `nexac new --template cli|web|android|desktop|apple` app templates (docs/targets.md), and enforced `cpu: N instructions` VM budgets. See [docs/release-notes-v0.7.0.md](docs/release-notes-v0.7.0.md).
-It is still a young language, and nothing is advertised before it
-works and is tested.
+NEXA **v1.0.0** (2026-12-28) is the current release and the first
+stable one — see [docs/stability.md](docs/stability.md) for what
+the 1.x series promises and
+[docs/release-notes-v1.0.0.md](docs/release-notes-v1.0.0.md) for
+the full notes. v1.0.0 adds borrowed trait objects
+(`&dyn Trait` / `&mut dyn Trait`, vtable dispatch on both
+targets, `NX0231` object-safety, bytecode v7), eager
+`async fn` + `await` (calling spawns immediately and returns
+`Task<T>`; nested await works), recursive closures, real HTTPS
+(`std::http` over verified TLS — rustls/WebPKI on the VM, system
+OpenSSL natively — with redirects and chunked decoding), a
+concurrent TLS web server (`web::serve_concurrent`,
+`web::serve_tls`, keep-alive HTTP/1.1, WebSocket broadcast),
+`std::db` (SQLite), `std::zip`, `std::env`, `std::process`
+(argv, no shell), `std::test`, `nexac fmt`/`test`/`doc`
+upgrades, an NPMX backtracking semver solver with
+`nexac publish`/`search` (local index, `NX0912`), and NEXA
+Studio 1.0.0 with a replay-based debugger panel.
 
-### Known limitations (v0.7.0)
+Earlier releases: v0.1.0 (2026-12-26) was the first, with all
+ten milestones below implemented and tested; v0.2.0 added
+native memory freeing, generics monomorphization and the Windows
+runtime shim; v0.3.0 f-strings, match guards, `std::json` and a
+plain-HTTP client; v0.4.0 closures, generic `Vector<T>`,
+`nexac lsp`, `std::crypto`/`base64`/`datetime`; v0.5.0 traits
+with static dispatch, structured concurrency, NPMX
+git/registry dependencies and a VM debugger; v0.6.0 an
+audit/fix release with `std::regex`/`csv`/`xml`; v0.7.0 the
+`std::web` framework, UDP/DNS, `std::gui`, app templates and
+enforced `cpu: N instructions` VM budgets. Per-release notes
+live in `docs/release-notes-v*.md`; see also `CHANGELOG.md`.
+Nothing is advertised before it works and is tested, and
+benchmarks are published honestly in
+[docs/benchmarks.md](docs/benchmarks.md) — no performance
+superiority is claimed (`&dyn` dispatch ≈ static dispatch;
+native fib 2.0 ms vs C 1.34 ms; native web ≈4.2–4.6k req/s on
+loopback; an unresolved VM regression vs v0.2 on the shared
+measurement host is reported there as-is).
 
-- Native memory is freed at scope exit/drop (strings, vectors,
-  nested aggregates, queued channel elements, un-awaited task
-  results), but values still live across a panic are not dropped
-  (panic unwinds by longjmp/exit, not through destructors).
+### Known limitations (v1.0.0)
+
+- No owned `Box<dyn Trait>` — NEXA has no box type yet, so trait
+  objects are borrowed only (`&dyn` / `&mut dyn`); bare
+  `dyn Trait` is a diagnostic. No default trait methods,
+  associated types, supertraits, or arithmetic bounds yet.
+- `async fn` is eager, not lazy futures: calling it spawns the
+  task immediately. There is no `Future<T>` value to poll later.
+- Native TLS loads the system OpenSSL at runtime and native
+  `std::db` loads system `libsqlite3`; without them those calls
+  fail with a clear error naming what to install. The VM bundles
+  both (rustls/WebPKI roots, rusqlite). A public-CA HTTPS
+  positive test could not run in the development sandbox
+  (proxy); verification is proven by certificate-rejection
+  tests and the CA-PEM mode.
+- Zip writing is stored-only (no compression; reading supports
+  stored + deflate). Database parameters bind as TEXT (column
+  affinity converts). `std::http` has no compression, cookies,
+  connection reuse, or client certificates.
+- Native memory is freed at scope exit/drop, but values still
+  live across a panic are not dropped, and native task
+  cancellation/panic can leak owning locals (spec section 10).
+  On the VM, a recursive closure's environment cycle is not
+  reclaimed.
 - Generics are monomorphized per concrete instantiation on both
-  targets; type arguments are inferred (no turbofish syntax), and
+  targets; type arguments are inferred (no turbofish), and
   expanding recursive instantiation is `NX0501` past 256
-  instantiations or type depth 32.
-- Windows native target runs through a Win32 runtime shim
-  (SRWLOCK/condition variables/CreateThread/Winsock2/job-object
-  memory limit). It is syntax-checked against Win32 declarations
-  and built/smoke-tested by Windows CI, but has **not yet run on a
-  real Windows machine**. `repr(C)` struct-by-value FFI is `NX0501`
-  on Windows (Win64 ABI classification not implemented); scalar and
-  pointer FFI works there.
-- Generic `Vector<T>` works for finite-layout element types on
-  both targets; infinite-layout element types are `NX0501`
-  natively. No generic owned `get<T>`/borrowed `filter` (would
-  duplicate move-type ownership); use indexing or `filter_owned`.
-  User traits work as static generic bounds; no `dyn Trait`,
-  default methods, associated types, supertraits, or arithmetic
-  bounds yet.
-- Embedded NUL bytes truncate native string operations (the VM is
-  exact).
-- Aggregate equality is structural on both targets; aggregates
-  containing closures or opaque types are still `NX0501` natively.
-- `cpu: N instructions` budgets are enforced per task on the VM;
-  `cpu: N cores` and native cpu are declared-only. `timeout` and
-  `memory` are enforced. The web/gui servers are sequential
-  (one connection at a time) with no TLS; Apple app templates are
-  unverified (need macOS/Xcode).
-- NPMX resolves path, git, and local-index registry dependencies
-  (`nexac add`); there is no hosted public registry, the index is a
-  local TOML file, and one version per package name is resolved
-  (no version solver).
-- The VM target refuses native FFI (`NX0401`) by design. Native
-  cancellation is cooperative and native deadlock is not detected
-  (a `timeout` contract is the hard bound).
-- Closures capture by value; no self-recursive closure binding
-  (use a named `fn`), and parameter types need annotation or an
-  expected `fn(A) -> B` type (`NX0228`). Match guards may only
-  bind copy types (`NX0227`), because a failed guard must leave the
-  scrutinee intact for later arms. F-string interpolation formats
-  `String`/`bool`/`char`/floats/integers up to 64 bits (`NX0226`
-  otherwise; no format specifiers like `{x:.2}` yet).
-- `std::json` has no recursive `Json` value type (native
-  `Vector<T>` limits make one impossible on both targets today);
-  it validates, encodes, and reads top-level object members.
-  `std::http` is HTTP/1.0 only: no TLS, redirects, chunked
-  decoding, or compression.
+  instantiations or type depth 32. Generic `Vector<T>` needs a
+  finite-layout element type natively.
+- Windows native code (Win32 runtime shim) is built and
+  smoke-tested by Windows CI but has **not yet run on a real
+  Windows machine**; `repr(C)` struct-by-value FFI is `NX0501`
+  there. The Apple app template is unverified (needs
+  macOS/Xcode), and the Studio apps are not device-tested.
+  See [docs/targets.md](docs/targets.md).
+- NPMX resolves path, git, and local-index registry
+  dependencies with a backtracking semver solver; there is no
+  hosted public registry — publish/search work against a local
+  index.
+- `cpu: N instructions` budgets are enforced per task on the
+  VM (including web-server workers); `cpu: N cores` and native
+  cpu are declared-only. `timeout` and `memory` are enforced.
+- Embedded NUL bytes truncate native string operations (the VM
+  is exact). Aggregate equality is structural on both targets;
+  aggregates containing closures or opaque types are `NX0501`
+  natively. The VM refuses native FFI (`NX0401`) by design.
+- Closures capture by value; parameter types need annotation or
+  an expected `fn(A) -> B` type (`NX0228`), and a recursive
+  closure needs its `fn` type written out. Match guards may only
+  bind copy types (`NX0227`). F-string interpolation has no
+  format specifiers like `{x:.2}` yet (`NX0226`).
+- `std::json` has no recursive `Json` value type; it validates,
+  encodes, and reads top-level object members.
 
 | Milestone | Component | Status |
 |---|---|---|
@@ -173,6 +196,11 @@ works and is tested.
 - `task fn`, `spawn`, `await` with a real runtime scheduler (cooperative
   FIFO on the VM, OS threads natively), `Channel<T>`, `sleep_ms`,
   cooperative cancellation — see `examples/runtime/`
+- Traits two ways: static dispatch through generic bounds
+  (`fn show<T: Area>(x: &T)`) and borrowed trait objects
+  (`&dyn Area` / `&mut dyn Area`, vtable dispatch, both targets)
+- `async fn` (eager: calling spawns and returns `Task<T>`),
+  closures with captures including recursive closures
 - `resource` contracts validated by the compiler and enforced by the
   runtime (timeout both targets; memory via VM heap accounting /
   Linux `setrlimit` / Windows job object; `cpu` declared-not-pinned)
@@ -191,8 +219,11 @@ works and is tested.
 - Multi-module programs (`use std::strings;`, sibling files, package
   roots) and a standard library written in NEXA — `core`, `strings`,
   `collections`, `io`, `filesystem`, `math`, `time`, `concurrency`,
-  `networking` (blocking TCP), `json`, `http` (blocking HTTP/1.0
-  client) — running on both targets; see
+  `networking` (TCP/UDP/DNS/TLS), `json`, `http` (HTTP/HTTPS
+  client), `web` (concurrent TLS server + WebSocket), `gui`,
+  `crypto`, `base64`, `datetime`, `regex`, `csv`, `xml`, `db`
+  (SQLite), `zip`, `env`, `process`, `test` — running on both
+  targets; see
   [docs/stdlib.md](docs/stdlib.md) and `examples/stdlib/`
 
 See [specs/language-spec-v1.md](specs/language-spec-v1.md) and
@@ -219,6 +250,119 @@ cd demo
 `nexac build --target native examples/hello.nx`). See
 [docs/cli.md](docs/cli.md) for every command.
 
+### New in v1.0.0 (all snippets verified with `nexac`)
+
+Trait objects — one collection, different concrete types
+(prints `19` on VM and native):
+
+```nexa
+module main;
+
+trait Shape {
+    fn area(self: &Self) -> i64;
+}
+
+struct Square {
+    side: i64,
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+}
+
+impl Shape for Square {
+    fn area(self: &Self) -> i64 {
+        return self.side * self.side;
+    }
+}
+
+impl Shape for Rect {
+    fn area(self: &Self) -> i64 {
+        return self.w * self.h;
+    }
+}
+
+fn main() -> i32 {
+    let square = Square { side: 3 };
+    let rect = Rect { w: 2, h: 5 };
+    let shapes: Vector<&dyn Shape> = [&square, &rect];
+    var total: i64 = 0;
+    for shape in shapes {
+        total += shape.area();
+    }
+    print(total);
+    return 0;
+}
+```
+
+`async fn` — eager: the call spawns, `await` collects
+(prints `42` then `40`, VM and native):
+
+```nexa
+module main;
+
+async fn double(x: i64) -> i64 {
+    sleep_ms(1);
+    return x * 2;
+}
+
+async fn quadruple(x: i64) -> i64 {
+    let doubled = await double(x);
+    return doubled * 2;
+}
+
+fn main() -> i32 {
+    print(await double(21));
+    print(await quadruple(10));
+    return 0;
+}
+```
+
+HTTPS client + concurrent web server with WebSocket broadcast
+(verified with `nexac check`; it is a server, so it runs until
+stopped):
+
+```nexa
+module main;
+
+use std::http;
+use std::web;
+
+fn build_router() -> web::Router {
+    var router = web::router();
+    web::get(&mut router, &"/", |req| web::html(&"<h1>hi</h1>"));
+    web::websocket(&mut router, &"/ws", |message| {
+        web::broadcast(message);
+        return f"{message}";
+    });
+    return router;
+}
+
+fn fetch() -> Result<i64, String> {
+    let response = http::get_url(&"https://example.com/")?;
+    return Ok(response.status);
+}
+
+fn main() -> i32 {
+    match web::serve_concurrent(8080, build_router, 4) {
+        Ok(_) => {
+            return 0;
+        }
+        Err(message) => {
+            print(message);
+            return 1;
+        }
+    }
+}
+```
+
+For HTTPS serving use `web::serve_tls(port, router, &"cert.pem",
+&"key.pem")` (or `serve_tls_concurrent` with a factory). More:
+`examples/dyn_trait.nx`, `examples/async_await.nx`,
+`examples/web_app/`.
+
+
 Projects can depend on other packages by path, resolved by NPMX
 and pinned in `nexa.lock` with SHA-256 checksums:
 
@@ -232,8 +376,10 @@ mathlib = { path = "../mathlib", version = "^1.2" }
 ./target/release/nexac tree examples/packages/app
 ```
 
-Registry dependencies are not available yet and fail with a clear
-diagnostic. See [docs/npmx.md](docs/npmx.md).
+Registry dependencies resolve from a local NPMX index with a
+backtracking semver solver; `nexac publish` and `nexac search`
+manage that index (there is no hosted public registry yet).
+See [docs/npmx.md](docs/npmx.md).
 
 ## Building
 
@@ -282,7 +428,9 @@ Apache-2.0 — see [LICENSE](LICENSE).
 Write and run NEXA in the browser or on your phone: **NEXA Studio**
 ([`studio/`](studio/)) is a VSCode-like IDE with Monaco editing, NEXA
 syntax highlighting and completion, multi-file projects saved locally,
-an examples gallery, Arabic UI toggle, and **real execution** — the
+an examples gallery (including dyn/async/recursive closures), a
+templates section, a replay-based debugger panel (breakpoints,
+step, locals, call stack), Arabic UI toggle, and **real execution** — the
 NEXA compiler and VM compiled to WebAssembly run your program in the
 page (filesystem/networking are stubbed with clear errors in the
 browser). See [docs/studio.md](docs/studio.md). Build the WASM engine

@@ -11,10 +11,14 @@ module main;
 //   curl -X POST -d '{"message":"hello"}' http://127.0.0.1:8080/api/echo
 //   curl http://127.0.0.1:8080/users/42
 //   curl http://127.0.0.1:8080/static/hello.txt
+//   curl "http://127.0.0.1:8080/api/broadcast?message=hi"
+//     (pushes "hi" to every connected WebSocket client on /ws)
 //
-// Arguments: [port] [static-dir]. The static directory defaults to
-// examples/web_app/static (relative to the working directory).
-// The server is sequential (one connection at a time); see the
+// Arguments: [port] [static-dir] [cert.pem] [key.pem]. The static
+// directory defaults to examples/web_app/static (relative to the
+// working directory). With a certificate and key the same app is
+// served over HTTPS instead (try curl -k with a self-signed pair).
+// The server runs 4 concurrent workers with keep-alive; see the
 // std::web module header for the honest limits.
 
 use std::datetime;
@@ -25,23 +29,11 @@ use std::time;
 use std::web;
 
 fn home(request: &web::Request) -> web::Response {
-    let page = "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>NEXA web_app</title></head>\n<body>\n<h1>Hello from NEXA</h1>\n<p>This page, the JSON API and the WebSocket echo are served by <code>std::web</code>.</p>\n<ul>\n<li><a href=\"/api/time\">/api/time</a></li>\n<li><a href=\"/users/42\">/users/42</a></li>\n<li><a href=\"/static/hello.txt\">/static/hello.txt</a></li>\n</ul>\n</body>\n</html>\n";
+    let page = "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>NEXA web_app</title></head>\n<body>\n<h1>Hello from NEXA</h1>\n<p>This page, the JSON API and the WebSocket echo are served by <code>std::web</code>.</p>\n<ul>\n<li><a href=\"/api/time\">/api/time</a></li>\n<li><a href=\"/users/42\">/users/42</a></li>\n<li><a href=\"/static/hello.txt\">/static/hello.txt</a></li><li><a href=\"/api/broadcast?message=hi\">/api/broadcast?message=hi</a> (WebSocket push)</li>\n</ul>\n</body>\n</html>\n";
     return web::html(&page);
 }
 
-fn main() -> i32 {
-    var port: i64 = 8080;
-    match strings::parse_int(&io::arg(0)) {
-        Some(value) => {
-            port = value;
-        }
-        None => {}
-    }
-    var static_dir: String = io::arg(1);
-    if static_dir == "" {
-        static_dir = "examples/web_app/static";
-    }
-
+fn build_router(static_dir: &String) -> web::Router {
     var router = web::router();
     web::get(&mut router, &"/", home);
     web::get(&mut router, &"/api/time", |request| {
@@ -64,15 +56,53 @@ fn main() -> i32 {
         let body = f"{{\"id\":{json::quote(&id)},\"name\":{json::quote(&name)}}}";
         return web::json(&body);
     });
-    web::static_files(&mut router, &"/static", &static_dir);
+    web::static_files(&mut router, &"/static", static_dir);
+    web::get(&mut router, &"/api/broadcast", |request| {
+        var message = web::query_param(request, &"message");
+        if message == "" {
+            message = "hello from web_app";
+        }
+        let delivered = web::broadcast(&message);
+        return web::json(&f"{{\"delivered\":{delivered}}}");
+    });
     web::websocket(&mut router, &"/ws", |message| f"echo: {message}");
+    return router;
+}
 
-    io::println(&f"web_app listening on http://127.0.0.1:{port}/ (Ctrl-C to stop)");
-    match web::serve(port, router) {
-        Ok(_) => 0,
-        Err(message) => {
-            io::eprintln(&message);
-            1
+fn main() -> i32 {
+    var port: i64 = 8080;
+    match strings::parse_int(&io::arg(0)) {
+        Some(value) => {
+            port = value;
+        }
+        None => {}
+    }
+    var static_dir: String = io::arg(1);
+    if static_dir == "" {
+        static_dir = "examples/web_app/static";
+    }
+    let cert_path = io::arg(2);
+    let key_path = io::arg(3);
+    // The concurrent server calls this factory once per worker;
+    // each call clones the static dir for that worker's router.
+    let factory = || build_router(&static_dir);
+    if cert_path != "" && key_path != "" {
+        io::println(&f"web_app listening on https://127.0.0.1:{port}/ (Ctrl-C to stop)");
+        match web::serve_tls_concurrent(port, factory, 4, &cert_path, &key_path) {
+            Ok(_) => 0,
+            Err(message) => {
+                io::eprintln(&message);
+                1
+            }
+        }
+    } else {
+        io::println(&f"web_app listening on http://127.0.0.1:{port}/ (Ctrl-C to stop)");
+        match web::serve_concurrent(port, factory, 4) {
+            Ok(_) => 0,
+            Err(message) => {
+                io::eprintln(&message);
+                1
+            }
         }
     }
 }
