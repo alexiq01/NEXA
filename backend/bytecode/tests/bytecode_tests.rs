@@ -322,7 +322,7 @@ fn closure_and_vector_instructions_verify() {
     verify(&module).expect("verify closure module");
     let text = module.disassemble();
     assert!(text.contains("MakeClosure"), "{text}");
-    assert!(text.contains("bytecode v7"), "{text}");
+    assert!(text.contains("bytecode v8"), "{text}");
 
     // Verifier rejects a closure naming a missing function and a
     // vector operation with the wrong argument count.

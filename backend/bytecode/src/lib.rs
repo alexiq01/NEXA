@@ -8,8 +8,10 @@
 //! format v6 adds the `cpu` instruction budget to the resource
 //! contract trailer; format v7 adds trait objects (`MakeDyn` with a
 //! vtable constant, `CallVirtual`) and recursive closures
-//! (`MakeClosure` carries the self-capture index). Older modules
-//! are rejected by the version check.
+//! (`MakeClosure` carries the self-capture index); format v8 adds
+//! owned trait objects (`MakeBoxDyn`) and lazy futures
+//! (`MakeFuture`, `FutureSpawn`; `Await` also accepts a future,
+//! starting it). Older modules are rejected by the version check.
 //!
 //! Layout choice: the format and the MIR-to-bytecode compiler live in
 //! `backend/bytecode` (next to `backend/llvm`, the other backend), and
@@ -37,7 +39,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 pub const MAGIC: &[u8; 4] = b"NXBC";
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 
 /// Operand type tag carried by arithmetic/print/cast instructions so the
 /// VM applies the exact width, signedness and formatting of the source
@@ -471,6 +473,19 @@ pub enum Instruction {
     /// Panic/cancellation surface as `NX0702`/`NX0703`, like `Await`.
     /// Format v5.
     TaskAwaitTimeout,
+    /// Pop an owned concrete value, push an owned trait object
+    /// `Box<dyn Trait>` (the value moves into a fresh cell).
+    /// Format v8.
+    MakeBoxDyn {
+        vtable_const: u32,
+    },
+    /// Capture `argc` stack arguments as a lazy future for task
+    /// function entry; push the future. The task is not started
+    /// until `Await` or `FutureSpawn`. Format v8.
+    MakeFuture(u16, u8),
+    /// Pop a lazy future, start it as a task, push the task
+    /// handle. Yields to the scheduler like `Spawn`. Format v8.
+    FutureSpawn,
 }
 
 impl Instruction {
@@ -512,7 +527,9 @@ impl Instruction {
             | Self::TaskIsDone
             | Self::ChannelTryRecv
             | Self::FnToClosure
-            | Self::MakeDyn { .. } => (1, 1),
+            | Self::FutureSpawn
+            | Self::MakeDyn { .. }
+            | Self::MakeBoxDyn { .. } => (1, 1),
             Self::IndexRef
             | Self::IndexValue
             | Self::IterElement
@@ -524,6 +541,7 @@ impl Instruction {
             Self::Jump(_) | Self::Trap => (0, 0),
             Self::Call(_, argc)
             | Self::Spawn(_, argc)
+            | Self::MakeFuture(_, argc)
             | Self::Intrinsic(_, argc)
             | Self::VectorOp(_, argc) => (argc as usize, 1),
             Self::CallIndirect(argc) | Self::CallVirtual { argc, .. } => (argc as usize + 1, 1),
@@ -660,6 +678,16 @@ impl Instruction {
             Self::ChannelTryRecv => out.push(0x31),
             Self::ChannelRecvTimeout => out.push(0x32),
             Self::TaskAwaitTimeout => out.push(0x33),
+            Self::MakeBoxDyn { vtable_const } => {
+                out.push(0x36);
+                out.extend_from_slice(&vtable_const.to_le_bytes());
+            }
+            Self::MakeFuture(func, argc) => {
+                out.push(0x37);
+                out.extend_from_slice(&func.to_le_bytes());
+                out.push(argc);
+            }
+            Self::FutureSpawn => out.push(0x38),
         }
     }
 
@@ -758,6 +786,11 @@ impl Instruction {
             0x31 => Self::ChannelTryRecv,
             0x32 => Self::ChannelRecvTimeout,
             0x33 => Self::TaskAwaitTimeout,
+            0x36 => Self::MakeBoxDyn {
+                vtable_const: reader.u32()?,
+            },
+            0x37 => Self::MakeFuture(reader.u16()?, reader.u8()?),
+            0x38 => Self::FutureSpawn,
             other => return Err(bad(offset, &format!("unknown opcode 0x{other:02X}"))),
         };
         Ok((instr, reader.pos - offset))
@@ -1425,23 +1458,25 @@ fn check_indices(
             )),
             Some(_) => {}
         },
-        Instruction::Spawn(func, argc) => match module.functions.get(usize::from(func)) {
-            None => push(format!("spawn target function {func} is out of range")),
-            Some(callee) => {
-                if !callee.is_task {
-                    push(format!(
-                        "spawn target `{}` is not a task function",
-                        callee.name
-                    ));
-                }
-                if callee.arity != u16::from(argc) {
-                    push(format!(
-                        "spawn of `{}` passes {argc} argument(s) but it takes {}",
-                        callee.name, callee.arity
-                    ));
+        Instruction::Spawn(func, argc) | Instruction::MakeFuture(func, argc) => {
+            match module.functions.get(usize::from(func)) {
+                None => push(format!("spawn target function {func} is out of range")),
+                Some(callee) => {
+                    if !callee.is_task {
+                        push(format!(
+                            "spawn target `{}` is not a task function",
+                            callee.name
+                        ));
+                    }
+                    if callee.arity != u16::from(argc) {
+                        push(format!(
+                            "spawn of `{}` passes {argc} argument(s) but it takes {}",
+                            callee.name, callee.arity
+                        ));
+                    }
                 }
             }
-        },
+        }
         Instruction::Intrinsic(id, argc) => {
             match nexa_semantic::intrinsics::INTRINSICS.get(usize::from(id)) {
                 None => push(format!("intrinsic id {id} is out of range")),
@@ -1469,7 +1504,7 @@ fn check_indices(
                 }
             }
         }
-        Instruction::MakeDyn { vtable_const } => {
+        Instruction::MakeDyn { vtable_const } | Instruction::MakeBoxDyn { vtable_const } => {
             match module.constants.get(vtable_const as usize) {
                 Some(Constant::VTable(_)) => {}
                 _ => push(format!(
