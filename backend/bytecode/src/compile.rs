@@ -168,8 +168,10 @@ impl Compiler<'_> {
                 self.unsupported("extern \"C\" function pointers", span);
             }
             Ty::Named { name, args } => {
-                if !matches!(name.as_str(), "Option" | "Result" | "Vector" | "Channel")
-                    && !self.mir.type_defs.contains_key(name)
+                if !matches!(
+                    name.as_str(),
+                    "Option" | "Result" | "Vector" | "Channel" | "Future" | "Box"
+                ) && !self.mir.type_defs.contains_key(name)
                 {
                     self.unsupported(&format!("generic or unresolved type `{name}`"), span);
                 }
@@ -220,7 +222,7 @@ impl Compiler<'_> {
             Ty::Tuple(items) => items.iter().all(|t| self.is_copy_ty(t, depth + 1)),
             Ty::Named { name, args } => match name.as_str() {
                 "Option" | "Result" => args.iter().all(|t| self.is_copy_ty(t, depth + 1)),
-                "Vector" | "Channel" => false,
+                "Vector" | "Channel" | "Future" | "Box" => false,
                 _ => match self.mir.type_defs.get(name) {
                     Some(TypeDef::Struct { fields, .. }) => {
                         fields.iter().all(|(_, t)| self.is_copy_ty(t, depth + 1))
@@ -380,6 +382,7 @@ impl BodyCompiler<'_, '_> {
                 destination,
                 target,
                 span,
+                lazy,
             } => {
                 if !destination.projections.is_empty() {
                     self.place_address(destination);
@@ -406,11 +409,14 @@ impl BodyCompiler<'_, '_> {
                         {
                             self.operand_as(arg, param, *span);
                         }
+                        let func_index = u16::try_from(index).unwrap_or(u16::MAX);
+                        let argc = u8::try_from(args.len()).unwrap_or(u8::MAX);
                         self.emit(
-                            Instruction::Spawn(
-                                u16::try_from(index).unwrap_or(u16::MAX),
-                                u8::try_from(args.len()).unwrap_or(u8::MAX),
-                            ),
+                            if *lazy {
+                                Instruction::MakeFuture(func_index, argc)
+                            } else {
+                                Instruction::Spawn(func_index, argc)
+                            },
                             *span,
                         );
                         self.store_destination(destination, *span);
@@ -503,6 +509,7 @@ impl BodyCompiler<'_, '_> {
                 | "channel_clone"
                 | "task_cancel"
                 | "task_is_done"
+                | "future_spawn"
                 | "task_await_timeout" => {
                     if !destination.projections.is_empty() {
                         self.place_address(destination);
@@ -522,6 +529,7 @@ impl BodyCompiler<'_, '_> {
                         "channel_close" => Instruction::ChannelClose,
                         "channel_clone" => Instruction::ChannelClone,
                         "task_cancel" => Instruction::TaskCancel,
+                        "future_spawn" => Instruction::FutureSpawn,
                         "task_await_timeout" => Instruction::TaskAwaitTimeout,
                         _ => Instruction::TaskIsDone,
                     };
@@ -757,24 +765,41 @@ impl BodyCompiler<'_, '_> {
                 operand,
                 concrete_ty,
                 methods,
+                kind,
                 ..
             } => {
                 self.operand(operand);
-                if !matches!(concrete_ty, Ty::Dyn(_)) {
-                    let mut entries: Vec<u32> = Vec::new();
-                    for method in methods {
-                        if let Some(index) = self.compiler.function_ids.get(method).copied() {
-                            entries.push(index);
-                        } else {
-                            self.compiler
-                                .unsupported(&format!("vtable method `{method}`"), span);
-                            entries.push(0);
-                        }
+                match kind {
+                    nexa_semantic::DynCoercionKind::BorrowBox => {
+                        // `&Box<dyn>` -> `&dyn`: load the fat pointer
+                        // out of the borrowed box cell.
+                        self.emit(Instruction::LoadRef, span);
                     }
-                    let vtable_const = self.compiler.constant(Constant::VTable(entries));
-                    self.emit(Instruction::MakeDyn { vtable_const }, span);
+                    nexa_semantic::DynCoercionKind::Borrow if matches!(concrete_ty, Ty::Dyn(_)) => {
+                        // Reborrow `&mut dyn` -> `&dyn`: fat copy.
+                    }
+                    kind => {
+                        let mut entries: Vec<u32> = Vec::new();
+                        for method in methods {
+                            if let Some(index) = self.compiler.function_ids.get(method).copied() {
+                                entries.push(index);
+                            } else {
+                                self.compiler
+                                    .unsupported(&format!("vtable method `{method}`"), span);
+                                entries.push(0);
+                            }
+                        }
+                        let vtable_const = self.compiler.constant(Constant::VTable(entries));
+                        self.emit(
+                            if *kind == nexa_semantic::DynCoercionKind::OwnedBox {
+                                Instruction::MakeBoxDyn { vtable_const }
+                            } else {
+                                Instruction::MakeDyn { vtable_const }
+                            },
+                            span,
+                        );
+                    }
                 }
-                // Reborrow `&mut dyn` -> `&dyn`: fat pointer copy.
             }
             Rvalue::Cast { operand, to } => {
                 let from = type_tag(operand.ty());
