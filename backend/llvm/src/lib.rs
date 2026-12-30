@@ -26,19 +26,31 @@
 //! classification lands; scalar/pointer FFI is unaffected.
 //! Native tasks are OS threads; cancellation is cooperative (observed at
 //! yield/sleep/channel/await checkpoints); a task panic is reported at
-//! `await` as `NX0702` and exits 101. Known limitation: the runtime
-//! checkpoint/panic path `longjmp`s out of the task, bypassing MIR
-//! drop statements in the abandoned frames, so owning locals/temps
-//! (String, Vector, Channel, task handles, closures, aggregates
-//! containing them) live across a checkpoint may leak when a native
-//! task is cancelled or panics. The VM drops task frames and does
-//! not leak (except reference cycles such as a recursive closure's
-//! environment). A proper native fix needs runtime cooperation: a
-//! thread-local cleanup stack that generated code registers owning
-//! locals on (and unregisters at frame exit), run by the checkpoint
-//! path before `longjmp`; drop glue is already idempotent (heap
-//! leaves are nulled), but spill slots, moved values and channel
-//! send slots need care. Trait objects (`&dyn Trait`) are fat
+//! `await` as `NX0702` and exits 101. The runtime checkpoint/panic
+//! path `longjmp`s out of the task, bypassing MIR drop statements in
+//! the abandoned frames, so generated code registers every owning
+//! local (String, Vector, Channel, task handles, closures, aggregates
+//! containing them) on the runtime's thread-local cleanup stack at
+//! frame entry and unregisters the frame on normal return; the
+//! checkpoint/panic path runs the stack (newest first) before
+//! `longjmp`. Locals are zero-initialized and moves/explicit drops
+//! null heap leaves, so cleanup drops each value at most once.
+//! Transient owning values that are live across a checkpoint or a
+//! panicking evaluation are registered the same way and unregistered
+//! when ownership transfers: the channel-send slot, the spawn
+//! argument block, moved aggregate/enum/vector-literal fields and
+//! closure captures under construction, moved call arguments (until
+//! the call, where callee parameter locals take over), a moved
+//! closure/channel/task-handle receiver across its blocking
+//! operation, and a moved vector-set element. Remaining known
+//! limits: a value produced into a register and stored to its
+//! destination local has no checkpoint in between, but an owning
+//! value handed to an `extern "C"` callee is the callee's
+//! responsibility (a C callee that `longjmp`s or panics through a
+//! callback can still leak it), reference cycles (such as a
+//! recursive closure's environment, matching the VM) are not
+//! collected, and `exit`-style process termination runs no drops.
+//! Trait objects (`&dyn Trait`) are fat
 //! pointers `{ data, vtable }` dispatched by indirect call through
 //! a private vtable constant; `async fn` bodies are task bodies
 //! (calling one spawns eagerly). Deadlock is not detected natively
@@ -79,8 +91,9 @@
 //! generated as per-type equality glue matching the VM's
 //! `values_equal` (exact float equality, string content, channel/
 //! task/pointer identity, 512-deep recursion cap); equality borrows
-//! its operands and frees nothing. Values live across a panic are not dropped
-//! (panic unwinds by longjmp/exit, not through destructors).
+//! its operands and frees nothing. Values live across a panic are
+//! dropped by the cleanup stack described above (panic still unwinds
+//! by longjmp/exit, not through destructors).
 //! The VM target does not support native FFI at all (see
 //! `nexa_ffi::check_target`).
 //!
@@ -185,6 +198,9 @@ const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
     declare void @nexa_task_await_finish(ptr)\n\
     declare void @nexa_task_release(ptr)\n\
     declare void @nexa_free_owned(ptr)\n\
+    declare ptr @nexa_cleanup_mark()\n\
+    declare void @nexa_cleanup_push(ptr, ptr, ptr)\n\
+    declare void @nexa_cleanup_pop_to(ptr)\n\
     declare i32 @nexa_task_cancel(ptr)\n\
     declare i32 @nexa_task_is_done(ptr)\n\
     declare void @nexa_yield_now()\n\
@@ -302,7 +318,7 @@ const RUNTIME_DECLS: &str = "declare void @nexa_runtime_init(i64, i64, i64)\n\
     declare void @nexa_process_exit(i64) noreturn\n\
     declare i32 @snprintf(ptr, i64, ptr, ...)\n";
 
-const RUNTIME_BUILTINS: [&str; 13] = [
+const RUNTIME_BUILTINS: [&str; 14] = [
     "sleep_ms",
     "yield_now",
     "channel",
@@ -316,6 +332,7 @@ const RUNTIME_BUILTINS: [&str; 13] = [
     "task_cancel",
     "task_is_done",
     "task_await_timeout",
+    "future_spawn",
 ];
 
 /// Does this program need the native runtime library linked?
@@ -396,7 +413,8 @@ fn ty_needs_drop(ty: &Ty, type_defs: &std::collections::HashMap<String, TypeDef>
             Ty::Tuple(items) => items.iter().any(|item| inner(item, type_defs, visiting)),
             Ty::Array { element, .. } => inner(element, type_defs, visiting),
             Ty::Named { name, args } => match name.as_str() {
-                "Vector" | "Channel" => true,
+                "Vector" | "Channel" | "Future" => true,
+                "Box" if matches!(args.first(), Some(Ty::Dyn(_))) => true,
                 "Option" | "Result" => args.iter().any(|arg| inner(arg, type_defs, visiting)),
                 _ => {
                     if !visiting.insert(name.clone()) {
@@ -482,19 +500,21 @@ fn rvalue_needs_runtime(rvalue: &Rvalue) -> bool {
                 || operand_needs_runtime(lhs)
                 || operand_needs_runtime(rhs)
         }
-        Rvalue::Use(operand)
-        | Rvalue::Unary(_, operand)
-        | Rvalue::Cast { operand, .. }
-        | Rvalue::DynCoerce { operand, .. } => operand_needs_runtime(operand),
+        Rvalue::Use(operand) | Rvalue::Unary(_, operand) | Rvalue::Cast { operand, .. } => {
+            operand_needs_runtime(operand)
+        }
+        // Every vtable carries the concrete type's box-drop glue
+        // in slot 0, and that glue (plus any nested drop glue) is
+        // emitted with the runtime declarations, so any trait
+        // object coercion needs the runtime linked.
+        Rvalue::DynCoerce { .. } | Rvalue::IterElement { .. } | Rvalue::Closure { .. } => true,
         Rvalue::Aggregate(_, fields) => fields.iter().any(operand_needs_runtime),
         Rvalue::Borrow { place, .. } | Rvalue::Len(place) | Rvalue::Discriminant(place) => {
             place_has_index(place)
                 || matches!(place.ty, Ty::Str) && matches!(rvalue, Rvalue::Len(_))
-        }
-        // Iteration element access is bounds-checked through the
-        // runtime panic path.
-        // Closure creation allocates its environment.
-        Rvalue::IterElement { .. } | Rvalue::Closure { .. } => true,
+        } // (Iteration element access is bounds-checked through the
+          // runtime panic path; closure creation allocates its
+          // environment — both covered by the arm above.)
     }
 }
 
@@ -745,8 +765,17 @@ enum AbiClass {
 }
 
 /// (callee text, parameter types, return type, crosses the C ABI,
-/// closure environment to prepend as the hidden first argument).
-type ResolvedCallee = (String, Vec<Ty>, Ty, bool, Option<String>);
+/// closure environment to prepend as the hidden first argument,
+/// moved closure value to protect on the cleanup stack across the
+/// call, since the callee only borrows its environment).
+type ResolvedCallee = (
+    String,
+    Vec<Ty>,
+    Ty,
+    bool,
+    Option<String>,
+    Option<(Ty, String)>,
+);
 
 struct Emitter<'a> {
     mir: &'a Program,
@@ -782,6 +811,23 @@ struct Emitter<'a> {
     /// environment).
     wrappers: Vec<(String, Vec<Ty>, Ty, Option<String>)>,
     wrapper_ids: HashMap<String, String>,
+    /// The current function registered its owning locals on the
+    /// runtime cleanup stack (mark in `%nexa_cleanup_mark`), so its
+    /// `Return` terminator must unregister the frame.
+    frame_cleanup: bool,
+    /// Spawn argument-block drop glue to emit: (function name,
+    /// (byte offset, type) per parameter). Registered on the cleanup
+    /// stack while spawn arguments are evaluated, so a panic/cancel
+    /// mid-spawn drops the already-stored arguments and the block;
+    /// unregistered once the task owns the block.
+    task_args_glue: Vec<(String, Vec<(usize, Ty)>)>,
+    task_args_glue_ids: HashMap<String, String>,
+    /// Box drop glue to emit: (function name, concrete type). The
+    /// glue drops the concrete value in a `Box<dyn Trait>`
+    /// allocation and frees the allocation; its address is vtable
+    /// slot 0.
+    box_drop_glue: Vec<(String, Ty)>,
+    box_drop_glue_ids: HashMap<String, String>,
 }
 
 impl<'a> Emitter<'a> {
@@ -805,6 +851,11 @@ impl<'a> Emitter<'a> {
             eq_ids: HashMap::new(),
             wrappers: Vec::new(),
             wrapper_ids: HashMap::new(),
+            frame_cleanup: false,
+            task_args_glue: Vec::new(),
+            task_args_glue_ids: HashMap::new(),
+            box_drop_glue: Vec::new(),
+            box_drop_glue_ids: HashMap::new(),
         }
     }
 
@@ -844,17 +895,57 @@ impl<'a> Emitter<'a> {
         Some(name)
     }
 
-    /// Name of the vtable global for `methods`, registering it.
-    fn vtable_name(&mut self, methods: &[String]) -> String {
-        let key = methods.join("\n");
+    /// Name of the box-drop glue for a concrete type, registering
+    /// it: drops the value at the allocation and frees it.
+    fn box_drop_glue_name(&mut self, concrete_ty: &Ty) -> String {
+        let key = format!("{concrete_ty:?}");
+        if let Some(name) = self.box_drop_glue_ids.get(&key) {
+            return name.clone();
+        }
+        let name = format!("nexa_box_drop_{}", self.box_drop_glue.len());
+        self.box_drop_glue_ids.insert(key, name.clone());
+        self.box_drop_glue.push((name.clone(), concrete_ty.clone()));
+        name
+    }
+
+    /// Name of the vtable global for `methods` on `concrete_ty`,
+    /// registering it. Slot 0 is the box-drop glue (used only when
+    /// the fat pointer is an owned `Box<dyn Trait>`); trait methods
+    /// follow in declaration order.
+    fn vtable_name(&mut self, methods: &[String], concrete_ty: &Ty) -> String {
+        let key = format!("{concrete_ty:?}\n{}", methods.join("\n"));
         if let Some(name) = self.vtable_ids.get(&key) {
             return name.clone();
         }
         let name = format!("nexa_vtable_{}", self.vtables.len());
         self.vtable_ids.insert(key, name.clone());
-        let symbols = methods.iter().map(|m| self.fn_symbol(m)).collect();
+        let drop_glue = self.box_drop_glue_name(concrete_ty);
+        let mut symbols = vec![drop_glue];
+        symbols.extend(methods.iter().map(|m| self.fn_symbol(m)));
         self.vtables.push((name.clone(), symbols));
         name
+    }
+
+    fn emit_box_drop_glue(&mut self) {
+        for index in 0..self.box_drop_glue.len() {
+            let (name, ty) = self.box_drop_glue[index].clone();
+            self.tmp = 0;
+            self.lines = Vec::new();
+            self.body = None;
+            self.frame_cleanup = false;
+            self.line("entry:".to_owned());
+            if self.needs_drop(&ty) {
+                self.drop_value_at("%p", &ty, true);
+            }
+            self.line("  call void @nexa_free_owned(ptr %p)".to_owned());
+            self.line("  ret void".to_owned());
+            let _ = writeln!(self.out, "define void @{name}(ptr %p) {{");
+            for line in std::mem::take(&mut self.lines) {
+                self.out.push_str(&line);
+                self.out.push('\n');
+            }
+            self.out.push_str("}\n\n");
+        }
     }
 
     fn emit_vtables(&mut self) {
@@ -879,6 +970,81 @@ impl<'a> Emitter<'a> {
     fn drop_value_at(&mut self, addr: &str, ty: &Ty, drop: bool) {
         if let Some(glue) = self.glue_name(ty, drop) {
             self.line(format!("  call void @{glue}(ptr {addr})"));
+        }
+    }
+
+    /// Begin a transient cleanup-stack registration scope: returns
+    /// the mark to pass to `cleanup_end`. Values protected between
+    /// the two are dropped if a checkpoint/panic unwinds past this
+    /// point, and unregistered (not dropped) by `cleanup_end` when
+    /// ownership has transferred to a container, queue, callee or
+    /// destination local. Without the runtime there is no unwind
+    /// path, so this emits nothing and returns an empty mark.
+    fn cleanup_begin(&mut self) -> String {
+        if !self.runtime {
+            return String::new();
+        }
+        let mark = self.fresh();
+        self.line(format!("  {mark} = call ptr @nexa_cleanup_mark()"));
+        mark
+    }
+
+    /// End a `cleanup_begin` scope without dropping.
+    fn cleanup_end(&mut self, mark: &str) {
+        if self.runtime && !mark.is_empty() {
+            self.line(format!("  call void @nexa_cleanup_pop_to(ptr {mark})"));
+        }
+    }
+
+    /// Register the value stored at `addr` (dropped by glue function
+    /// `glue`, a bare symbol name) on the cleanup stack. The node
+    /// storage is a fresh stack slot in the current frame.
+    fn cleanup_push(&mut self, glue: &str, addr: &str) {
+        let node = self.fresh();
+        self.line(format!("  {node} = alloca {{ ptr, ptr, ptr }}, align 8"));
+        self.line(format!(
+            "  call void @nexa_cleanup_push(ptr {node}, ptr @{glue}, ptr {addr})"
+        ));
+    }
+
+    /// Register an owning value already stored at `addr`.
+    fn cleanup_protect_at(&mut self, ty: &Ty, addr: &str) {
+        if self.runtime {
+            if let Some(glue) = self.glue_name(ty, true) {
+                self.cleanup_push(&glue, addr);
+            }
+        }
+    }
+
+    /// Spill an owning SSA value to a slot and register the slot, so
+    /// an unwind drops the value even though its source place was
+    /// already nullified by the move. The slot is a duplicate of the
+    /// SSA value: callers must `cleanup_end` once ownership
+    /// transfers elsewhere, or the value would be dropped twice.
+    fn cleanup_protect_value(&mut self, ty: &Ty, value: &str) {
+        if self.runtime && self.needs_drop(ty) {
+            let slot = self.spill(ty, value);
+            self.cleanup_protect_at(ty, &slot);
+        }
+    }
+
+    /// Protect `value` when `operand` transferred ownership of it
+    /// (a move, or a plain function item coerced to a closure with a
+    /// fresh environment) and `ty` owns heap memory. Copied/borrowed
+    /// operands keep their owner local's registration, so protecting
+    /// them here would double-drop.
+    fn cleanup_protect_operand(&mut self, operand: &Operand, ty: &Ty, value: &str) {
+        let transferred = matches!(operand, Operand::Move(_))
+            || (matches!(operand.ty(), Ty::Fn { .. })
+                && matches!(
+                    ty,
+                    Ty::FnPointer {
+                        extern_c: false,
+                        ..
+                    }
+                ));
+        if transferred {
+            self.cleanup_protect_value(ty, value);
         }
     }
 
@@ -996,6 +1162,8 @@ impl<'a> Emitter<'a> {
                     self.emit_task_trampoline(body);
                 }
             }
+            self.emit_task_args_glue();
+            self.emit_box_drop_glue();
             self.emit_glue();
             self.emit_main_wrapper();
         }
@@ -1118,6 +1286,64 @@ impl<'a> Emitter<'a> {
                     self.line(format!(
                         "  call void @nexa_channel_release(ptr {value}, ptr {glue})"
                     ));
+                }
+                self.line(format!("  store ptr null, ptr {addr}"));
+            }
+            Ty::Named { name, args }
+                if name == "Box" && matches!(args.first(), Some(Ty::Dyn(_))) =>
+            {
+                // Owned trait object { data, vtable }; vtable slot 0
+                // is the concrete type's drop glue.
+                let vtable_addr = self.byte_offset(addr, 8);
+                if drop {
+                    let data = self.fresh();
+                    self.line(format!("  {data} = load ptr, ptr {addr}"));
+                    let id = self.tmp;
+                    self.tmp += 1;
+                    let has_data = self.fresh();
+                    self.line(format!("  {has_data} = icmp ne ptr {data}, null"));
+                    self.line(format!(
+                        "  br i1 {has_data}, label %box_drop{id}, label %box_done{id}"
+                    ));
+                    self.line(format!("box_drop{id}:"));
+                    let vtable = self.fresh();
+                    self.line(format!("  {vtable} = load ptr, ptr {vtable_addr}"));
+                    let drop_fn = self.fresh();
+                    self.line(format!("  {drop_fn} = load ptr, ptr {vtable}"));
+                    self.line(format!("  call void {drop_fn}(ptr {data})"));
+                    self.line(format!("  br label %box_done{id}"));
+                    self.line(format!("box_done{id}:"));
+                }
+                self.line(format!("  store ptr null, ptr {addr}"));
+                self.line(format!("  store ptr null, ptr {vtable_addr}"));
+            }
+            Ty::Named { name, .. } if name == "Future" => {
+                // Unstarted future header { trampoline, args block,
+                // result glue, result offset, args drop glue }.
+                // Dropping cancels by never starting: drop the
+                // captured arguments (glue also frees the block),
+                // then free the header.
+                if drop {
+                    let header = self.fresh();
+                    self.line(format!("  {header} = load ptr, ptr {addr}"));
+                    let id = self.tmp;
+                    self.tmp += 1;
+                    let has_header = self.fresh();
+                    self.line(format!("  {has_header} = icmp ne ptr {header}, null"));
+                    self.line(format!(
+                        "  br i1 {has_header}, label %future_drop{id}, label %future_done{id}"
+                    ));
+                    self.line(format!("future_drop{id}:"));
+                    let args_addr = self.byte_offset(&header, 8);
+                    let args = self.fresh();
+                    self.line(format!("  {args} = load ptr, ptr {args_addr}"));
+                    let glue_addr = self.byte_offset(&header, 32);
+                    let glue = self.fresh();
+                    self.line(format!("  {glue} = load ptr, ptr {glue_addr}"));
+                    self.line(format!("  call void {glue}(ptr {args})"));
+                    self.line(format!("  call void @nexa_free_owned(ptr {header})"));
+                    self.line(format!("  br label %future_done{id}"));
+                    self.line(format!("future_done{id}:"));
                 }
                 self.line(format!("  store ptr null, ptr {addr}"));
             }
@@ -1246,6 +1472,46 @@ impl<'a> Emitter<'a> {
         let (ret_size, ret_align) = self.layout(&body.ret_ty).unwrap_or((8, 8));
         let result_offset = offset.div_ceil(ret_align) * ret_align;
         (offsets, result_offset, result_offset + ret_size)
+    }
+
+    /// Name of the drop glue for `body`'s spawn argument block,
+    /// registering it for emission. Drops each parameter at its
+    /// block offset (un-stored parameters are zero, so this is safe
+    /// mid-spawn) and frees the block itself.
+    fn task_args_glue_name(&mut self, function: &str, params: Vec<(usize, Ty)>) -> String {
+        if let Some(name) = self.task_args_glue_ids.get(function) {
+            return name.clone();
+        }
+        let name = format!("nexa_task_args_drop_{}", self.task_args_glue.len());
+        self.task_args_glue_ids
+            .insert(function.to_owned(), name.clone());
+        self.task_args_glue.push((name.clone(), params));
+        name
+    }
+
+    fn emit_task_args_glue(&mut self) {
+        for index in 0..self.task_args_glue.len() {
+            let (name, params) = self.task_args_glue[index].clone();
+            self.tmp = 0;
+            self.lines = Vec::new();
+            self.body = None;
+            self.frame_cleanup = false;
+            self.line("entry:".to_owned());
+            for (offset, ty) in &params {
+                if self.needs_drop(ty) {
+                    let addr = self.byte_offset("%p", *offset);
+                    self.drop_value_at(&addr, ty, true);
+                }
+            }
+            self.line("  call void @nexa_free_owned(ptr %p)".to_owned());
+            self.line("  ret void".to_owned());
+            let _ = writeln!(self.out, "define void @{name}(ptr %p) {{");
+            for line in std::mem::take(&mut self.lines) {
+                self.out.push_str(&line);
+                self.out.push('\n');
+            }
+            self.out.push_str("}\n\n");
+        }
     }
 
     fn emit_task_trampoline(&mut self, body: &'a Body) {
@@ -1562,7 +1828,15 @@ impl<'a> Emitter<'a> {
             Ty::FnPointer {
                 extern_c: false, ..
             } => (16, 8),
-            Ty::Named { name, .. } if name == "Channel" || name == "Vector" => (8, 8),
+            Ty::Named { name, .. } if name == "Channel" || name == "Vector" || name == "Future" => {
+                (8, 8)
+            }
+            // Owned trait object: { data, vtable } fat pointer.
+            Ty::Named { name, args }
+                if name == "Box" && matches!(args.first(), Some(Ty::Dyn(_))) =>
+            {
+                (16, 8)
+            }
             Ty::Named { .. } if self.enum_variants(ty).is_some() => {
                 let key = format!("{ty:?}");
                 if !visiting.insert(key.clone()) {
@@ -1895,7 +2169,9 @@ impl<'a> Emitter<'a> {
                 extern_c: false, ..
             } => "{ ptr, ptr }".to_owned(),
             Ty::Named { name, args } => {
-                if name == "Channel" {
+                if name == "Box" && matches!(args.first(), Some(Ty::Dyn(_))) {
+                    "{ ptr, ptr }".to_owned()
+                } else if name == "Channel" || name == "Future" {
                     "ptr".to_owned()
                 } else if name == "Vector" {
                     let _ = args;
@@ -2010,6 +2286,34 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(self.out, "  store {ty} %arg{i}, ptr %local{}", local.0);
             }
         }
+        // Register every owning local on the runtime cleanup stack
+        // so a cancellation/panic unwind drops them instead of
+        // leaking. Locals are zero-initialized above and moves /
+        // explicit MIR drops null heap leaves, so each registered
+        // drop is safe and happens at most once; the frame
+        // unregisters on normal return (see Terminator::Return),
+        // after the return value has been loaded for the caller.
+        // Registration also makes each owning local's address
+        // escape, so the optimizer keeps its stores in memory where
+        // the cleanup stack can read them.
+        self.frame_cleanup =
+            self.runtime && body.locals.iter().any(|local| self.needs_drop(&local.ty));
+        if self.frame_cleanup {
+            self.out
+                .push_str("  %nexa_cleanup_mark = call ptr @nexa_cleanup_mark()\n");
+            for (index, local) in body.locals.iter().enumerate() {
+                if let Some(glue) = self.glue_name(&local.ty, true) {
+                    let _ = writeln!(
+                        self.out,
+                        "  %nexa_cleanup_node{index} = alloca {{ ptr, ptr, ptr }}, align 8"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @nexa_cleanup_push(ptr %nexa_cleanup_node{index}, ptr @{glue}, ptr %local{index})"
+                    );
+                }
+            }
+        }
         self.out.push_str("  br label %bb0\n");
         for (index, block) in body.blocks.iter().enumerate() {
             self.lines = Vec::new();
@@ -2022,6 +2326,7 @@ impl<'a> Emitter<'a> {
         }
         self.out.push_str("}\n\n");
         self.body = None;
+        self.frame_cleanup = false;
     }
 
     fn emit_block(&mut self, body: &'a Body, block: &'a BasicBlock) {
@@ -2459,16 +2764,22 @@ impl<'a> Emitter<'a> {
             Rvalue::Borrow { place, .. } => self.place_addr(place),
             Rvalue::Aggregate(kind, fields) => {
                 if let AggregateKind::Variant { index, .. } = kind {
+                    // Moved fields are protected until the enum is
+                    // built: evaluating a later field can panic
+                    // (bounds-checked index), and the moved source
+                    // places are already nullified.
+                    let mark = self.cleanup_begin();
                     let field_tys = self.aggregate_field_tys(kind, expected, fields.len());
                     let mut values: Vec<(Ty, String)> = Vec::new();
                     for (field, field_ty) in fields.iter().zip(field_tys.iter()) {
                         let value = self.operand_as(field, field_ty.as_ref());
-                        values.push((
-                            field_ty.clone().unwrap_or_else(|| field.ty().clone()),
-                            value,
-                        ));
+                        let value_ty = field_ty.clone().unwrap_or_else(|| field.ty().clone());
+                        self.cleanup_protect_operand(field, &value_ty, &value);
+                        values.push((value_ty, value));
                     }
-                    return self.build_enum(expected, &index.to_string(), *index, &values);
+                    let built = self.build_enum(expected, &index.to_string(), *index, &values);
+                    self.cleanup_end(&mark);
+                    return built;
                 }
                 if matches!(kind, AggregateKind::Array)
                     && matches!(expected, Ty::Named { name, .. } if name == "Vector")
@@ -2480,25 +2791,40 @@ impl<'a> Emitter<'a> {
                         _ => Ty::Unknown,
                     };
                     let elem_size = self.elem_storage_size(&element, span);
+                    // The vector under construction is protected so
+                    // a panicking field evaluation drops it and the
+                    // elements already pushed; each field's own
+                    // protection ends once it is inside the vector,
+                    // or cleanup would drop it twice.
+                    let mark = self.cleanup_begin();
                     let vector = self.fresh();
                     self.line(format!("  {vector} = call ptr @nexa_vec_new()"));
+                    self.cleanup_protect_value(expected, &vector);
                     for field in fields {
+                        let field_mark = self.cleanup_begin();
                         let value = self.operand_as(field, Some(&element));
+                        self.cleanup_protect_operand(field, &element, &value);
                         let slot = self.spill(&element, &value);
                         self.line(format!(
                             "  call void @nexa_vec_push_bytes(ptr {vector}, i64 {elem_size}, ptr {slot})"
                         ));
+                        self.cleanup_end(&field_mark);
                     }
+                    self.cleanup_end(&mark);
                     return vector;
                 }
                 let agg_ty = self.llvm_ty(expected);
                 let field_tys = self.aggregate_field_tys(kind, expected, fields.len());
+                // Moved fields protected until the aggregate is
+                // built (see the variant case above).
+                let mark = self.cleanup_begin();
                 let mut current = "undef".to_owned();
                 for (index, field) in fields.iter().enumerate() {
                     let expected_field = field_tys.get(index).cloned().flatten();
                     let value = self.operand_as(field, expected_field.as_ref());
-                    let field_ty =
-                        self.storage_ty(expected_field.as_ref().unwrap_or_else(|| field.ty()));
+                    let value_ty = expected_field.clone().unwrap_or_else(|| field.ty().clone());
+                    self.cleanup_protect_operand(field, &value_ty, &value);
+                    let field_ty = self.storage_ty(&value_ty);
                     let next = self.fresh();
                     self.line(format!(
                         "  {next} = insertvalue {agg_ty} {current}, {field_ty} {value}, {index}"
@@ -2508,6 +2834,7 @@ impl<'a> Emitter<'a> {
                 if fields.is_empty() {
                     "zeroinitializer".clone_into(&mut current);
                 }
+                self.cleanup_end(&mark);
                 current
             }
             Rvalue::Closure {
@@ -2519,9 +2846,15 @@ impl<'a> Emitter<'a> {
                     .iter()
                     .map(|capture| capture.ty().clone())
                     .collect();
+                // Moved captures protected until they are stored in
+                // the environment (a later capture evaluation can
+                // panic); the closure value then owns them.
+                let mark = self.cleanup_begin();
                 let mut values = Vec::new();
                 for capture in captures {
-                    values.push(self.operand(capture));
+                    let value = self.operand(capture);
+                    self.cleanup_protect_operand(capture, capture.ty(), &value);
+                    values.push(value);
                 }
                 let env = if captures.is_empty() {
                     "null".to_owned()
@@ -2582,28 +2915,66 @@ impl<'a> Emitter<'a> {
                         "  store {{ ptr, ptr }} {closure}, ptr {field}, align 1"
                     ));
                 }
+                self.cleanup_end(&mark);
                 closure
             }
             Rvalue::DynCoerce {
                 operand,
                 concrete_ty,
                 methods,
+                kind,
                 ..
             } => {
-                let value = self.operand(operand);
-                if matches!(concrete_ty, Ty::Dyn(_)) {
-                    value // &mut dyn -> &dyn reborrow: fat copy
-                } else {
-                    let vtable = self.vtable_name(methods);
-                    let partial = self.fresh();
-                    self.line(format!(
-                        "  {partial} = insertvalue {{ ptr, ptr }} undef, ptr {value}, 0"
-                    ));
-                    let fat = self.fresh();
-                    self.line(format!(
-                        "  {fat} = insertvalue {{ ptr, ptr }} {partial}, ptr @{vtable}, 1"
-                    ));
-                    fat
+                use nexa_semantic::DynCoercionKind;
+                match kind {
+                    DynCoercionKind::BorrowBox => {
+                        // Operand is `&Box<dyn Trait>`: load the fat
+                        // pointer out of the box.
+                        let addr = self.operand(operand);
+                        let fat = self.fresh();
+                        self.line(format!("  {fat} = load {{ ptr, ptr }}, ptr {addr}"));
+                        fat
+                    }
+                    DynCoercionKind::OwnedBox => {
+                        // Move the concrete value into a fresh heap
+                        // allocation; the box owns it and vtable
+                        // slot 0 drops + frees it.
+                        let value = self.operand(operand);
+                        let size = self.layout(concrete_ty).map_or(8, |(size, _)| size.max(8));
+                        let data = self.fresh();
+                        self.line(format!("  {data} = call ptr @nexa_alloc(i64 {size})"));
+                        let concrete_llvm = self.storage_ty(concrete_ty);
+                        self.line(format!(
+                            "  store {concrete_llvm} {value}, ptr {data}, align 1"
+                        ));
+                        let vtable = self.vtable_name(methods, concrete_ty);
+                        let partial = self.fresh();
+                        self.line(format!(
+                            "  {partial} = insertvalue {{ ptr, ptr }} undef, ptr {data}, 0"
+                        ));
+                        let fat = self.fresh();
+                        self.line(format!(
+                            "  {fat} = insertvalue {{ ptr, ptr }} {partial}, ptr @{vtable}, 1"
+                        ));
+                        fat
+                    }
+                    DynCoercionKind::Borrow => {
+                        let value = self.operand(operand);
+                        if matches!(concrete_ty, Ty::Dyn(_)) {
+                            value // &mut dyn -> &dyn reborrow: fat copy
+                        } else {
+                            let vtable = self.vtable_name(methods, concrete_ty);
+                            let partial = self.fresh();
+                            self.line(format!(
+                                "  {partial} = insertvalue {{ ptr, ptr }} undef, ptr {value}, 0"
+                            ));
+                            let fat = self.fresh();
+                            self.line(format!(
+                                "  {fat} = insertvalue {{ ptr, ptr }} {partial}, ptr @{vtable}, 1"
+                            ));
+                            fat
+                        }
+                    }
                 }
             }
             Rvalue::Cast { operand, to } => self.cast(operand, to, span),
@@ -2949,9 +3320,14 @@ impl<'a> Emitter<'a> {
     }
 
     fn string_binary(&mut self, op: BinaryOp, lhs: &Operand, rhs: &Operand, span: Span) -> String {
+        // A moved operand is protected while the other side is
+        // evaluated (it can panic on a bounds-checked index).
+        let mark = self.cleanup_begin();
         let left = self.operand(lhs);
+        self.cleanup_protect_operand(lhs, &Ty::Str, &left);
         let right = self.operand(rhs);
-        match op {
+        self.cleanup_protect_operand(rhs, &Ty::Str, &right);
+        let result = match op {
             BinaryOp::Add => {
                 let out = self.fresh();
                 self.line(format!(
@@ -2981,7 +3357,9 @@ impl<'a> Emitter<'a> {
                 self.unsupported("this operator on String", span);
                 "0".to_owned()
             }
-        }
+        };
+        self.cleanup_end(&mark);
+        result
     }
 
     /// Content equality of two string values (pointers to
@@ -3783,12 +4161,26 @@ impl<'a> Emitter<'a> {
                 }
             }
             Terminator::Return => {
+                // Unregister this frame's owning locals: MIR drops
+                // already ran on this path, and the return value
+                // (loaded below) transfers to the caller, whose
+                // destination local is registered in its frame.
                 if body.ret_ty == Ty::Unit {
+                    if self.frame_cleanup {
+                        self.line(
+                            "  call void @nexa_cleanup_pop_to(ptr %nexa_cleanup_mark)".to_owned(),
+                        );
+                    }
                     self.line("  ret void".to_owned());
                 } else {
                     let ty = self.llvm_ty(&body.ret_ty);
                     let loaded = self.fresh();
                     self.line(format!("  {loaded} = load {ty}, ptr %local0"));
+                    if self.frame_cleanup {
+                        self.line(
+                            "  call void @nexa_cleanup_pop_to(ptr %nexa_cleanup_mark)".to_owned(),
+                        );
+                    }
                     self.line(format!("  ret {ty} {loaded}"));
                 }
             }
@@ -3828,23 +4220,31 @@ impl<'a> Emitter<'a> {
                 let vtable = self.fresh();
                 self.line(format!("  {vtable} = extractvalue {{ ptr, ptr }} {fat}, 1"));
                 let slot_addr = self.fresh();
+                // Vtable slot 0 is the box-drop glue; trait methods
+                // start at slot 1.
                 self.line(format!(
-                    "  {slot_addr} = getelementptr inbounds ptr, ptr {vtable}, i64 {slot}"
+                    "  {slot_addr} = getelementptr inbounds ptr, ptr {vtable}, i64 {}",
+                    slot + 1
                 ));
                 let code = self.fresh();
                 self.line(format!("  {code} = load ptr, ptr {slot_addr}"));
                 let mut arg_text = vec![format!("ptr {data}")];
+                // Moved arguments protected during evaluation,
+                // unregistered at the call (callee params own them).
+                let args_mark = self.cleanup_begin();
                 for (arg, param) in args
                     .iter()
                     .zip(params.iter().map(Some).chain(std::iter::repeat(None)))
                 {
                     let param_ty = param.cloned().unwrap_or_else(|| arg.ty().clone());
                     let value = self.operand_as(arg, Some(&param_ty));
+                    self.cleanup_protect_operand(arg, &param_ty, &value);
                     if param_ty != Ty::Unit {
                         let llvm = self.llvm_ty(&param_ty);
                         arg_text.push(format!("{llvm} {value}"));
                     }
                 }
+                self.cleanup_end(&args_mark);
                 if *ret == Ty::Unit {
                     self.line(format!("  call void {code}({})", arg_text.join(", ")));
                 } else {
@@ -3864,8 +4264,9 @@ impl<'a> Emitter<'a> {
                 destination,
                 target,
                 span,
+                lazy,
             } => {
-                self.spawn(function, args, destination, *span);
+                self.spawn(function, args, destination, *span, *lazy);
                 self.line(format!("  br label %bb{}", target.0));
             }
             Terminator::Await {
@@ -3874,7 +4275,26 @@ impl<'a> Emitter<'a> {
                 target,
                 span,
             } => {
+                // A moved handle is protected across the await: the
+                // awaiting task's own cancellation checkpoint inside
+                // `nexa_task_await` must drop (release) the inner
+                // task instead of leaking its handle. Unregistered
+                // after `await_finish`, which frees the task.
+                let mark = self.cleanup_begin();
                 let handle_value = self.operand(handle);
+                let handle_ty = handle.ty().clone();
+                // Awaiting a lazy future starts it now: convert the
+                // header into a task handle, then await that. The
+                // converted handle (not the freed header) is what
+                // cleanup protection must release on unwind.
+                let handle_value = if handle_ty.is_future() {
+                    let task = self.start_future(&handle_value);
+                    self.cleanup_protect_value(&Ty::TaskHandle(Box::new(Ty::Unit)), &task);
+                    task
+                } else {
+                    self.cleanup_protect_operand(handle, &handle_ty, &handle_value);
+                    handle_value
+                };
                 let result_ptr = self.fresh();
                 self.line(format!(
                     "  {result_ptr} = call ptr @nexa_task_await(ptr {handle_value})"
@@ -3890,13 +4310,21 @@ impl<'a> Emitter<'a> {
                 self.line(format!(
                     "  call void @nexa_task_await_finish(ptr {handle_value})"
                 ));
+                self.cleanup_end(&mark);
                 let _ = span;
                 self.line(format!("  br label %bb{}", target.0));
             }
         }
     }
 
-    fn spawn(&mut self, function: &str, args: &[Operand], destination: &Place, span: Span) {
+    fn spawn(
+        &mut self,
+        function: &str,
+        args: &[Operand],
+        destination: &Place,
+        span: Span,
+        lazy: bool,
+    ) {
         let Some(callee) = self.mir.functions.iter().find(|b| b.name == function) else {
             self.unsupported(
                 &format!("spawn of unknown task function `{function}`"),
@@ -3916,6 +4344,26 @@ impl<'a> Emitter<'a> {
             .iter()
             .map(|param| callee.local_ty(*param).clone())
             .collect();
+        // Zero every parameter slot, then register the block on the
+        // cleanup stack while arguments are evaluated: a panic or
+        // cancellation mid-spawn drops the arguments stored so far
+        // (pending slots are zero) and frees the block. Once the
+        // task is spawned it owns the block — its parameter locals
+        // are registered in the task frame — so unregister here or
+        // the arguments would be dropped twice.
+        for (index, param_ty) in param_tys.iter().enumerate() {
+            let ty = self.storage_ty(param_ty);
+            let addr = self.byte_offset(&args_ptr, offsets.get(index).copied().unwrap_or(0));
+            self.line(format!("  store {ty} zeroinitializer, ptr {addr}"));
+        }
+        let mark = self.cleanup_begin();
+        let glue_params: Vec<(usize, Ty)> = param_tys
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| (offsets.get(index).copied().unwrap_or(0), ty.clone()))
+            .collect();
+        let args_glue = self.task_args_glue_name(function, glue_params);
+        self.cleanup_push(&args_glue, &args_ptr);
         for (index, arg) in args.iter().enumerate() {
             let param_ty = param_tys.get(index);
             let value = self.operand_as(arg, param_ty);
@@ -3929,12 +4377,61 @@ impl<'a> Emitter<'a> {
         let glue = self
             .glue_name(&ret_ty, true)
             .map_or_else(|| "null".to_owned(), |g| format!("@{g}"));
+        if lazy {
+            // Lazy future: capture everything needed to start the
+            // task later in a heap header and return it without
+            // spawning. The body has not run; dropping the header
+            // drops the captured arguments (args glue) and frees
+            // both allocations. Header layout (40 bytes):
+            // trampoline, args block, result glue, result offset,
+            // args drop glue.
+            let header = self.fresh();
+            self.line(format!("  {header} = call ptr @nexa_alloc(i64 40)"));
+            self.line(format!(
+                "  store ptr @nexa_tramp_{}, ptr {header}",
+                sanitize(function)
+            ));
+            let args_slot = self.byte_offset(&header, 8);
+            self.line(format!("  store ptr {args_ptr}, ptr {args_slot}"));
+            let glue_slot = self.byte_offset(&header, 16);
+            self.line(format!("  store ptr {glue}, ptr {glue_slot}"));
+            let offset_slot = self.byte_offset(&header, 24);
+            self.line(format!("  store i64 {result_offset}, ptr {offset_slot}"));
+            let drop_slot = self.byte_offset(&header, 32);
+            self.line(format!("  store ptr @{args_glue}, ptr {drop_slot}"));
+            self.cleanup_end(&mark);
+            self.store_place(destination, &header);
+            return;
+        }
         let handle = self.fresh();
         self.line(format!(
             "  {handle} = call ptr @nexa_task_spawn(ptr @nexa_tramp_{}, ptr {args_ptr}, ptr {glue}, i64 {result_offset})",
             sanitize(function)
         ));
+        self.cleanup_end(&mark);
         self.store_place(destination, &handle);
+    }
+
+    /// Start a lazy future: read its header, spawn the task, free
+    /// the header, and return the task handle SSA value.
+    fn start_future(&mut self, header: &str) -> String {
+        let trampoline = self.fresh();
+        self.line(format!("  {trampoline} = load ptr, ptr {header}"));
+        let args_addr = self.byte_offset(header, 8);
+        let args = self.fresh();
+        self.line(format!("  {args} = load ptr, ptr {args_addr}"));
+        let glue_addr = self.byte_offset(header, 16);
+        let glue = self.fresh();
+        self.line(format!("  {glue} = load ptr, ptr {glue_addr}"));
+        let offset_addr = self.byte_offset(header, 24);
+        let offset = self.fresh();
+        self.line(format!("  {offset} = load i64, ptr {offset_addr}"));
+        let handle = self.fresh();
+        self.line(format!(
+            "  {handle} = call ptr @nexa_task_spawn(ptr {trampoline}, ptr {args}, ptr {glue}, i64 {offset})"
+        ));
+        self.line(format!("  call void @nexa_free_owned(ptr {header})"));
+        handle
     }
 
     /// Load the handle/channel pointer behind a borrowed receiver
@@ -3951,7 +4448,15 @@ impl<'a> Emitter<'a> {
     }
 
     fn channel_recv(&mut self, receiver: &Operand, destination: &Place) {
+        // A moved receiver is protected across the blocking recv.
+        // The receive slot is deliberately not registered: it is
+        // uninitialized until the runtime copies a value in, and on
+        // cancellation no value was copied, so there is nothing to
+        // drop (registering it would drop garbage).
+        let mark = self.cleanup_begin();
         let channel = self.receiver_ptr(receiver);
+        let receiver_ty = receiver.ty().clone();
+        self.cleanup_protect_operand(receiver, &receiver_ty, &channel);
         let elem_ty = self.llvm_ty(&destination.ty);
         let align = self.layout(&destination.ty).map_or(8, |(_, a)| a);
         let slot = self.fresh();
@@ -3975,6 +4480,7 @@ impl<'a> Emitter<'a> {
         let loaded = self.fresh();
         self.line(format!("  {loaded} = load {elem_ty}, ptr {slot}"));
         self.store_place(destination, &loaded);
+        self.cleanup_end(&mark);
     }
 
     /// `try_recv` / `recv_timeout`: destination is `Option<elem>`;
@@ -3987,7 +4493,12 @@ impl<'a> Emitter<'a> {
         timeout: Option<&Operand>,
         destination: &Place,
     ) {
+        // Moved receiver protected across the (possibly blocking)
+        // receive; receive slot unregistered, as in channel_recv.
+        let mark = self.cleanup_begin();
         let channel = self.receiver_ptr(receiver);
+        let receiver_ty = receiver.ty().clone();
+        self.cleanup_protect_operand(receiver, &receiver_ty, &channel);
         let element = match &destination.ty {
             Ty::Named { args, .. } => args.first().cloned().unwrap_or(Ty::Unknown),
             _ => Ty::Unknown,
@@ -4034,6 +4545,7 @@ impl<'a> Emitter<'a> {
         self.store_place(destination, &none);
         self.line(format!("  br label %recv_done{id}"));
         self.line(format!("recv_done{id}:"));
+        self.cleanup_end(&mark);
     }
 
     /// `await_timeout`: the receiver operand is the owned handle.
@@ -4043,7 +4555,14 @@ impl<'a> Emitter<'a> {
         let (Some(handle_arg), Some(ms_arg)) = (args.first(), args.get(1)) else {
             return;
         };
+        // Moved handle protected across the wait (own cancellation
+        // checkpoint); on timeout the runtime has already released
+        // it and on success await_finish frees it, so the protection
+        // is only unregistered at the join point, never dropped.
+        let mark = self.cleanup_begin();
         let handle = self.operand(handle_arg);
+        let handle_ty = handle_arg.ty().clone();
+        self.cleanup_protect_operand(handle_arg, &handle_ty, &handle);
         let value = self.operand(ms_arg);
         let ms = self.cast_int(&value, ms_arg.ty(), 64);
         let result_ptr = self.fresh();
@@ -4079,6 +4598,7 @@ impl<'a> Emitter<'a> {
         self.store_place(destination, &none);
         self.line(format!("  br label %await_done{id}"));
         self.line(format!("await_done{id}:"));
+        self.cleanup_end(&mark);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4116,7 +4636,10 @@ impl<'a> Emitter<'a> {
             }
             "channel_send" => {
                 if let (Some(receiver), Some(value_arg)) = (args.first(), args.get(1)) {
+                    let mark = self.cleanup_begin();
                     let channel = self.receiver_ptr(receiver);
+                    let receiver_ty = receiver.ty().clone();
+                    self.cleanup_protect_operand(receiver, &receiver_ty, &channel);
                     let element = match receiver.ty() {
                         Ty::Reference { inner, .. } => match &**inner {
                             Ty::Named { args, .. } => args.first().cloned(),
@@ -4127,11 +4650,18 @@ impl<'a> Emitter<'a> {
                     };
                     let value = self.operand_as(value_arg, element.as_ref());
                     let value_ty = element.clone().unwrap_or_else(|| value_arg.ty().clone());
+                    // The send slot value is protected while send
+                    // blocks: cancellation before it is queued drops
+                    // it here; once send returns, the queue owns the
+                    // copy (or the closed branch below drops it), so
+                    // unregister before that branch.
+                    self.cleanup_protect_operand(value_arg, &value_ty, &value);
                     let slot = self.spill(&value_ty, &value);
                     let sent = self.fresh();
                     self.line(format!(
                         "  {sent} = call i32 @nexa_channel_send(ptr {channel}, ptr {slot})"
                     ));
+                    self.cleanup_end(&mark);
                     if self.needs_drop(&value_ty) {
                         // Closed channel: the value was not queued, so
                         // ownership stays here and it is dropped.
@@ -4169,6 +4699,13 @@ impl<'a> Emitter<'a> {
             }
             "task_await_timeout" => {
                 self.task_await_timeout(args, destination);
+            }
+            "future_spawn" => {
+                if let Some(future_arg) = args.first() {
+                    let header = self.operand(future_arg);
+                    let handle = self.start_future(&header);
+                    self.store_place(destination, &handle);
+                }
             }
             "channel_close" => {
                 if let Some(receiver) = args.first() {
@@ -4214,6 +4751,7 @@ impl<'a> Emitter<'a> {
                         extern_fn.ret.clone(),
                         true,
                         None,
+                        None,
                     )
                 } else if let Some(callee_body) =
                     self.mir.functions.iter().find(|b| b.name == *name)
@@ -4228,6 +4766,7 @@ impl<'a> Emitter<'a> {
                         callee_body.ret_ty.clone(),
                         false,
                         None,
+                        None,
                     )
                 } else {
                     self.unsupported(&format!("call to unresolved function `{name}`"), span);
@@ -4236,6 +4775,15 @@ impl<'a> Emitter<'a> {
             }
             other => {
                 let value = self.operand(other);
+                // A moved closure's environment is only borrowed by
+                // the callee; the caller protects it across the call
+                // so an unwind inside the callee drops it once.
+                let moved_closure =
+                    if matches!(other, Operand::Move(_)) && self.needs_drop(other.ty()) {
+                        Some((other.ty().clone(), value.clone()))
+                    } else {
+                        None
+                    };
                 match other.ty() {
                     Ty::FnPointer {
                         extern_c: false,
@@ -4246,15 +4794,29 @@ impl<'a> Emitter<'a> {
                         self.line(format!("  {code} = extractvalue {{ ptr, ptr }} {value}, 0"));
                         let env = self.fresh();
                         self.line(format!("  {env} = extractvalue {{ ptr, ptr }} {value}, 1"));
-                        (code, params.clone(), (**ret).clone(), false, Some(env))
+                        (
+                            code,
+                            params.clone(),
+                            (**ret).clone(),
+                            false,
+                            Some(env),
+                            moved_closure,
+                        )
                     }
                     Ty::FnPointer {
                         extern_c,
                         params,
                         ret,
-                    } => (value, params.clone(), (**ret).clone(), *extern_c, None),
+                    } => (
+                        value,
+                        params.clone(),
+                        (**ret).clone(),
+                        *extern_c,
+                        None,
+                        moved_closure,
+                    ),
                     Ty::Fn { params, ret, .. } => {
-                        (value, params.clone(), (**ret).clone(), false, None)
+                        (value, params.clone(), (**ret).clone(), false, None, None)
                     }
                     ty => {
                         self.unsupported(&format!("indirect call through {ty}"), span);
@@ -4267,7 +4829,12 @@ impl<'a> Emitter<'a> {
     }
 
     /// Build the LLVM argument list, applying C ABI coercion; also
-    /// returns the sret slot when the return type needs one.
+    /// returns the sret slot when the return type needs one and the
+    /// cleanup mark protecting moved arguments. The caller must
+    /// unregister that mark immediately before the call instruction:
+    /// from then on the callee's parameter locals own the arguments
+    /// (or the C callee does), and keeping the caller's registration
+    /// across the call would drop them twice on unwind.
     fn call_args(
         &mut self,
         args: &[Operand],
@@ -4275,7 +4842,8 @@ impl<'a> Emitter<'a> {
         sig_ret: &Ty,
         c_abi: bool,
         closure_env: Option<&str>,
-    ) -> (Vec<String>, Option<String>) {
+    ) -> (Vec<String>, Option<String>, String) {
+        let mark = self.cleanup_begin();
         let mut arg_text = Vec::new();
         if let Some(env) = closure_env {
             arg_text.push(format!("ptr {env}"));
@@ -4294,6 +4862,9 @@ impl<'a> Emitter<'a> {
         for (index, arg) in args.iter().enumerate() {
             let param_ty = sig_params.get(index).unwrap_or_else(|| arg.ty()).clone();
             let value = self.operand_as(arg, Some(&param_ty));
+            // Moved arguments are protected while later arguments
+            // are evaluated (bounds-checked indexes can panic).
+            self.cleanup_protect_operand(arg, &param_ty, &value);
             if param_ty == Ty::Unit {
                 continue;
             }
@@ -4320,7 +4891,7 @@ impl<'a> Emitter<'a> {
             let llvm_param = self.llvm_ty(&param_ty);
             arg_text.push(format!("{llvm_param} {value}"));
         }
-        (arg_text, sret_slot)
+        (arg_text, sret_slot, mark)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4360,13 +4931,25 @@ impl<'a> Emitter<'a> {
                 _ => {}
             }
         }
-        let Some((callee, sig_params, sig_ret, c_abi, closure_env)) =
+        let closure_mark = self.cleanup_begin();
+        let Some((callee, sig_params, sig_ret, c_abi, closure_env, moved_closure)) =
             self.resolve_callee(func, span)
         else {
+            self.cleanup_end(&closure_mark);
             return;
         };
-        let (arg_text, sret_slot) =
+        // A moved closure is consumed by the call: protected across
+        // it for unwind, dropped after it returns normally.
+        let moved_closure_slot = moved_closure.as_ref().map(|(closure_ty, closure_value)| {
+            let slot = self.spill(closure_ty, closure_value);
+            self.cleanup_protect_at(closure_ty, &slot);
+            (closure_ty.clone(), slot)
+        });
+        let (arg_text, sret_slot, args_mark) =
             self.call_args(args, &sig_params, &sig_ret, c_abi, closure_env.as_deref());
+        // Ownership of moved arguments transfers to the callee at
+        // the call; see call_args.
+        self.cleanup_end(&args_mark);
         if let Some(slot) = sret_slot {
             self.line(format!("  call void {callee}({})", arg_text.join(", ")));
             let llvm = self.llvm_ty(&sig_ret);
@@ -4430,6 +5013,10 @@ impl<'a> Emitter<'a> {
             ));
             self.store_place(destination, &result);
         }
+        self.cleanup_end(&closure_mark);
+        if let Some((closure_ty, slot)) = &moved_closure_slot {
+            self.drop_value_at(slot, closure_ty, true);
+        }
     }
 
     /// Generic `Vector<T>` intrinsic (`__nexa_vec_len` etc.): the
@@ -4486,7 +5073,11 @@ impl<'a> Emitter<'a> {
             GenericVecOp::Set => {
                 if let (Some(index_arg), Some(value_arg)) = (args.get(1), args.get(2)) {
                     let index = self.intrinsic_i64_arg(index_arg);
+                    // Protected across the set: its bounds check can
+                    // panic before the value enters the vector.
+                    let mark = self.cleanup_begin();
                     let value = self.operand_as(value_arg, Some(&element));
+                    self.cleanup_protect_operand(value_arg, &element, &value);
                     let slot = self.spill(&element, &value);
                     let glue = self
                         .glue_name(&element, true)
@@ -4494,6 +5085,7 @@ impl<'a> Emitter<'a> {
                     self.line(format!(
                         "  call void @nexa_vec_set_bytes(ptr {vector}, i64 {elem_size}, i64 {index}, ptr {slot}, ptr {glue})"
                     ));
+                    self.cleanup_end(&mark);
                 }
             }
             GenericVecOp::Swap => {
