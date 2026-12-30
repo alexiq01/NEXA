@@ -28,6 +28,10 @@ fn have_clang() -> bool {
 }
 
 fn compile_and_run(source: &str) -> (String, String, i32) {
+    compile_and_run_env(source, &[])
+}
+
+fn compile_and_run_env(source: &str, env: &[(&str, &str)]) -> (String, String, i32) {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir: PathBuf =
         std::env::temp_dir().join(format!("nexa-runtime-{}-{n}", std::process::id()));
@@ -40,13 +44,30 @@ fn compile_and_run(source: &str) -> (String, String, i32) {
     };
     compile_source(&file, &options)
         .unwrap_or_else(|err| panic!("compile failed: {err}\nsource:\n{source}"));
-    let output = Command::new(&exe).output().expect("run program");
+    let output = Command::new(&exe)
+        .envs(env.iter().copied())
+        .output()
+        .expect("run program");
     let _ = std::fs::remove_dir_all(&dir);
     (
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
         output.status.code().unwrap_or(-1),
     )
+}
+
+/// Run with `NEXA_ALLOC_STATS=1` and assert the live-allocation
+/// count returns to the zero baseline at exit: the leak check for
+/// the cleanup-stack unwind paths. A double free would typically
+/// crash or corrupt the count instead of reaching this assertion.
+fn compile_and_run_no_leaks(source: &str) -> (String, String, i32) {
+    let (stdout, stderr, exit) = compile_and_run_env(source, &[("NEXA_ALLOC_STATS", "1")]);
+    assert_eq!(exit, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stderr.contains("nexa-alloc-stats: live=0 "),
+        "leaked native allocations: {stderr}\nstdout: {stdout}"
+    );
+    (stdout, stderr, exit)
 }
 
 #[test]
@@ -204,4 +225,202 @@ fn huge_bounded_channel_fails_cleanly_not_heap_corruption() {
     );
     assert_eq!(exit, 124, "stderr: {stderr}");
     assert!(stderr.contains("NX0701"), "stderr: {stderr}");
+}
+
+/// Owning locals live across a checkpoint (aggregate, vector of
+/// strings, `Option`, closure environment, channel with a queued
+/// element plus a clone, and a nested task handle) must be dropped
+/// by the cleanup stack when the task is cancelled, and likewise
+/// when a nested call panics. Repeated 25x each so a per-unwind
+/// leak cannot hide in the baseline; handles are dropped without
+/// awaiting (awaiting a cancelled/panicked task exits the process).
+#[test]
+fn native_cancel_and_panic_drop_owning_locals_repeatedly() {
+    if !have_clang() {
+        return;
+    }
+    let (stdout, _, _) = compile_and_run_no_leaks(
+        "module main;\n\
+         struct Bag { name: String, items: Vector<String> }\n\
+         task fn inner() -> String { sleep_ms(30); return \"in\" + \"ner\"; }\n\
+         fn deep(seed: String) -> i64 {\n\
+             let bag = Bag { name: seed + \"-deep\", items: [\"a\" + seed, \"b\" + seed] };\n\
+             let captured = seed + \"-cap\";\n\
+             let f = || captured + \"!\";\n\
+             print(bag.items[0]);\n\
+             panic(f());\n\
+             return 1;\n\
+         }\n\
+         task fn sleeper(seed: String) -> i64 {\n\
+             let bag = Bag { name: seed + \"-bag\", items: [\"a\" + seed, \"b\" + seed] };\n\
+             let opt: Option<String> = Some(bag.name + \"-opt\");\n\
+             let captured = seed + \"-cap\";\n\
+             let f = || captured + \"!\";\n\
+             let ch: Channel<String> = channel();\n\
+             let clone = ch.clone();\n\
+             ch.send(seed + \"-queued\");\n\
+             let handle = spawn inner();\n\
+             sleep_ms(1000);\n\
+             print(f());\n\
+             return 1;\n\
+         }\n\
+         task fn panicker(seed: String) -> i64 {\n\
+             let bag = Bag { name: seed + \"-bag\", items: [\"a\" + seed] };\n\
+             print(bag.name);\n\
+             return deep(seed);\n\
+         }\n\
+         fn main() -> i32 {\n\
+             var i: i64 = 0;\n\
+             while i < 25 {\n\
+                 let h = spawn sleeper(\"seed\" + \"x\");\n\
+                 sleep_ms(2);\n\
+                 h.cancel();\n\
+                 while !h.is_done() { sleep_ms(1); }\n\
+                 i += 1;\n\
+             }\n\
+             var j: i64 = 0;\n\
+             while j < 25 {\n\
+                 let h = spawn panicker(\"seed\" + \"y\");\n\
+                 while !h.is_done() { sleep_ms(1); }\n\
+                 j += 1;\n\
+             }\n\
+             sleep_ms(200);\n\
+             print(\"done\");\n\
+             return 0;\n\
+         }",
+    );
+    assert!(stdout.ends_with("done\n"), "{stdout}");
+}
+
+/// Cancellation while blocked in a bounded channel send: the value
+/// in the send slot was moved out of its local and not yet queued,
+/// so only the cleanup-stack registration can drop it.
+#[test]
+fn native_cancel_blocked_channel_send_drops_value() {
+    if !have_clang() {
+        return;
+    }
+    let (stdout, _, _) = compile_and_run_no_leaks(
+        "module main;\n\
+         task fn sender(ch: Channel<String>, value: String) -> bool {\n\
+             return ch.send(value);\n\
+         }\n\
+         fn main() -> i32 {\n\
+             var i: i64 = 0;\n\
+             while i < 25 {\n\
+                 let ch: Channel<String> = channel_bounded(1);\n\
+                 ch.send(\"first\" + \"x\");\n\
+                 let h = spawn sender(ch.clone(), \"second\" + \"y\");\n\
+                 sleep_ms(10);\n\
+                 h.cancel();\n\
+                 while !h.is_done() { sleep_ms(1); }\n\
+                 print(ch.recv());\n\
+                 i += 1;\n\
+             }\n\
+             print(\"done\");\n\
+             return 0;\n\
+         }",
+    );
+    assert!(stdout.ends_with("done\n"), "{stdout}");
+    assert_eq!(stdout.matches("firstx\n").count(), 25, "{stdout}");
+}
+
+/// A panic while evaluating a later spawn argument / aggregate
+/// field / call argument must drop the owning values already moved
+/// into the argument block / aggregate / call, not leak them.
+#[test]
+fn native_panic_during_argument_evaluation_drops_moved_values() {
+    if !have_clang() {
+        return;
+    }
+    let (stdout, _, _) = compile_and_run_no_leaks(
+        "module main;\n\
+         struct Pair { a: String, b: char }\n\
+         task fn pair_task(a: String, b: char) -> i64 { return 1; }\n\
+         fn take(a: String, b: char) -> i64 { return 1; }\n\
+         task fn bad_spawn() -> i64 {\n\
+             let s = \"x\" + \"y\";\n\
+             let t = \"abc\";\n\
+             let h = spawn pair_task(s, t[100]);\n\
+             return 1;\n\
+         }\n\
+         task fn bad_aggregate() -> i64 {\n\
+             let s = \"x\" + \"y\";\n\
+             let t = \"abc\";\n\
+             let p = Pair { a: s, b: t[100] };\n\
+             print(p.a);\n\
+             return 1;\n\
+         }\n\
+         task fn bad_call() -> i64 {\n\
+             let s = \"x\" + \"y\";\n\
+             let t = \"abc\";\n\
+             return take(s, t[100]);\n\
+         }\n\
+         fn main() -> i32 {\n\
+             var i: i64 = 0;\n\
+             while i < 25 {\n\
+                 let a = spawn bad_spawn();\n\
+                 while !a.is_done() { sleep_ms(1); }\n\
+                 let b = spawn bad_aggregate();\n\
+                 while !b.is_done() { sleep_ms(1); }\n\
+                 let c = spawn bad_call();\n\
+                 while !c.is_done() { sleep_ms(1); }\n\
+                 i += 1;\n\
+             }\n\
+             print(\"done\");\n\
+             return 0;\n\
+         }",
+    );
+    assert_eq!(stdout, "done\n");
+}
+
+/// Normal paths must not double-drop now that frames register and
+/// unregister: returns of owning aggregates, moves into vectors /
+/// channels / closures, break/continue with owning locals in the
+/// loop, reassignment, and awaited owning results, repeated so a
+/// double free or leak shows up in the allocation baseline.
+#[test]
+fn native_cleanup_stack_normal_paths_no_double_drop() {
+    if !have_clang() {
+        return;
+    }
+    let (stdout, _, _) = compile_and_run_no_leaks(
+        "module main;\n\
+         struct Bag { name: String, items: Vector<String> }\n\
+         fn make(seed: String) -> Bag {\n\
+             return Bag { name: seed + \"-bag\", items: [\"a\" + seed, \"b\" + seed] };\n\
+         }\n\
+         task fn produce(seed: String) -> String { return seed + \"-result\"; }\n\
+         fn main() -> i32 {\n\
+             var total: i64 = 0;\n\
+             var i: i64 = 0;\n\
+             while i < 50 {\n\
+                 var bag = make(\"seed\" + \"x\");\n\
+                 bag = make(\"seed\" + \"y\");\n\
+                 var bags: Vector<Bag> = [bag];\n\
+                 let captured = \"cap\" + \"tured\";\n\
+                 let f = || captured + \"!\";\n\
+                 print(f());\n\
+                 let ch: Channel<String> = channel();\n\
+                 ch.send(\"queued\" + \"z\");\n\
+                 print(ch.recv());\n\
+                 let h = spawn produce(\"task\" + \"w\");\n\
+                 print(await h);\n\
+                 var j: i64 = 0;\n\
+                 while j < 10 {\n\
+                     let tmp = \"tmp\" + \"v\";\n\
+                     j += 1;\n\
+                     if j == 3 { continue; }\n\
+                     if j == 5 { print(tmp); break; }\n\
+                 }\n\
+                 print(bags[0].name);\n\
+                 total += 1;\n\
+                 i += 1;\n\
+             }\n\
+             print(total);\n\
+             print(\"done\");\n\
+             return 0;\n\
+         }",
+    );
+    assert!(stdout.ends_with("done\n"), "{stdout}");
 }
