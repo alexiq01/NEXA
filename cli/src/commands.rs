@@ -38,6 +38,9 @@ Commands:
     check [file|dir]             Type/ownership check only
     build [--target vm|native]   Build .nxbc (vm, default) or an executable
           [-o out] [file|dir]
+    build apk [-o out.apk]       Package as a signed debug APK (Kotlin
+          [--assets dir]         WebView shell + bundled .nx/.nxbc;
+          [file|dir]             needs Android SDK + JDK + Kotlin)
     run [--target vm|native]     Build and run; args after -- go to the program
         [file|dir] [-- args...]
     compile [--emit bytecode|ir] Emit bytecode (default) or LLVM IR text
@@ -48,12 +51,16 @@ Commands:
     debug [file|dir] [-- args]   Debug on the VM (stdin REPL: break/run/step)
     doc [-o out.md|--out-dir dir] [file|dir]
                                  Markdown docs from /// comments + pub items
-    add <pkg>[@constraint]       Add a registry package (local index)
-          [--index path|file://]
-    publish [--index path] [--force] [--dry-run] [dir]
-                                 Publish a library package into a local index
-    search [query] [--index path]
-                                 List/search packages in the local index
+    add <pkg>[@constraint]       Add a registry package (local index,
+          [--index path|file://]  or hosted with --registry <url>)
+          [--registry <url>]
+    install <pkg>[@constraint]   Install from a hosted registry into
+          [--registry <url>]      vendor/ and pin it in nexa.toml
+    publish [--index path] [--registry <url>] [--force] [--dry-run] [dir]
+                                 Publish a library package (local index
+                                 or hosted registry)
+    search [query] [--index path] [--registry <url>]
+                                 List/search registry packages
     update [dir]                 Re-resolve dependencies, rewrite nexa.lock
     tree [dir]                   Print the dependency tree
     target                       List targets and their capabilities
@@ -63,8 +70,9 @@ Commands:
 A file argument is a .nx file; a directory argument is a project
 (nexa.toml + src/main.nx, or src/lib.nx for a library). With no
 argument, the current directory must be a project. Path, git and
-registry (local index) dependencies in nexa.toml are resolved by
-NPMX and pinned in nexa.lock (see docs/npmx.md; debugger:
+registry dependencies in nexa.toml (local index or hosted
+registry) are resolved by NPMX and pinned in nexa.lock
+(see docs/npmx.md and docs/registry-deploy.md; debugger:
 docs/debugger.md). Run `nexac <command> --help`.
 The interactive command is `nexa` (REPL).
 
@@ -105,11 +113,33 @@ HIR, MIR and ownership checks without producing output.
         "build" => {
             "\
 Usage: nexac build [--target vm|native] [-O0|-O1|-O2|-O3] [-o out] [file|dir]
+       nexac build apk [-o out.apk] [--name label] [--package iq.nexa.app]
+                       [--assets dir] [--sdk path] [--version-code N]
+                       [file|dir]
+       (also: nexac build --target apk ...)
 
 Default target is vm, producing a .nxbc bytecode file. The native
 target produces an executable via LLVM IR + clang, optimized at
 -O2 by default (use -O0 for faster builds/debugging). Default output:
 target/<name>[.nxbc] in a project, beside the source file otherwise.
+
+The apk target packages the program as a debug-signed Android APK:
+a generated Kotlin WebView shell (offline, no INTERNET permission)
+serving a web UI from assets, with the .nx sources and compiled
+.nxbc bytecode bundled under assets/app/. --assets <dir> bundles
+that directory as the web UI (it must contain index.html; e.g. a
+Studio export); without it a generated page shows the bundled
+source. Honest limit: the shell does not execute the NEXA VM
+on-device yet. Building needs the Android SDK build-tools
+(aapt2/d8/zipalign/apksigner) + a platform android.jar, a JDK and
+a Kotlin compiler; discovery uses --sdk, ANDROID_HOME,
+~/workspace/tools/android-sdk, JAVA_HOME, ~/workspace/tools/jdk17
+and NEXA_KOTLIN_LIB / ~/workspace/tools/gradle-*/lib, and the error
+lists exactly what is missing. Signing uses the standard Android
+debug key (~/.android/debug.keystore, created when absent) — fine
+for device testing, not a Play Store release. Default output:
+target/<name>.apk in a project, beside the source file otherwise.
+Default package id: iq.nexa.<name>.
 "
         }
         "run" => {
@@ -197,8 +227,12 @@ writes one page per module plus an index.md linking them.
         "add" => {
             "\
 Usage: nexac add <pkg>[@constraint] [--index <path|file://...>]
+       nexac add <pkg>[@constraint] --registry <url> [--force]
 
-Resolve <pkg> through the local registry index, clone it with the
+With --registry (or [registry] url in nexa.toml and no local
+index), add behaves like `nexac install`: download from the
+hosted registry, vendor into vendor/, pin and lock. Otherwise
+resolve <pkg> through the local registry index, clone it with the
 system git into the NPMX cache, verify its checksum against the
 index, pin it in nexa.toml as a git dependency (exact commit +
 checksum) and rewrite nexa.lock. The constraint is a version
@@ -210,17 +244,23 @@ index metadata) cannot be satisfied, a lower version that works
 is chosen instead, and unsatisfiable sets report every
 conflicting requirement. The index comes from --index, else the
 NEXA_INDEX environment variable, else [registry] index in
-nexa.toml, else ./nexa-index.toml. There is no hosted registry:
-the index is a local TOML file listing each package version's git
-repository and checksum (see docs/npmx.md). Run in a project
-directory. On any failure nexa.toml is left unchanged.
+nexa.toml, else ./nexa-index.toml. The local index is a TOML file
+listing each package version's git repository and checksum
+(see docs/npmx.md; hosted registries: docs/registry-deploy.md).
+Run in a project directory. On any failure nexa.toml is left
+unchanged.
 "
         }
         "publish" => {
             "\
-Usage: nexac publish [--index <path|file://...>] [--force] [--dry-run] [dir]
+Usage: nexac publish [--index <path|file://...>] [--registry <url>]
+                     [--force] [--dry-run] [dir]
 
-Publish the library package in dir (default: current directory)
+Publish the library package in dir (default: current directory).
+With --registry <url> (or [registry] url in the package's
+nexa.toml and no [registry] index), upload a checksum-verified
+bundle to the hosted registry; the bearer token comes from
+NEXA_REGISTRY_TOKEN, never the command line. Otherwise publish
 into a local registry index: copy nexa.toml + src/**/*.nx (+
 README.md) to packages/<name>-<version>/ beside the index file as
 a small git repository, and append the [[package]] entry with the
@@ -228,21 +268,45 @@ source checksum and registry-dependency metadata for the solver.
 The index comes from --index, else NEXA_INDEX, else [registry]
 index in the package's nexa.toml, else ./nexa-index.toml (created
 when missing). Publishing the same name+version twice is refused
-unless --force replaces the entry. Path dependencies cannot be
-published; convert them to registry dependencies first.
---dry-run prints the entry without writing anything. There is no
-hosted registry: sharing the index directory is up to you.
+unless --force replaces the entry, on either registry. Path
+dependencies cannot be published; convert them to registry
+dependencies first. --dry-run prints what would happen without
+writing or uploading anything.
 "
         }
         "search" => {
             "\
 Usage: nexac search [query] [--index <path|file://...>]
+       nexac search [query] --registry <url>
 
-List packages in the local registry index, newest version first,
-optionally filtered to names containing query (case-insensitive).
-The index comes from --index, else NEXA_INDEX, else [registry]
-index in ./nexa.toml, else ./nexa-index.toml. Exit 1 when no
-index is configured or nothing matches.
+List registry packages, newest version first, optionally
+filtered to names containing query (case-insensitive). With
+--registry (or [registry] url / NEXA_REGISTRY when no local
+index is configured) the hosted registry is searched over
+HTTP(S); otherwise the local index comes from --index, else
+NEXA_INDEX, else [registry] index in ./nexa.toml, else
+./nexa-index.toml. Exit 1 when nothing is configured or
+nothing matches.
+"
+        }
+        "install" => {
+            "\
+Usage: nexac install <pkg>[@constraint] [--registry <url>] [--force]
+
+Install <pkg> from a hosted NPMX registry into this project:
+the version solver picks a compatible set (the package plus
+its transitive registry dependencies), each bundle is
+downloaded and checksum-verified, vendored into vendor/<name>/
+(transitive registry dependencies are rewritten to sibling
+vendor/ paths, so later builds work offline), pinned in
+nexa.toml as a path dependency with the version constraint,
+and nexa.lock is rewritten. A bare full version (1.2.0) means
+exactly that version; no constraint installs the highest
+compatible version. The registry URL comes from --registry,
+else NEXA_REGISTRY, else [registry] url in nexa.toml (recorded
+there on install when missing). An existing vendor/<name> with
+different contents is refused unless --force replaces it.
+See docs/registry-deploy.md.
 "
         }
         "update" => {
@@ -308,7 +372,7 @@ Print the nexac version (also --version / -V).
 
 const COMMANDS: &[&str] = &[
     "init", "new", "check", "build", "run", "compile", "test", "fmt", "bench", "doc", "add",
-    "publish", "search", "update", "tree", "target", "lsp", "debug", "version", "help",
+    "install", "publish", "search", "update", "tree", "target", "lsp", "debug", "version", "help",
 ];
 
 /// Closest candidate within edit distance 2 (or a prefix of one),
@@ -367,7 +431,8 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "init" | "new" | "check" | "build" | "run" | "compile" | "test" | "fmt" | "bench"
-        | "doc" | "add" | "publish" | "search" | "update" | "tree" | "target" | "lsp" | "debug" => {
+        | "doc" | "add" | "install" | "publish" | "search" | "update" | "tree" | "target"
+        | "lsp" | "debug" => {
             if wants_help(rest) {
                 if let Some(help) = command_help(command) {
                     print!("{help}");
@@ -386,6 +451,7 @@ pub fn run(args: &[String]) -> i32 {
                 "bench" => cmd_bench(rest),
                 "doc" => cmd_doc(rest),
                 "add" => cmd_add(rest),
+                "install" => cmd_install(rest),
                 "publish" => cmd_publish(rest),
                 "search" => cmd_search(rest),
                 "update" => cmd_update(rest),
@@ -422,6 +488,7 @@ fn wants_help(args: &[String]) -> bool {
 enum Target {
     Vm,
     Native,
+    Apk,
 }
 
 #[derive(Default)]
@@ -434,11 +501,17 @@ struct Opts {
     check: bool,
     path: Option<PathBuf>,
     index: Option<String>,
+    registry: Option<String>,
     template: Option<String>,
     filter: Option<String>,
     out_dir: Option<PathBuf>,
     force: bool,
     dry_run: bool,
+    name: Option<String>,
+    package: Option<String>,
+    sdk: Option<PathBuf>,
+    assets: Option<PathBuf>,
+    version_code: Option<u32>,
     opt_level: Option<u8>,
     program_args: Vec<String>,
 }
@@ -487,8 +560,11 @@ fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
                 opts.target = Some(match value.as_str() {
                     "vm" => Target::Vm,
                     "native" => Target::Native,
+                    "apk" => Target::Apk,
                     other => {
-                        return Err(format!("unknown target `{other}` (expected vm or native)"))
+                        return Err(format!(
+                            "unknown target `{other}` (expected vm, native or apk)"
+                        ))
                     }
                 });
             }
@@ -526,6 +602,9 @@ fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             "--index" if allowed.contains(&"index") => {
                 opts.index = Some(take_value("--index")?);
             }
+            "--registry" if allowed.contains(&"registry") => {
+                opts.registry = Some(take_value("--registry")?);
+            }
             "--template" if allowed.contains(&"template") => {
                 opts.template = Some(take_value("--template")?);
             }
@@ -552,6 +631,28 @@ fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
             {
                 opts.opt_level = Some(parse_opt_level(&flag[2..])?);
             }
+            "--name" if allowed.contains(&"name") => {
+                opts.name = Some(take_value("--name")?);
+            }
+            "--package" if allowed.contains(&"package") => {
+                opts.package = Some(take_value("--package")?);
+            }
+            "--sdk" if allowed.contains(&"sdk") => {
+                opts.sdk = Some(PathBuf::from(take_value("--sdk")?));
+            }
+            "--assets" if allowed.contains(&"assets") => {
+                opts.assets = Some(PathBuf::from(take_value("--assets")?));
+            }
+            "--version-code" if allowed.contains(&"version-code") => {
+                let value = take_value("--version-code")?;
+                let code: u32 = value.parse().map_err(|_| {
+                    format!("--version-code expects a positive integer, found `{value}`")
+                })?;
+                if code == 0 {
+                    return Err("--version-code must be at least 1".to_owned());
+                }
+                opts.version_code = Some(code);
+            }
             "--dry-run" if allowed.contains(&"dry-run") => {
                 if inline_value.is_some() {
                     return Err("--dry-run takes no value".to_owned());
@@ -569,11 +670,17 @@ fn parse_opts(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
                         "check" => "--check",
                         "path" => "--path",
                         "index" => "--index",
+                        "registry" => "--registry",
                         "template" => "--template",
                         "filter" => "--filter",
                         "out-dir" => "--out-dir",
                         "force" => "--force",
                         "dry-run" => "--dry-run",
+                        "name" => "--name",
+                        "package" => "--package",
+                        "sdk" => "--sdk",
+                        "assets" => "--assets",
+                        "version-code" => "--version-code",
                         "opt-level" => "--opt-level",
                         _ => "--help",
                     })
@@ -921,11 +1028,31 @@ fn build_to(
                 }
             }
         }
+        // APK packaging has its own pipeline (cmd_build_apk); build_to
+        // is never called with it.
+        Target::Apk => Err(1),
     }
 }
 
 fn cmd_build(args: &[String]) -> i32 {
-    let opts = match parse_opts(args, &["target", "output", "opt-level"]) {
+    // `nexac build apk ...` is the APK target; `--target apk` also works.
+    let (apk_subcommand, args) = match args.first() {
+        Some(first) if first == "apk" => (true, &args[1..]),
+        _ => (false, args),
+    };
+    let opts = match parse_opts(
+        args,
+        &[
+            "target",
+            "output",
+            "opt-level",
+            "name",
+            "package",
+            "sdk",
+            "assets",
+            "version-code",
+        ],
+    ) {
         Ok(opts) => opts,
         Err(message) => return usage_error("build", &message),
     };
@@ -940,7 +1067,26 @@ fn cmd_build(args: &[String]) -> i32 {
         Ok(prepared) => prepared,
         Err(code) => return code,
     };
-    let target = opts.target.unwrap_or(Target::Vm);
+    let target = if apk_subcommand {
+        Target::Apk
+    } else {
+        opts.target.unwrap_or(Target::Vm)
+    };
+    if target == Target::Apk {
+        return cmd_build_apk(&opts, &resolved, &prepared);
+    }
+    if opts.name.is_some()
+        || opts.package.is_some()
+        || opts.sdk.is_some()
+        || opts.assets.is_some()
+        || opts.version_code.is_some()
+    {
+        return usage_error(
+            "build",
+            "--name/--package/--sdk/--assets/--version-code only apply to \
+             `nexac build apk`",
+        );
+    }
     let output = opts
         .output
         .clone()
@@ -962,6 +1108,76 @@ fn cmd_build(args: &[String]) -> i32 {
     }
 }
 
+/// `nexac build apk`: compile the program to bytecode (proving the
+/// bundled core checks), then package shell + sources + bytecode
+/// into a debug-signed APK via `crate::apk`.
+fn cmd_build_apk(opts: &Opts, resolved: &Resolved, prepared: &Prepared) -> i32 {
+    let loaded = load(resolved, prepared);
+    let bytecode = match nexa_driver::compile_to_bytecode(&loaded) {
+        Ok(module) => module.encode(),
+        Err(diagnostics) => {
+            print_diagnostics(&loaded, &diagnostics);
+            return 1;
+        }
+    };
+    // Bundle every project source (relative to src/) plus nexa.toml,
+    // so the APK carries the whole core, not just the entry file.
+    let mut extra_files: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(dir) = &resolved.project_dir {
+        let src = dir.join("src");
+        for path in collect_nx_files(&src) {
+            if path != resolved.entry {
+                if let Ok(relative) = path.strip_prefix(&src) {
+                    extra_files.push((relative.display().to_string(), path));
+                }
+            }
+        }
+        let manifest = dir.join("nexa.toml");
+        if manifest.is_file() {
+            extra_files.push(("nexa.toml".to_owned(), manifest));
+        }
+    }
+    let output = opts
+        .output
+        .clone()
+        .unwrap_or_else(|| match &resolved.project_dir {
+            Some(dir) => dir.join("target").join(format!("{}.apk", resolved.name)),
+            None => resolved.entry.parent().map_or_else(
+                || PathBuf::from(format!("{}.apk", resolved.name)),
+                |parent| parent.join(format!("{}.apk", resolved.name)),
+            ),
+        });
+    let options = crate::apk::ApkOptions {
+        label: opts.name.clone().unwrap_or_else(|| resolved.name.clone()),
+        package: opts
+            .package
+            .clone()
+            .unwrap_or_else(|| crate::apk::default_package_id(&resolved.name)),
+        version_name: resolved
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.version.clone())
+            .unwrap_or_else(|| "0.1.0".to_owned()),
+        version_code: opts.version_code.unwrap_or(1),
+        entry: resolved.entry.clone(),
+        extra_files,
+        bytecode,
+        assets_dir: opts.assets.clone(),
+        sdk: opts.sdk.clone(),
+        output,
+    };
+    match crate::apk::build_apk(&options) {
+        Ok(summary) => {
+            eprintln!("{summary}");
+            0
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            1
+        }
+    }
+}
+
 fn cmd_run(args: &[String]) -> i32 {
     let opts = match parse_opts(args, &["target", "opt-level"]) {
         Ok(opts) => opts,
@@ -978,7 +1194,15 @@ fn cmd_run(args: &[String]) -> i32 {
         Ok(prepared) => prepared,
         Err(code) => return code,
     };
+    if opts.target == Some(Target::Apk) {
+        return usage_error(
+            "run",
+            "the apk target cannot be run here; use `nexac build apk` and \
+             install the APK on a device",
+        );
+    }
     match opts.target.unwrap_or(Target::Vm) {
+        Target::Apk => unreachable!("rejected above"),
         Target::Vm => {
             let loaded = load(&resolved, &prepared);
             let config = VmConfig {
@@ -1499,16 +1723,77 @@ fn cmd_test(args: &[String]) -> i32 {
 }
 
 // ---------------------------------------------------------------------
-// publish / search (NPMX local registry)
+// publish / search / install (NPMX local index + hosted registry)
 // ---------------------------------------------------------------------
 
+/// The hosted registry URL for publish/search/add, when the
+/// command should talk to a hosted registry instead of the local
+/// index: `--registry` wins; else `[registry] url` in the manifest
+/// when no `[registry] index` is configured. (`install` and
+/// `search` additionally accept `NEXA_REGISTRY` on its own.)
+fn hosted_url_for(opts: &Opts, manifest: Option<&nexa_npmx::Manifest>) -> Option<String> {
+    if opts.index.is_some() {
+        return None;
+    }
+    if opts.registry.is_some() {
+        return nexa_npmx::registry_url(
+            opts.registry.as_deref(),
+            manifest.and_then(|m| m.registry_url.as_deref()),
+        );
+    }
+    let manifest = manifest?;
+    if manifest.registry_url.is_some() && manifest.registry_index.is_none() {
+        return nexa_npmx::registry_url(None, manifest.registry_url.as_deref());
+    }
+    None
+}
+
+/// `nexac publish --registry <url>`: upload to the hosted registry.
+fn publish_hosted_cli(dir: &Path, url: &str, opts: &Opts) -> i32 {
+    let token = nexa_npmx::registry_token();
+    match nexa_npmx::publish_hosted(dir, url, token.as_deref(), opts.force, opts.dry_run) {
+        Ok(published) => {
+            for warning in &published.warnings {
+                eprintln!("{warning}");
+            }
+            if published.dry_run {
+                println!(
+                    "dry run: would publish {} {} to {}",
+                    published.name, published.version, published.registry_url
+                );
+            } else {
+                println!(
+                    "{} {} {} to {}",
+                    if published.replaced {
+                        "republished"
+                    } else {
+                        "published"
+                    },
+                    published.name,
+                    published.version,
+                    published.registry_url
+                );
+            }
+            println!("checksum: {}", published.checksum);
+            0
+        }
+        Err(error) => package_error(&error),
+    }
+}
+
 fn cmd_publish(args: &[String]) -> i32 {
-    let opts = match parse_opts(args, &["index", "force", "dry-run"]) {
+    let opts = match parse_opts(args, &["index", "registry", "force", "dry-run"]) {
         Ok(opts) => opts,
         Err(message) => return usage_error("publish", &message),
     };
     if opts.positional.len() > 1 {
         return usage_error("publish", "expected at most one package directory");
+    }
+    if opts.index.is_some() && opts.registry.is_some() {
+        return usage_error(
+            "publish",
+            "--index (local registry) and --registry (hosted registry) are mutually exclusive",
+        );
     }
     let dir = match opts.positional.first() {
         Some(arg) => {
@@ -1524,6 +1809,10 @@ fn cmd_publish(args: &[String]) -> i32 {
     if !dir.is_dir() {
         eprintln!("error: {} does not exist", dir.display());
         return 1;
+    }
+    let manifest = nexa_npmx::load_root_manifest(&dir).ok();
+    if let Some(url) = hosted_url_for(&opts, manifest.as_ref()) {
+        return publish_hosted_cli(&dir, &url, &opts);
     }
     let options = nexa_npmx::PublishOptions {
         index: opts.index.clone(),
@@ -1571,30 +1860,99 @@ fn cmd_publish(args: &[String]) -> i32 {
     }
 }
 
+/// `nexac search --registry <url>`: same listing shape as the
+/// local index search.
+fn search_hosted(url: &str, query: Option<&str>) -> i32 {
+    let entries = match nexa_npmx::search_hosted(url, query.unwrap_or("")) {
+        Ok(entries) => entries,
+        Err(error) => return package_error(&error),
+    };
+    if entries.is_empty() {
+        match query {
+            Some(query) => eprintln!("no packages matching \"{query}\" in {url}"),
+            None => eprintln!("no packages listed in {url}"),
+        }
+        return 1;
+    }
+    let mut by_name: std::collections::BTreeMap<&str, Vec<&nexa_npmx::HostedEntry>> =
+        std::collections::BTreeMap::new();
+    for entry in &entries {
+        by_name.entry(&entry.name).or_default().push(entry);
+    }
+    for (name, mut versions) in by_name {
+        versions.sort_by_key(|entry| std::cmp::Reverse(entry.version));
+        println!("{name}");
+        for (position, entry) in versions.iter().enumerate() {
+            let latest = if position == 0 { " (latest)" } else { "" };
+            let deps = if entry.dependencies.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " — depends on {}",
+                    entry
+                        .dependencies
+                        .iter()
+                        .map(|dep| format!("{} {}", dep.name, dep.constraint.raw))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            println!("  {}{latest}{deps}", entry.version);
+            println!("    checksum: {}", entry.checksum);
+        }
+    }
+    0
+}
+
 fn cmd_search(args: &[String]) -> i32 {
-    let opts = match parse_opts(args, &["index"]) {
+    let opts = match parse_opts(args, &["index", "registry"]) {
         Ok(opts) => opts,
         Err(message) => return usage_error("search", &message),
     };
     if opts.positional.len() > 1 {
         return usage_error("search", "expected at most one query");
     }
+    if opts.index.is_some() && opts.registry.is_some() {
+        return usage_error(
+            "search",
+            "--index (local registry) and --registry (hosted registry) are mutually exclusive",
+        );
+    }
     let dir = cwd();
-    let manifest_index = nexa_npmx::load_root_manifest(&dir)
-        .ok()
-        .and_then(|manifest| manifest.registry_index);
+    let manifest = nexa_npmx::load_root_manifest(&dir).ok();
+    let manifest_index = manifest
+        .as_ref()
+        .and_then(|manifest| manifest.registry_index.clone());
     let options = nexa_npmx::ResolveOptions {
-        cache_dir: None,
         index: opts.index.clone(),
+        ..nexa_npmx::ResolveOptions::default()
     };
-    let Some(location) =
-        nexa_npmx::registry::index_location(&dir, manifest_index.as_deref(), &options)
-    else {
+    let location = nexa_npmx::registry::index_location(&dir, manifest_index.as_deref(), &options);
+    // Hosted when --registry/[registry] url says so, or when no
+    // local index is configured but NEXA_REGISTRY is.
+    let hosted = hosted_url_for(&opts, manifest.as_ref()).or_else(|| {
+        if location.is_none() && opts.index.is_none() {
+            nexa_npmx::registry_url(
+                None,
+                manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest.registry_url.as_deref()),
+            )
+        } else {
+            None
+        }
+    });
+    if let Some(url) = hosted {
+        return search_hosted(&url, opts.positional.first().map(String::as_str));
+    }
+    let Some(location) = location else {
         eprintln!(
-            "error[NX0905]: no registry index is configured; NPMX has no hosted \
-             registry — pass --index <path|file://...>, set NEXA_INDEX, add \
-             [registry] index = \"nexa-index.toml\" to nexa.toml, or place a \
-             nexa-index.toml in the current directory (see docs/npmx.md)"
+            "error[NX0905]: no registry is configured — pass --registry <url> for a \
+             hosted registry (or set NEXA_REGISTRY, or add [registry] url to \
+             nexa.toml), or --index <path|file://...> for a local index (or set \
+             NEXA_INDEX, add [registry] index = \"nexa-index.toml\", or place a \
+             nexa-index.toml in the current directory; see docs/npmx.md and \
+             docs/registry-deploy.md)"
         );
         return 1;
     };
@@ -1788,10 +2146,11 @@ fn add_select_entry(
 ) -> Result<(nexa_npmx::Index, nexa_npmx::IndexEntry), i32> {
     let Some(location) = nexa_npmx::registry::index_location(dir, manifest_index, options) else {
         eprintln!(
-            "error[NX0905]: no registry index is configured; NPMX has no hosted \
-             registry — pass --index <path|file://...>, set NEXA_INDEX, add \
-             [registry] index = \"nexa-index.toml\" to nexa.toml, or place a \
-             nexa-index.toml in the project root (see docs/npmx.md)"
+            "error[NX0905]: no registry is configured — pass --registry <url> \
+             for a hosted registry (or set [registry] url in nexa.toml), or \
+             --index <path|file://...> for a local index (or set NEXA_INDEX, \
+             add [registry] index = \"nexa-index.toml\", or place a \
+             nexa-index.toml in the project root; see docs/npmx.md)"
         );
         return Err(1);
     };
@@ -1916,8 +2275,96 @@ fn default_written_constraint(version: nexa_npmx::Version) -> String {
     }
 }
 
+/// Shared by `nexac install` and `nexac add --registry <url>`.
+fn run_install(dir: &Path, spec: &AddSpec, url: &str, force: bool) -> i32 {
+    match nexa_npmx::install_hosted(
+        dir,
+        &spec.name,
+        spec.constraint.as_ref(),
+        spec.written_constraint.as_deref(),
+        url,
+        force,
+    ) {
+        Ok(installed) => {
+            for warning in &installed.warnings {
+                eprintln!("{warning}");
+            }
+            for (position, package) in installed.packages.iter().enumerate() {
+                println!(
+                    "{} {} {} from {}",
+                    if position == 0 {
+                        "installed"
+                    } else {
+                        "installed (dependency)"
+                    },
+                    package.name,
+                    package.version,
+                    installed.registry_url
+                );
+                println!("  vendor: {}", package.dir.display());
+                println!("  checksum: {}", package.checksum);
+                if package.rewritten {
+                    println!(
+                        "  note: its registry dependencies were rewritten to \
+                         sibling vendor/ paths, so the lockfile checksum \
+                         differs from the published one above"
+                    );
+                }
+            }
+            if installed.registry_url_recorded {
+                println!(
+                    "recorded [registry] url = \"{}\" in nexa.toml",
+                    installed.registry_url
+                );
+            }
+            println!("wrote {}", dir.join("nexa.lock").display());
+            0
+        }
+        Err(error) => package_error(&error),
+    }
+}
+
+/// `nexac install <pkg>[@constraint] [--registry <url>] [--force]`:
+/// install from a hosted registry into `vendor/` (see
+/// `nexa_npmx::install_hosted`).
+fn cmd_install(args: &[String]) -> i32 {
+    let opts = match parse_opts(args, &["registry", "force"]) {
+        Ok(opts) => opts,
+        Err(message) => return usage_error("install", &message),
+    };
+    if opts.positional.len() != 1 {
+        return usage_error(
+            "install",
+            "expected exactly one package, e.g. `nexac install mathlib@^1.2`",
+        );
+    }
+    let spec = match parse_add_spec(&opts.positional[0]) {
+        Ok(parsed) => parsed,
+        Err(message) => return usage_error("install", &message),
+    };
+    let dir = cwd();
+    let manifest = match nexa_npmx::load_root_manifest(&dir) {
+        Ok(manifest) => manifest,
+        Err(error) => return package_error(&error),
+    };
+    let Some(url) =
+        nexa_npmx::registry_url(opts.registry.as_deref(), manifest.registry_url.as_deref())
+    else {
+        eprintln!(
+            "error[NX0905]: no hosted registry is configured — pass \
+             --registry <url>, set NEXA_REGISTRY, or add [registry] \
+             url = \"https://registry.example.com\" to nexa.toml \
+             (for a local index, use `nexac add --index <path>`; \
+             see docs/registry-deploy.md)"
+        );
+        return 1;
+    };
+    run_install(&dir, &spec, &url, opts.force)
+}
+
+#[allow(clippy::too_many_lines)] // local-index add: select, clone, pin, lock
 fn cmd_add(args: &[String]) -> i32 {
-    let opts = match parse_opts(args, &["index"]) {
+    let opts = match parse_opts(args, &["index", "registry", "force"]) {
         Ok(opts) => opts,
         Err(message) => return usage_error("add", &message),
     };
@@ -1927,30 +2374,48 @@ fn cmd_add(args: &[String]) -> i32 {
             "expected exactly one package, e.g. `nexac add mathlib@^1.2`",
         );
     }
+    if opts.index.is_some() && opts.registry.is_some() {
+        return usage_error(
+            "add",
+            "--index (local registry) and --registry (hosted registry) are mutually exclusive",
+        );
+    }
+    let spec = match parse_add_spec(&opts.positional[0]) {
+        Ok(parsed) => parsed,
+        Err(message) => return usage_error("add", &message),
+    };
     let AddSpec {
         name,
         constraint_text,
         constraint,
         written_constraint,
-    } = match parse_add_spec(&opts.positional[0]) {
-        Ok(parsed) => parsed,
-        Err(message) => return usage_error("add", &message),
-    };
+    } = &spec;
 
     let dir = cwd();
     let manifest = match nexa_npmx::load_root_manifest(&dir) {
         Ok(manifest) => manifest,
         Err(error) => return package_error(&error),
     };
+    // Hosted registry: `add --registry <url>`, or [registry] url
+    // with no local index configured, installs like `nexac install`.
+    if let Some(url) = hosted_url_for(&opts, Some(&manifest)) {
+        return run_install(&dir, &spec, &url, opts.force);
+    }
+    if opts.force {
+        return usage_error(
+            "add",
+            "--force only applies with --registry (hosted install);              local-index add always replaces the pinned entry",
+        );
+    }
     let options = nexa_npmx::ResolveOptions {
-        cache_dir: None,
         index: opts.index.clone(),
+        ..nexa_npmx::ResolveOptions::default()
     };
     let (index, entry) = match add_select_entry(
         &dir,
         &options,
         manifest.registry_index.as_deref(),
-        &name,
+        name,
         constraint.as_ref(),
         constraint_text.as_deref(),
     ) {
@@ -1969,16 +2434,16 @@ fn cmd_add(args: &[String]) -> i32 {
             &index.dir
         },
     );
-    let checkout = match add_checkout_and_verify(&dir, &options, &index, &name, &entry, &clone_url)
-    {
+    let checkout = match add_checkout_and_verify(&dir, &options, &index, name, &entry, &clone_url) {
         Ok(checkout) => checkout,
         Err(code) => return code,
     };
 
-    let written_constraint =
-        written_constraint.unwrap_or_else(|| default_written_constraint(entry.version));
+    let written_constraint = written_constraint
+        .clone()
+        .unwrap_or_else(|| default_written_constraint(entry.version));
     let entry_line = nexa_npmx::registry::render_git_dependency(
-        &name,
+        name,
         &clone_url,
         &checkout.commit,
         &written_constraint,
@@ -1992,7 +2457,7 @@ fn cmd_add(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let (updated, replaced) = nexa_npmx::registry::upsert_dependency(&original, &name, &entry_line);
+    let (updated, replaced) = nexa_npmx::registry::upsert_dependency(&original, name, &entry_line);
     if let Err(e) = std::fs::write(&manifest_path, &updated) {
         eprintln!("error: cannot write {}: {e}", manifest_path.display());
         return 1;
