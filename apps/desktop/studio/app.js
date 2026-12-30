@@ -1,5 +1,5 @@
 // NEXA Studio — web IDE for the NEXA programming language.
-// Static, no build step. Monaco editor from CDN; the compiler runs in
+// Desktop bundle (fully offline): Monaco is bundled under ./monaco; the compiler runs in
 // WebAssembly via ./wasm/nexa.js (contract: loadNexa(wasmUrl) ->
 // { run, check, runProject, checkProject }, each returning
 // { stdout, stderr, diagnostics: [{code, message, file, line,
@@ -12,8 +12,9 @@ import { EXAMPLES } from "./examples.js";
 import { TEMPLATES } from "./templates.js";
 
 const STUDIO_VERSION = "1.0.0";
-const MONACO_VERSION = "0.52.2";
-const MONACO_BASE = `https://cdn.jsdelivr.net/npm/monaco-editor@${MONACO_VERSION}/min/vs`;
+const MONACO_VERSION = "0.52.2"; // bundled locally, see scripts/sync-studio.mjs
+const MONACO_ROOT = new URL("monaco/", document.baseURI).href;
+const MONACO_BASE = MONACO_ROOT + "vs";
 const LS_PROJECT = "nexa-studio:project:v1";
 const LS_SETTINGS = "nexa-studio:settings:v1";
 const LS_BREAKPOINTS = "nexa-studio:breakpoints:v1";
@@ -25,16 +26,16 @@ const I18N = {
     output: "Output", problems: "Problems", terminal: "Terminal", debug: "Debug", clear: "Clear",
     toggleSidebar: "Toggle sidebar (Ctrl+B)", togglePanel: "Toggle panel (Ctrl+`)",
     newFile: "New file", importFile: "Import .nx file", exportFile: "Download active file",
-    project: "PROJECT", autosaveNote: "Files autosave in this browser (localStorage). Run sends the whole project to the engine — sibling imports (use helper;) resolve here. Entry is the active file, or main.nx if it has no fn main.",
+    project: "PROJECT", autosaveNote: "Files autosave inside this app. Run sends the whole project to the engine — sibling imports (use helper;) resolve here. Entry is the active file, or main.nx if it has no fn main.",
     theme: "Theme", themeDark: "Dark", themeLight: "Light",
     fontSize: "Editor font size", language: "Interface language",
     wordWrap: "Word wrap", minimap: "Minimap",
-    settingsNote: "Settings and files are stored only in this browser.",
+    settingsNote: "Settings and files are stored only in this app.",
     cancel: "Cancel", retry: "Retry", rename: "Rename", delete: "Delete",
     wasmLoading: "Loading compiler…", wasmReady: "Compiler ready (WASM)",
     wasmError: "Compiler failed to load",
     wasmBanner: "The NEXA compiler (WebAssembly) could not be loaded, so Run is unavailable. Check your connection and retry — your code is safe and autosaved.",
-    monacoBanner: "The Monaco editor could not be loaded from the CDN, so a plain text editor is shown instead. Run still works.",
+    monacoBanner: "The bundled Monaco editor could not be loaded, so a plain text editor is shown instead. Run still works.",
     saved: "Saved", saving: "Saving…",
     newFileTitle: "New file name", renameTitle: "Rename file",
     nameInvalid: "Use letters, digits, _ - . and end with .nx",
@@ -84,16 +85,16 @@ const I18N = {
     output: "الناتج", problems: "المشاكل", terminal: "الطرفية", debug: "التصحيح", clear: "مسح",
     toggleSidebar: "إظهار/إخفاء القائمة (Ctrl+B)", togglePanel: "إظهار/إخفاء اللوحة (Ctrl+`)",
     newFile: "ملف جديد", importFile: "استيراد ملف .nx", exportFile: "تنزيل الملف الحالي",
-    project: "المشروع", autosaveNote: "الملفات تنحفظ تلقائياً بهذا المتصفح. التشغيل يدز المشروع كله للمحرك — استيراد ملفات المشروع (use helper;) يشتغل هنا. نقطة البداية الملف الحالي، أو main.nx إذا ما بيه fn main.",
+    project: "المشروع", autosaveNote: "الملفات تنحفظ تلقائياً داخل التطبيق. التشغيل يدز المشروع كله للمحرك — استيراد ملفات المشروع (use helper;) يشتغل هنا. نقطة البداية الملف الحالي، أو main.nx إذا ما بيه fn main.",
     theme: "المظهر", themeDark: "داكن", themeLight: "فاتح",
     fontSize: "حجم خط المحرر", language: "لغة الواجهة",
     wordWrap: "التفاف الأسطر", minimap: "الخريطة المصغّرة",
-    settingsNote: "الإعدادات والملفات تنحفظ بهذا المتصفح فقط.",
+    settingsNote: "الإعدادات والملفات تنحفظ داخل التطبيق فقط.",
     cancel: "إلغاء", retry: "حاول مرة ثانية", rename: "إعادة تسمية", delete: "حذف",
     wasmLoading: "دا يتحمّل المترجم…", wasmReady: "المترجم جاهز (WASM)",
     wasmError: "فشل تحميل المترجم",
     wasmBanner: "ما كدرنا نحمّل مترجم NEXA (WebAssembly)، فالتشغيل مو متاح هسه. تأكد من النت وحاول مرة ثانية — كودك محفوظ وآمن.",
-    monacoBanner: "ما كدرنا نحمّل محرر Monaco من الـCDN، فدا نعرض محرر نصي بسيط. التشغيل يشتغل عادي.",
+    monacoBanner: "ما كدرنا نحمّل محرر Monaco المدمج، فدا نعرض محرر نصي بسيط. التشغيل يشتغل عادي.",
     saved: "انحفظ", saving: "دا ينحفظ…",
     newFileTitle: "اسم الملف الجديد", renameTitle: "إعادة تسمية الملف",
     nameInvalid: "استعمل حروف وأرقام و _ - . وخلّي النهاية .nx",
@@ -369,9 +370,21 @@ async function deleteFile(name) {
   renderFiles(); renderTabs(); renderStatusFile(); persistProjectSoon();
   logLine(`deleted <b>${esc(name)}</b>`);
 }
-function exportActive() {
+async function importFromDesktop() {
+  if (!window.nexaDesktop?.openFiles) { els["file-input"].click(); return; }
+  const files = await window.nexaDesktop.openFiles();
+  if (files && files.length) {
+    importFiles(files.map((f) => ({ name: f.name, text: async () => f.content })));
+  }
+}
+async function exportActive() {
   syncActiveContent();
   const f = activeFile();
+  if (window.nexaDesktop?.saveFile) {
+    const result = await window.nexaDesktop.saveFile(f.name, f.content);
+    if (!result?.canceled) toast(`${t("saved")} ✓ ${f.name}`);
+    return;
+  }
   const blob = new Blob([f.content], { type: "text/plain;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
@@ -986,7 +999,7 @@ function loadMonaco() {
     if (typeof window.require !== "function") { reject(new Error("loader missing")); return; }
     window.MonacoEnvironment = {
       getWorkerUrl() {
-        const src = `self.MonacoEnvironment={baseUrl:'https://cdn.jsdelivr.net/npm/monaco-editor@${MONACO_VERSION}/min/'};` +
+        const src = `self.MonacoEnvironment={baseUrl:'${MONACO_ROOT}'};` +
           `importScripts('${MONACO_BASE}/base/worker/workerMain.js');`;
         return URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
       },
@@ -1639,12 +1652,24 @@ function bindEvents() {
       else { switchSideView(b.dataset.view); setSidebar(true); }
     }));
   els["btn-new-file"].addEventListener("click", () => createFile(uniqueName("untitled.nx")));
-  els["btn-import"].addEventListener("click", () => els["file-input"].click());
+  els["btn-import"].addEventListener("click", importFromDesktop);
   els["file-input"].addEventListener("change", (e) => {
     importFiles(e.target.files);
     e.target.value = "";
   });
   els["btn-export"].addEventListener("click", exportActive);
+  window.addEventListener("nexa-desktop-menu", (e) => {
+    if (e.detail === "new") createFile(uniqueName("untitled.nx"));
+    else if (e.detail === "open") importFromDesktop();
+    else if (e.detail === "save") exportActive();
+    else if (e.detail === "run") runProgram();
+  });
+  window.addEventListener("nexa-desktop-open-files", (e) => {
+    const files = e.detail || [];
+    if (files.length) {
+      importFiles(files.map((f) => ({ name: f.name, text: async () => f.content })));
+    }
+  });
   els["btn-examples"].addEventListener("click", () => els["examples-modal"].classList.remove("hidden"));
   els["btn-settings"].addEventListener("click", () => els["settings-modal"].classList.remove("hidden"));
   els["btn-find"].addEventListener("click", (e) => editorApi && editorApi.find(e.shiftKey));
