@@ -963,6 +963,19 @@ impl<'a> Printer<'a> {
                 }
                 self.write("]");
             }
+            ExprKind::Tuple(elems) => {
+                self.write("(");
+                for (i, elem) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.expr(elem, level, 0);
+                }
+                if elems.len() == 1 {
+                    self.write(",");
+                }
+                self.write(")");
+            }
             ExprKind::StructLiteral { path, fields } => {
                 self.path(path);
                 if fields.is_empty() {
@@ -1103,6 +1116,10 @@ impl<'a> Printer<'a> {
                 self.write("await ");
                 self.expr(inner, level, 12);
             }
+            ExprKind::Lazy(inner) => {
+                self.write("lazy ");
+                self.expr(inner, level, 12);
+            }
             ExprKind::Cast { value, ty } => {
                 self.expr(value, level, 12);
                 self.write(" as ");
@@ -1174,7 +1191,57 @@ impl<'a> Printer<'a> {
                     self.write(")");
                 }
             }
-            PatternKind::IntLiteral(text) => self.write(text),
+            PatternKind::Struct { path, fields, rest } => {
+                self.path(path);
+                self.write(" { ");
+                for (i, field) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.write(&field.name.name);
+                    // Shorthand `field` is a Name pattern of the
+                    // same name; anything else prints `field: pat`.
+                    let shorthand = matches!(
+                        &field.pattern.kind,
+                        PatternKind::Name(name) if name.name == field.name.name
+                    );
+                    if !shorthand {
+                        self.write(": ");
+                        self.pattern(&field.pattern);
+                    }
+                }
+                if *rest {
+                    if !fields.is_empty() {
+                        self.write(", ");
+                    }
+                    self.write("..");
+                }
+                self.write(" }");
+            }
+            PatternKind::TupleValue(fields) => {
+                self.write("(");
+                for (i, field) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.pattern(field);
+                }
+                self.write(")");
+            }
+            PatternKind::Or(alternatives) => {
+                for (i, alternative) in alternatives.iter().enumerate() {
+                    if i > 0 {
+                        self.write(" | ");
+                    }
+                    self.pattern(alternative);
+                }
+            }
+            PatternKind::IntLiteral { raw, negative } => {
+                if *negative {
+                    self.write("-");
+                }
+                self.write(raw);
+            }
             PatternKind::StringLiteral(value) => self.write(&quote_string(value)),
             PatternKind::CharLiteral(c) => self.write(&quote_char(*c)),
             PatternKind::BoolLiteral(value) => {
@@ -1210,7 +1277,7 @@ fn expr_prec(expr: &Expr) -> u8 {
     match &expr.kind {
         ExprKind::Binary { op, .. } => binary_prec(*op),
         ExprKind::Cast { .. } => 11,
-        ExprKind::Unary { .. } | ExprKind::Spawn(_) | ExprKind::Await(_) => 12,
+        ExprKind::Unary { .. } | ExprKind::Spawn(_) | ExprKind::Await(_) | ExprKind::Lazy(_) => 12,
         ExprKind::Call { .. }
         | ExprKind::Index { .. }
         | ExprKind::Field { .. }
@@ -1282,9 +1349,10 @@ fn exposes_struct_literal(expr: &Expr) -> bool {
         }
         ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => exposes_struct_literal(base),
         ExprKind::Call { callee, .. } => exposes_struct_literal(callee),
-        ExprKind::Try(inner) | ExprKind::Spawn(inner) | ExprKind::Await(inner) => {
-            exposes_struct_literal(inner)
-        }
+        ExprKind::Try(inner)
+        | ExprKind::Spawn(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Lazy(inner) => exposes_struct_literal(inner),
         _ => false,
     }
 }

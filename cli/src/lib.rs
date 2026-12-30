@@ -20,6 +20,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod apk;
 pub mod commands;
 pub mod debug;
 pub mod format;
