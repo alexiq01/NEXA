@@ -6,6 +6,53 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-30
+
+By Yassin T. Ibrahim, inventor of NEXA. Backward compatible with
+1.0.0 (see [docs/stability.md](docs/stability.md)); bytecode
+format v8 — recompile `.nxbc` from source.
+See [docs/release-notes-v1.1.0.md](docs/release-notes-v1.1.0.md).
+
+### Added
+
+- VM interpreter dispatch optimization (not a JIT): predecoded
+  threaded code, superinstructions, pooled call frames, i64 fast
+  path. fib(25) VM median ~326 ms -> ~160 ms in the
+  least-contended interleaved measurement
+  ([benchmarks/vm-speed-v1.1.md](benchmarks/vm-speed-v1.1.md)).
+- `Box<dyn Trait>` owned trait objects on VM and native
+  (coercion or `as Box<dyn Trait>`; bytecode v8).
+- Declarative `macro_rules!` macros (expr/ty/ident/literal/
+  block/tt fragments, one repetition level; `NX0109`).
+- Or-patterns, struct/tuple destructuring patterns, negative
+  literal patterns, tuple literals.
+- Lazy futures: `let f = lazy worker(21);` starts on `await` or
+  `f.spawn()`; dropping unstarted cancels. Deferred task, not a
+  poll/state-machine future.
+- NPMX hosted registry: registry server written in NEXA
+  (`examples/registry_server/`, Dockerfile), client
+  `nexac publish/search/add/install --registry <url>` with
+  checksums and token auth (`NX0913`); local index unchanged.
+  Deploy guide: [docs/registry-deploy.md](docs/registry-deploy.md)
+  (container host required, not Vercel/serverless).
+- `std::image` (pure-NEXA PNG decode/encode), `std::audio`
+  (WAV read/write + tone synthesis), `std::mail` (SMTP client;
+  implicit TLS only, no STARTTLS).
+- `nexac build apk`: packages a program/project into a
+  debug-signed Android APK without Gradle (aapt2/kotlinc/d8/
+  zipalign/apksigner). The shell bundles source/bytecode and a
+  web UI; it does not execute the VM on-device yet.
+- `std::gui` expanded widgets (textarea/checkbox/slider/select/
+  progress/list/...) and a native X11 window example via FFI
+  (`examples/gui_x11.nx`).
+
+### Fixed
+
+- Native task-cancel/panic owning-locals leak: thread-local
+  cleanup stack registered by generated code runs before
+  `longjmp`; repeated cancel/panic tests return live
+  allocations to baseline, ASan-clean.
+
 ## [1.0.0] - 2026-12-28
 
 The first stable release. By Yassin T. Ibrahim, inventor of NEXA.
