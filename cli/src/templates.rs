@@ -5,10 +5,11 @@
 //! `cli` and `web` projects compile and run with `nexac` alone.
 //! `android`, `desktop` and `apple` generate real shell projects
 //! (Kotlin/WebView, Electron, SwiftUI/WKWebView) whose NEXA core is
-//! the same `src/main.nx`; building/signing those shells needs the
-//! platform toolchain (Android SDK, Node/Electron, macOS + Xcode)
-//! and is documented in each generated README — `nexac` does not
-//! claim to build or sign them itself.
+//! the same `src/main.nx`. For Android, `nexac build apk` packages
+//! a debug-signed APK itself when the Android SDK + JDK + Kotlin
+//! compiler are installed (see `cli/src/apk.rs`); desktop/apple
+//! building/signing still needs the platform toolchain
+//! (Node/Electron, macOS + Xcode), as each generated README says.
 
 /// Template kinds accepted by `nexac new --template`.
 pub const TEMPLATES: &[&str] = &["cli", "web", "android", "desktop", "apple"];
@@ -188,23 +189,26 @@ fn android_files(name: &str) -> Vec<(String, String)> {
             ),
         ),
         (
-            "android/app/src/main/java/iq/nexa/MainActivity.kt".into(),
-            "package iq.nexa\n\nimport android.app.Activity\nimport android.os.Bundle\nimport android.webkit.WebView\n\n\
-             /**\n * Shell activity. The NEXA core (src/main.nx) runs as a local\n * std::web server; this WebView shows its UI. Bundle the NEXA\n * WASM build or a native binary per README — nexac does not\n * build/sign the APK itself.\n */\n\
+            format!(
+                "android/app/src/main/java/iq/nexa/{}/MainActivity.kt",
+                name.replace('-', "_")
+            ),
+            format!("package iq.nexa.{}\n\n", name.replace('-', "_"))
+                + "import android.app.Activity\nimport android.os.Bundle\nimport android.webkit.WebView\n\n\
+             /**\n * Shell activity. The NEXA core (src/main.nx) runs as a local\n * std::web server; this WebView shows its UI. For a ready-made\n * debug APK use `nexac build apk` (see README); this Gradle\n * shell is the Android Studio route.\n */\n\
              class MainActivity : Activity() {\n    override fun onCreate(savedInstanceState: Bundle?) {\n        \
              super.onCreate(savedInstanceState)\n        val web = WebView(this)\n        \
              web.settings.javaScriptEnabled = true\n        web.loadUrl(\"http://127.0.0.1:8080/\")\n        \
-             setContentView(web)\n    }\n}\n"
-                .into(),
+             setContentView(web)\n    }\n}\n",
         ),
         (
             "README.md".into(),
             format!(
                 "# {name} (Android)\n\nNEXA core in `src/main.nx` (std::web server) + Kotlin WebView shell in `android/`.\n\n\
-                 ## Build\n1. `nexac check` — verify the NEXA core.\n\
-                 2. Open `android/` in Android Studio (SDK 35) and build the APK, or `./gradlew assembleDebug` with the Android SDK installed.\n\
-                 3. Ship the NEXA core with the app: build the WASM engine (`studio/build-wasm.sh` in the NEXA repo) into assets, or cross-compile native for `aarch64-linux-android` and start it from the shell — see docs/targets.md in the NEXA repo.\n\n\
-                 Honest status: template structure is generated and the NEXA core compiles; the APK build/signing needs your Android SDK and was not verified by nexac.\n"
+                 ## Build an APK\n\
+                 `nexac build apk` packages a debug-signed APK (generated Kotlin WebView shell + `src/main.nx` + compiled bytecode under `assets/app/`) when the Android SDK build-tools, a JDK and a Kotlin compiler are installed; it prints exactly what is missing otherwise. Add `--assets <dir>` to bundle a web UI (a directory with `index.html`, e.g. a Studio export) as the app's front end. Install with `adb install target/{name}.apk`.\n\n\
+                 The Gradle project in `android/` remains for Android Studio builds (`./gradlew assembleDebug`, SDK 35).\n\n\
+                 Honest status: the APK is debug-signed (device testing, not Play Store) and the shell does not execute the NEXA VM on-device yet — the core is bundled, and a `--assets` web UI is what the user sees.\n"
             ),
         ),
     ]
@@ -299,5 +303,18 @@ mod tests {
             );
         }
         assert!(template_files("nope", "x", "2026").is_none());
+        // The Gradle shell's MainActivity package must match the
+        // namespace/applicationId (iq.nexa.<name>) or Android Studio
+        // cannot find the launcher activity.
+        let android = template_files("android", "demo-app", "2026").expect("android");
+        let activity = android
+            .iter()
+            .find(|(path, _)| path.ends_with("MainActivity.kt"))
+            .expect("MainActivity.kt");
+        assert_eq!(
+            activity.0,
+            "android/app/src/main/java/iq/nexa/demo_app/MainActivity.kt"
+        );
+        assert!(activity.1.starts_with("package iq.nexa.demo_app\n"));
     }
 }
