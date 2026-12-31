@@ -45,7 +45,7 @@ const MAX_INSTANTIATIONS: usize = 256;
 /// diagnostic than the count limit alone.
 const MAX_TYPE_DEPTH: usize = 32;
 
-const BUILTIN_GENERICS: [&str; 4] = ["Option", "Result", "Vector", "Channel"];
+const BUILTIN_GENERICS: [&str; 5] = ["Option", "Result", "Vector", "Channel", "Future"];
 
 /// Replace every generic function/struct/enum in `program` with the
 /// concrete instantiations it uses.
@@ -621,7 +621,12 @@ impl Mono {
         match ty {
             Ty::Named { name, args } => {
                 let args: Vec<Ty> = args.iter().map(|arg| self.rewrite_ty(arg, span)).collect();
-                if BUILTIN_GENERICS.contains(&name.as_str()) {
+                if BUILTIN_GENERICS.contains(&name.as_str())
+                    // `Box<dyn Trait>` is the builtin owned trait
+                    // object, never an instantiation of a user
+                    // struct named `Box`.
+                    || (name == "Box" && matches!(args.first(), Some(Ty::Dyn(_))))
+                {
                     return Ty::Named {
                         name: name.clone(),
                         args,

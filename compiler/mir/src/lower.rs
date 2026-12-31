@@ -135,6 +135,11 @@ struct Builder<'a> {
     scopes: Vec<Vec<LocalId>>,
     borrow_next: u32,
     type_defs: &'a HashMap<String, TypeDef>,
+    /// Or-pattern alternative-index temps for the match arm being
+    /// lowered, keyed by the HIR pattern node's address. The test
+    /// chain stores which alternative matched; the binding phase
+    /// switches on it to bind from the right places.
+    or_temps: HashMap<usize, LocalId>,
 }
 
 fn lower_function(function: &HirFunction, type_defs: &HashMap<String, TypeDef>) -> Body {
@@ -156,6 +161,7 @@ fn lower_function(function: &HirFunction, type_defs: &HashMap<String, TypeDef>) 
         scopes: Vec::new(),
         borrow_next: 0,
         type_defs,
+        or_temps: HashMap::new(),
     };
     for decl in &function.locals {
         let id = LocalId(u32::try_from(builder.locals.len()).unwrap_or(u32::MAX));
@@ -622,7 +628,11 @@ impl Builder<'_> {
             HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
                 self.lower_block(block, mode, false)
             }
-            HirExprKind::Spawn { function, args } => {
+            HirExprKind::Spawn {
+                function,
+                args,
+                lazy,
+            } => {
                 let operands: Vec<Operand> = args
                     .iter()
                     .map(|a| self.lower_expr(a, Mode::Consume))
@@ -635,6 +645,7 @@ impl Builder<'_> {
                     destination: Place::local(destination, expr.ty.clone(), span),
                     target,
                     span,
+                    lazy: *lazy,
                 });
                 self.switch_to(target);
                 self.temp_operand(destination, span, mode)
@@ -693,14 +704,23 @@ impl Builder<'_> {
                 trait_name,
                 concrete_ty,
                 methods,
+                kind,
             } => {
-                let operand = self.lower_expr(value, Mode::Read);
+                // An owned box moves the concrete value into the
+                // allocation; borrows only read the reference.
+                let mode = if *kind == nexa_semantic::DynCoercionKind::OwnedBox {
+                    Mode::Consume
+                } else {
+                    Mode::Read
+                };
+                let operand = self.lower_expr(value, mode);
                 self.temp_rvalue(
                     Rvalue::DynCoerce {
                         operand,
                         trait_name: trait_name.clone(),
                         concrete_ty: concrete_ty.clone(),
                         methods: methods.clone(),
+                        kind: *kind,
                     },
                     expr.ty.clone(),
                     span,
@@ -1069,10 +1089,14 @@ impl Builder<'_> {
         for arm in arms {
             let arm_bb = self.new_block();
             let next_test = self.new_block();
+            self.or_temps.clear();
+            self.collect_or_temps(&arm.pattern);
             self.lower_pattern_test(&arm.pattern, &scrut_place, arm_bb, next_test);
             self.switch_to(arm_bb);
             self.scopes.push(Vec::new());
-            self.bind_pattern(&arm.pattern, &scrut_place);
+            let after_bind = self.new_block();
+            self.bind_pattern_flow(&arm.pattern, &scrut_place, after_bind);
+            self.switch_to(after_bind);
             if let Some(guard) = &arm.guard {
                 // Guard bindings are copy types (NX0227), so binding
                 // them here does not consume the scrutinee: on guard
@@ -1090,7 +1114,9 @@ impl Builder<'_> {
                     });
                     self.switch_to(body_bb);
                     self.scopes.push(Vec::new());
-                    self.bind_pattern(&arm.pattern, &scrut_place);
+                    let after_rebind = self.new_block();
+                    self.bind_pattern_flow(&arm.pattern, &scrut_place, after_rebind);
+                    self.switch_to(after_rebind);
                 }
             }
             let body_operand = self.lower_expr(&arm.body, Mode::Consume);
@@ -1125,6 +1151,7 @@ impl Builder<'_> {
     /// patterns (`Some(Err(message))` tests both variants). Control
     /// reaches `arm_bb` only when every test passes; any failure goes
     /// to `next_test`.
+    #[allow(clippy::too_many_lines)]
     fn lower_pattern_test(
         &mut self,
         pattern: &HirPattern,
@@ -1212,6 +1239,55 @@ impl Builder<'_> {
                     }
                 }
             }
+            HirPatternKind::Or(alternatives) => {
+                // Test each alternative in turn; on success record
+                // which one matched (for the binding phase) and
+                // continue to the success target. The last
+                // alternative's failure goes to `next_test`.
+                let temp = self.or_temps.get(&pattern_key(pattern)).copied();
+                let last = alternatives.len().saturating_sub(1);
+                for (index, alternative) in alternatives.iter().enumerate() {
+                    let success = self.new_block();
+                    let failure = if index == last {
+                        next_test
+                    } else {
+                        self.new_block()
+                    };
+                    self.lower_pattern_test(alternative, scrut_place, success, failure);
+                    self.switch_to(success);
+                    if let Some(temp) = temp {
+                        self.assign_operand(
+                            Place::local(temp, Ty::Int(IntTy::I64), pattern.span),
+                            Operand::Constant(
+                                Constant::Int {
+                                    magnitude: index as u128,
+                                    negative: false,
+                                },
+                                Ty::Int(IntTy::I64),
+                            ),
+                            pattern.span,
+                        );
+                    }
+                    self.goto(arm_bb);
+                    if index != last {
+                        self.switch_to(failure);
+                    }
+                }
+                if alternatives.is_empty() {
+                    self.goto(next_test);
+                }
+            }
+            HirPatternKind::Struct { fields } => {
+                self.lower_field_pattern_tests(fields, scrut_place, arm_bb, next_test, false);
+            }
+            HirPatternKind::Tuple { fields } => {
+                let indexed: Vec<(usize, HirPattern)> = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (i, f.clone()))
+                    .collect();
+                self.lower_field_pattern_tests(&indexed, scrut_place, arm_bb, next_test, false);
+            }
             HirPatternKind::Const(constant) => {
                 let cond = self.temp_rvalue(
                     Rvalue::Binary(
@@ -1234,7 +1310,7 @@ impl Builder<'_> {
 
     fn bind_pattern(&mut self, pattern: &HirPattern, place: &Place) {
         match &pattern.kind {
-            HirPatternKind::Wildcard | HirPatternKind::Const(_) => {}
+            HirPatternKind::Wildcard | HirPatternKind::Const(_) | HirPatternKind::Or(_) => {}
             HirPatternKind::Binding { local, .. } => {
                 let mir_local = self.local_map[local];
                 self.push_stmt(StatementKind::StorageLive(mir_local), pattern.span);
@@ -1245,7 +1321,15 @@ impl Builder<'_> {
                     operand,
                     pattern.span,
                 );
-                self.register_scope_local(mir_local);
+                // Or-pattern alternatives bind the same local from
+                // different blocks; register it for dropping once.
+                if !self
+                    .scopes
+                    .last()
+                    .is_some_and(|scope| scope.contains(&mir_local))
+                {
+                    self.register_scope_local(mir_local);
+                }
             }
             HirPatternKind::Variant {
                 variant,
@@ -1269,7 +1353,244 @@ impl Builder<'_> {
                     self.bind_pattern(field, &field_place);
                 }
             }
+            // Or/struct/tuple patterns bind through
+            // `bind_pattern_flow` (they may need control flow);
+            // reaching here means a nested position the flow
+            // walker already decomposed, so bind what is static.
+            HirPatternKind::Struct { fields } => {
+                for (field_index, field) in fields {
+                    let mut field_place = place.clone();
+                    field_place.projections.push(Projection::Field {
+                        name: field_index.to_string(),
+                        index: *field_index,
+                        ty: field.ty.clone(),
+                    });
+                    field_place.ty = field.ty.clone();
+                    field_place.span = field.span;
+                    self.bind_pattern(field, &field_place);
+                }
+            }
+            HirPatternKind::Tuple { fields } => {
+                for (field_index, field) in fields.iter().enumerate() {
+                    let mut field_place = place.clone();
+                    field_place.projections.push(Projection::Field {
+                        name: field_index.to_string(),
+                        index: field_index,
+                        ty: field.ty.clone(),
+                    });
+                    field_place.ty = field.ty.clone();
+                    field_place.span = field.span;
+                    self.bind_pattern(field, &field_place);
+                }
+            }
         }
+    }
+
+    /// Allocate an alternative-index temp for every or-pattern node
+    /// in `pattern`.
+    fn collect_or_temps(&mut self, pattern: &HirPattern) {
+        match &pattern.kind {
+            HirPatternKind::Or(alternatives) => {
+                let temp = self.temp(Ty::Int(IntTy::I64), pattern.span);
+                self.or_temps.insert(pattern_key(pattern), temp);
+                for alternative in alternatives {
+                    self.collect_or_temps(alternative);
+                }
+            }
+            HirPatternKind::Variant { fields, .. } | HirPatternKind::Tuple { fields } => {
+                for field in fields {
+                    self.collect_or_temps(field);
+                }
+            }
+            HirPatternKind::Struct { fields } => {
+                for (_, field) in fields {
+                    self.collect_or_temps(field);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Test the sub-patterns of a struct/tuple pattern in order,
+    /// chaining through fresh blocks; the last lands in `arm_bb`.
+    fn lower_field_pattern_tests(
+        &mut self,
+        fields: &[(usize, HirPattern)],
+        scrut_place: &Place,
+        arm_bb: BlockId,
+        next_test: BlockId,
+        _variant: bool,
+    ) {
+        let testable: Vec<&(usize, HirPattern)> = fields
+            .iter()
+            .filter(|(_, field)| {
+                !matches!(
+                    field.kind,
+                    HirPatternKind::Wildcard | HirPatternKind::Binding { .. }
+                )
+            })
+            .collect();
+        if testable.is_empty() {
+            self.goto(arm_bb);
+            return;
+        }
+        let last = testable.len() - 1;
+        for (position, (field_index, field)) in testable.into_iter().enumerate() {
+            let mut field_place = scrut_place.clone();
+            field_place.projections.push(Projection::Field {
+                name: field_index.to_string(),
+                index: *field_index,
+                ty: field.ty.clone(),
+            });
+            field_place.ty = field.ty.clone();
+            field_place.span = field.span;
+            let target = if position == last {
+                arm_bb
+            } else {
+                self.new_block()
+            };
+            self.lower_pattern_test(field, &field_place, target, next_test);
+            if position != last {
+                self.switch_to(target);
+            }
+        }
+    }
+
+    /// Bind a pattern, generating control flow when an or-pattern
+    /// is involved: switch on the recorded alternative index and
+    /// bind from that alternative's places, then continue to
+    /// `done`. Patterns without or-patterns bind directly.
+    fn bind_pattern_flow(&mut self, pattern: &HirPattern, place: &Place, done: BlockId) {
+        match &pattern.kind {
+            HirPatternKind::Or(alternatives) => {
+                let Some(temp) = self.or_temps.get(&pattern_key(pattern)).copied() else {
+                    self.goto(done);
+                    return;
+                };
+                let alt_blocks: Vec<BlockId> =
+                    alternatives.iter().map(|_| self.new_block()).collect();
+                let targets: Vec<(u128, BlockId)> = alt_blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| (i as u128, *b))
+                    .collect();
+                // The test chain only reaches here after recording
+                // a matched alternative, so `otherwise` is dead.
+                // Routing it to `done` would make the bindings look
+                // possibly-uninitialized to ownership analysis.
+                let otherwise = self.new_block();
+                self.terminate(Terminator::SwitchInt {
+                    discr: Operand::Copy(Place::local(temp, Ty::Int(IntTy::I64), pattern.span)),
+                    targets,
+                    otherwise,
+                });
+                for (alternative, block) in alternatives.iter().zip(alt_blocks) {
+                    self.switch_to(block);
+                    self.bind_pattern_flow(alternative, place, done);
+                }
+                self.switch_to(otherwise);
+                self.terminate(Terminator::Unreachable);
+            }
+            HirPatternKind::Variant {
+                variant,
+                index,
+                fields,
+                ..
+            } if pattern_contains_or(pattern) => {
+                let places: Vec<(HirPattern, Place)> = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(field_index, field)| {
+                        let mut field_place = place.clone();
+                        field_place.projections.push(Projection::Downcast {
+                            variant: variant.clone(),
+                            index: *index,
+                        });
+                        field_place.projections.push(Projection::Field {
+                            name: field_index.to_string(),
+                            index: field_index,
+                            ty: field.ty.clone(),
+                        });
+                        field_place.ty = field.ty.clone();
+                        field_place.span = field.span;
+                        (field.clone(), field_place)
+                    })
+                    .collect();
+                self.bind_fields_flow(&places, done);
+            }
+            HirPatternKind::Struct { fields } if pattern_contains_or(pattern) => {
+                let places: Vec<(HirPattern, Place)> = fields
+                    .iter()
+                    .map(|(field_index, field)| {
+                        let mut field_place = place.clone();
+                        field_place.projections.push(Projection::Field {
+                            name: field_index.to_string(),
+                            index: *field_index,
+                            ty: field.ty.clone(),
+                        });
+                        field_place.ty = field.ty.clone();
+                        field_place.span = field.span;
+                        (field.clone(), field_place)
+                    })
+                    .collect();
+                self.bind_fields_flow(&places, done);
+            }
+            HirPatternKind::Tuple { fields } if pattern_contains_or(pattern) => {
+                let places: Vec<(HirPattern, Place)> = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(field_index, field)| {
+                        let mut field_place = place.clone();
+                        field_place.projections.push(Projection::Field {
+                            name: field_index.to_string(),
+                            index: field_index,
+                            ty: field.ty.clone(),
+                        });
+                        field_place.ty = field.ty.clone();
+                        field_place.span = field.span;
+                        (field.clone(), field_place)
+                    })
+                    .collect();
+                self.bind_fields_flow(&places, done);
+            }
+            _ => {
+                self.bind_pattern(pattern, place);
+                self.goto(done);
+            }
+        }
+    }
+
+    fn bind_fields_flow(&mut self, fields: &[(HirPattern, Place)], done: BlockId) {
+        let Some(((first_pattern, first_place), rest)) = fields.split_first() else {
+            self.goto(done);
+            return;
+        };
+        if rest.is_empty() {
+            self.bind_pattern_flow(first_pattern, first_place, done);
+            return;
+        }
+        let next = self.new_block();
+        self.bind_pattern_flow(first_pattern, first_place, next);
+        self.switch_to(next);
+        self.bind_fields_flow(rest, done);
+    }
+}
+
+/// Identity of a HIR pattern node within one match arm.
+fn pattern_key(pattern: &HirPattern) -> usize {
+    pattern as *const HirPattern as usize
+}
+
+fn pattern_contains_or(pattern: &HirPattern) -> bool {
+    match &pattern.kind {
+        HirPatternKind::Or(_) => true,
+        HirPatternKind::Variant { fields, .. } | HirPatternKind::Tuple { fields } => {
+            fields.iter().any(pattern_contains_or)
+        }
+        HirPatternKind::Struct { fields } => {
+            fields.iter().any(|(_, field)| pattern_contains_or(field))
+        }
+        _ => false,
     }
 }
 

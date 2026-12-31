@@ -1,0 +1,1287 @@
+module image;
+
+// PNG images (v1.1.0), implemented in pure NEXA over byte vectors
+// (Vector<i64>, one byte 0..255 per element) on top of the binary
+// filesystem intrinsics. The same code runs on the VM, the native
+// target and in the browser (the *_bytes functions need no
+// filesystem at all). No new runtime intrinsics were needed.
+//
+//   use std::image;
+//   var img = image::new(64, 48, 255, 0, 0, 255)?;
+//   image::set_pixel(&mut img, 10, 10, 0, 0, 255, 255);
+//   image::save_png(&img, &"out.png")?;
+//   let loaded = image::load_png(&"out.png")?;
+//   match image::get_pixel(&loaded, 10, 10) {
+//       Some(pixel) => print(pixel.r),
+//       None => print("outside"),
+//   }
+//
+// An `Image` is always RGBA, 8 bits per channel, row-major from
+// the top-left corner: `pixels[(y * width + x) * 4 + c]` with
+// c = 0 red, 1 green, 2 blue, 3 alpha, each 0..255.
+//
+// Decoding (`decode_png` / `load_png`) accepts every PNG color
+// type: grayscale (0), RGB (2), palette (3), grayscale+alpha (4)
+// and RGBA (6), at every bit depth the PNG specification allows
+// for the type (1/2/4/8/16 for grayscale, 1/2/4/8 for palette,
+// 8/16 for the rest). Samples are converted to 8-bit RGBA:
+// sub-8-bit grayscale is scaled to the full 0..255 range, 16-bit
+// samples keep their most significant byte, palette indices go
+// through PLTE, and tRNS transparency (palette alpha, a
+// transparent gray value, or a transparent RGB color) becomes the
+// alpha channel. Adam7 interlacing is supported. Every chunk's
+// CRC-32 is verified, the zlib header and Adler-32 are checked,
+// and deflate streams (stored, fixed-Huffman and dynamic-Huffman
+// blocks) are inflated in pure NEXA. Ancillary chunks are ignored;
+// an unknown critical chunk is an error, as the specification
+// requires.
+//
+// Encoding (`encode_png` / `save_png`) writes a valid RGBA8 PNG
+// (color type 6, no interlace, filter type 0 on every row) that
+// other tools (Pillow, browsers, ...) open. The IDAT zlib stream
+// uses stored (uncompressed) deflate blocks, like std::zip's
+// stored writing: the file is correct but roughly 4 bytes per
+// pixel, larger than a compressing encoder would produce.
+//
+// Honest limits: PNG only (no JPEG/GIF/WebP/BMP); at most
+// 8388608 pixels (8 megapixels) and 32768 pixels per side when
+// decoding or creating, because pixels live in a Vector<i64>;
+// whole images and files are held in memory; gamma/color-profile
+// chunks (gAMA, iCCP, sRGB, ...) are ignored, so decoded values
+// are the raw sample values with no color management; encoding
+// does not compress (see above) and writes no ancillary chunks.
+
+pub struct Pixel {
+    pub r: i64,
+    pub g: i64,
+    pub b: i64,
+    pub a: i64,
+}
+
+pub struct Image {
+    pub width: i64,
+    pub height: i64,
+    // RGBA8, row-major, length width * height * 4.
+    pub pixels: Vector<i64>,
+}
+
+fn max_pixels() -> i64 {
+    return 8388608;
+}
+
+fn check_dimensions(width: i64, height: i64) -> Option<String> {
+    if width < 1 || height < 1 {
+        return Some("image dimensions must be positive");
+    }
+    if width > 32768 || height > 32768 {
+        return Some("image dimension over 32768 is not supported");
+    }
+    if width * height > max_pixels() {
+        return Some("image over 8388608 pixels (8 megapixels) is not supported");
+    }
+    return None;
+}
+
+fn check_channel(value: i64) -> bool {
+    return value >= 0 && value <= 255;
+}
+
+// A new image filled with one RGBA color (each channel 0..255).
+pub fn new(width: i64, height: i64, r: i64, g: i64, b: i64, a: i64) -> Result<Image, String> {
+    match check_dimensions(width, height) {
+        Some(message) => {
+            return Err(message);
+        }
+        None => {}
+    }
+    if !check_channel(r) || !check_channel(g) || !check_channel(b) || !check_channel(a) {
+        return Err("channel values must be in 0..255");
+    }
+    var pixels: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < width * height {
+        __nexa_vec_push_i64(&mut pixels, r);
+        __nexa_vec_push_i64(&mut pixels, g);
+        __nexa_vec_push_i64(&mut pixels, b);
+        __nexa_vec_push_i64(&mut pixels, a);
+        i += 1;
+    }
+    return Ok(Image { width: width, height: height, pixels: pixels });
+}
+
+// The pixel at (x, y), or None when outside the image.
+pub fn get_pixel(image: &Image, x: i64, y: i64) -> Option<Pixel> {
+    if x < 0 || y < 0 || x >= image.width || y >= image.height {
+        return None;
+    }
+    let offset = (y * image.width + x) * 4;
+    if offset + 3 >= __nexa_vec_len_i64(&image.pixels) {
+        return None;
+    }
+    return Some(Pixel { r: __nexa_vec_get_i64(&image.pixels, offset), g: __nexa_vec_get_i64(&image.pixels, offset + 1), b: __nexa_vec_get_i64(&image.pixels, offset + 2), a: __nexa_vec_get_i64(&image.pixels, offset + 3) });
+}
+
+// Set the pixel at (x, y). Returns false (and changes nothing)
+// when the position is outside the image or a channel is outside
+// 0..255.
+pub fn set_pixel(image: &mut Image, x: i64, y: i64, r: i64, g: i64, b: i64, a: i64) -> bool {
+    if x < 0 || y < 0 || x >= image.width || y >= image.height {
+        return false;
+    }
+    if !check_channel(r) || !check_channel(g) || !check_channel(b) || !check_channel(a) {
+        return false;
+    }
+    let offset = (y * image.width + x) * 4;
+    if offset + 3 >= __nexa_vec_len_i64(&image.pixels) {
+        return false;
+    }
+    __nexa_vec_set_i64(&mut image.pixels, offset, r);
+    __nexa_vec_set_i64(&mut image.pixels, offset + 1, g);
+    __nexa_vec_set_i64(&mut image.pixels, offset + 2, b);
+    __nexa_vec_set_i64(&mut image.pixels, offset + 3, a);
+    return true;
+}
+
+fn copy_pixels(image: &Image) -> Vector<i64> {
+    var out: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < __nexa_vec_len_i64(&image.pixels) {
+        __nexa_vec_push_i64(&mut out, __nexa_vec_get_i64(&image.pixels, i));
+        i += 1;
+    }
+    return out;
+}
+
+// A grayscale copy: r = g = b = (299r + 587g + 114b) / 1000
+// (ITU-R BT.601 luma, integer arithmetic), alpha unchanged.
+pub fn to_grayscale(image: &Image) -> Image {
+    var pixels = copy_pixels(image);
+    var i: i64 = 0;
+    while i + 3 < __nexa_vec_len_i64(&pixels) {
+        let r = __nexa_vec_get_i64(&pixels, i);
+        let g = __nexa_vec_get_i64(&pixels, i + 1);
+        let b = __nexa_vec_get_i64(&pixels, i + 2);
+        let gray = (299 * r + 587 * g + 114 * b) / 1000;
+        __nexa_vec_set_i64(&mut pixels, i, gray);
+        __nexa_vec_set_i64(&mut pixels, i + 1, gray);
+        __nexa_vec_set_i64(&mut pixels, i + 2, gray);
+        i += 4;
+    }
+    return Image { width: image.width, height: image.height, pixels: pixels };
+}
+
+// A left-right mirrored copy.
+pub fn flip_horizontal(image: &Image) -> Image {
+    var pixels = copy_pixels(image);
+    var y: i64 = 0;
+    while y < image.height {
+        var x: i64 = 0;
+        while x < image.width {
+            let from = (y * image.width + (image.width - 1 - x)) * 4;
+            let to = (y * image.width + x) * 4;
+            var c: i64 = 0;
+            while c < 4 {
+                __nexa_vec_set_i64(&mut pixels, to + c, __nexa_vec_get_i64(&image.pixels, from + c));
+                c += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return Image { width: image.width, height: image.height, pixels: pixels };
+}
+
+// A top-bottom mirrored copy.
+pub fn flip_vertical(image: &Image) -> Image {
+    var pixels = copy_pixels(image);
+    var y: i64 = 0;
+    while y < image.height {
+        let from_row = (image.height - 1 - y) * image.width * 4;
+        let to_row = y * image.width * 4;
+        var i: i64 = 0;
+        while i < image.width * 4 {
+            __nexa_vec_set_i64(&mut pixels, to_row + i, __nexa_vec_get_i64(&image.pixels, from_row + i));
+            i += 1;
+        }
+        y += 1;
+    }
+    return Image { width: image.width, height: image.height, pixels: pixels };
+}
+
+// Nearest-neighbor resize to `width` x `height` (no filtering, so
+// upscaling is blocky and downscaling can alias).
+pub fn resize_nearest(image: &Image, width: i64, height: i64) -> Result<Image, String> {
+    match check_dimensions(width, height) {
+        Some(message) => {
+            return Err(message);
+        }
+        None => {}
+    }
+    if image.width < 1 || image.height < 1 {
+        return Err("source image has no pixels");
+    }
+    var pixels: Vector<i64> = [];
+    var y: i64 = 0;
+    while y < height {
+        let source_y = y * image.height / height;
+        var x: i64 = 0;
+        while x < width {
+            let source_x = x * image.width / width;
+            let from = (source_y * image.width + source_x) * 4;
+            var c: i64 = 0;
+            while c < 4 {
+                __nexa_vec_push_i64(&mut pixels, __nexa_vec_get_i64(&image.pixels, from + c));
+                c += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return Ok(Image { width: width, height: height, pixels: pixels });
+}
+
+// ------------------------------------------------------------------
+// Byte helpers
+// ------------------------------------------------------------------
+
+fn byte_at(bytes: &Vector<i64>, index: i64) -> i64 {
+    if index < 0 || index >= __nexa_vec_len_i64(bytes) {
+        return -1;
+    }
+    return __nexa_vec_get_i64(bytes, index);
+}
+
+fn u32be(bytes: &Vector<i64>, index: i64) -> i64 {
+    let b0 = byte_at(bytes, index);
+    let b1 = byte_at(bytes, index + 1);
+    let b2 = byte_at(bytes, index + 2);
+    let b3 = byte_at(bytes, index + 3);
+    if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 {
+        return -1;
+    }
+    return b0 << 24 | b1 << 16 | b2 << 8 | b3;
+}
+
+fn push_u32be(out: &mut Vector<i64>, value: i64) {
+    __nexa_vec_push_i64(out, value >> 24 & 255);
+    __nexa_vec_push_i64(out, value >> 16 & 255);
+    __nexa_vec_push_i64(out, value >> 8 & 255);
+    __nexa_vec_push_i64(out, value & 255);
+}
+
+fn slice(bytes: &Vector<i64>, start: i64, count: i64) -> Vector<i64> {
+    var out: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < count {
+        __nexa_vec_push_i64(&mut out, __nexa_vec_get_i64(bytes, start + i));
+        i += 1;
+    }
+    return out;
+}
+
+// CRC-32 (IEEE, the PNG polynomial) over bytes[start..start+count],
+// returned as an unsigned 32-bit value in an i64.
+fn crc32_range(bytes: &Vector<i64>, start: i64, count: i64) -> i64 {
+    var table: Vector<i64> = [];
+    var n: i64 = 0;
+    while n < 256 {
+        var c = n;
+        var k: i64 = 0;
+        while k < 8 {
+            if c & 1 != 0 {
+                c = 3988292384 ^ c >> 1;
+            } else {
+                c = c >> 1;
+            }
+            k += 1;
+        }
+        __nexa_vec_push_i64(&mut table, c);
+        n += 1;
+    }
+    var crc: i64 = 4294967295;
+    var i: i64 = 0;
+    while i < count {
+        let index = crc ^ __nexa_vec_get_i64(bytes, start + i) & 255;
+        crc = __nexa_vec_get_i64(&table, index) ^ crc >> 8;
+        i += 1;
+    }
+    return crc ^ 4294967295;
+}
+
+fn adler32(bytes: &Vector<i64>) -> i64 {
+    var a: i64 = 1;
+    var b: i64 = 0;
+    var i: i64 = 0;
+    while i < __nexa_vec_len_i64(bytes) {
+        a = (a + __nexa_vec_get_i64(bytes, i)) % 65521;
+        b = (b + a) % 65521;
+        i += 1;
+    }
+    return b << 16 | a;
+}
+
+// ------------------------------------------------------------------
+// Encoding
+// ------------------------------------------------------------------
+
+fn push_chunk(out: &mut Vector<i64>, kind: &String, data: &Vector<i64>) {
+    push_u32be(out, __nexa_vec_len_i64(data));
+    let crc_start = __nexa_vec_len_i64(out);
+    var i: i64 = 0;
+    while i < 4 {
+        __nexa_vec_push_i64(out, __nexa_str_char_at(kind, i));
+        i += 1;
+    }
+    i = 0;
+    while i < __nexa_vec_len_i64(data) {
+        __nexa_vec_push_i64(out, __nexa_vec_get_i64(data, i));
+        i += 1;
+    }
+    let crc = crc32_range(out, crc_start, 4 + __nexa_vec_len_i64(data));
+    push_u32be(out, crc);
+}
+
+// Encode as an RGBA8 PNG (stored deflate blocks; see the module
+// header for the size trade-off).
+pub fn encode_png(image: &Image) -> Result<Vector<i64>, String> {
+    match check_dimensions(image.width, image.height) {
+        Some(message) => {
+            return Err(message);
+        }
+        None => {}
+    }
+    if __nexa_vec_len_i64(&image.pixels) != image.width * image.height * 4 {
+        return Err("pixel vector length does not match image dimensions");
+    }
+    var i: i64 = 0;
+    while i < __nexa_vec_len_i64(&image.pixels) {
+        if !check_channel(__nexa_vec_get_i64(&image.pixels, i)) {
+            return Err("channel values must be in 0..255");
+        }
+        i += 1;
+    }
+    // Raw scanlines: filter byte 0 before each row.
+    var raw: Vector<i64> = [];
+    var y: i64 = 0;
+    while y < image.height {
+        __nexa_vec_push_i64(&mut raw, 0);
+        var x: i64 = 0;
+        while x < image.width * 4 {
+            __nexa_vec_push_i64(&mut raw, __nexa_vec_get_i64(&image.pixels, y * image.width * 4 + x));
+            x += 1;
+        }
+        y += 1;
+    }
+    // zlib stream: header 0x78 0x01, stored blocks of at most
+    // 65535 bytes, Adler-32 of the raw data.
+    var idat: Vector<i64> = [];
+    __nexa_vec_push_i64(&mut idat, 120);
+    __nexa_vec_push_i64(&mut idat, 1);
+    var pos: i64 = 0;
+    let raw_len = __nexa_vec_len_i64(&raw);
+    while true {
+        var block = raw_len - pos;
+        if block > 65535 {
+            block = 65535;
+        }
+        let last = pos + block >= raw_len;
+        if last {
+            __nexa_vec_push_i64(&mut idat, 1);
+        } else {
+            __nexa_vec_push_i64(&mut idat, 0);
+        }
+        __nexa_vec_push_i64(&mut idat, block & 255);
+        __nexa_vec_push_i64(&mut idat, block >> 8 & 255);
+        let complement = block ^ 65535;
+        __nexa_vec_push_i64(&mut idat, complement & 255);
+        __nexa_vec_push_i64(&mut idat, complement >> 8 & 255);
+        var k: i64 = 0;
+        while k < block {
+            __nexa_vec_push_i64(&mut idat, __nexa_vec_get_i64(&raw, pos + k));
+            k += 1;
+        }
+        pos += block;
+        if last {
+            break;
+        }
+    }
+    push_u32be(&mut idat, adler32(&raw));
+
+    var out: Vector<i64> = [137, 80, 78, 71, 13, 10, 26, 10];
+    var ihdr: Vector<i64> = [];
+    push_u32be(&mut ihdr, image.width);
+    push_u32be(&mut ihdr, image.height);
+    __nexa_vec_push_i64(&mut ihdr, 8);
+    // bit depth
+    __nexa_vec_push_i64(&mut ihdr, 6);
+    // color type RGBA
+    __nexa_vec_push_i64(&mut ihdr, 0);
+    // compression
+    __nexa_vec_push_i64(&mut ihdr, 0);
+    // filter
+    __nexa_vec_push_i64(&mut ihdr, 0);
+    // interlace: none
+    push_chunk(&mut out, &"IHDR", &ihdr);
+    push_chunk(&mut out, &"IDAT", &idat);
+    var empty: Vector<i64> = [];
+    push_chunk(&mut out, &"IEND", &empty);
+    return Ok(out);
+}
+
+pub fn save_png(image: &Image, path: &String) -> Result<Unit, String> {
+    match encode_png(image) {
+        Ok(bytes) => __nexa_fs_write_bytes(path, &bytes),
+        Err(message) => Err(message),
+    }
+}
+
+// ------------------------------------------------------------------
+// Decoding
+// ------------------------------------------------------------------
+
+struct Header {
+    width: i64,
+    height: i64,
+    depth: i64,
+    color_type: i64,
+    interlace: i64,
+}
+
+fn channels_of(color_type: i64) -> i64 {
+    if color_type == 0 || color_type == 3 {
+        return 1;
+    }
+    if color_type == 2 {
+        return 3;
+    }
+    if color_type == 4 {
+        return 2;
+    }
+    if color_type == 6 {
+        return 4;
+    }
+    return 0;
+}
+
+fn depth_allowed(color_type: i64, depth: i64) -> bool {
+    if color_type == 0 {
+        return depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16;
+    }
+    if color_type == 3 {
+        return depth == 1 || depth == 2 || depth == 4 || depth == 8;
+    }
+    return depth == 8 || depth == 16;
+}
+
+// One sample of `depth` bits from a packed scanline, big-endian
+// bit order as PNG stores sub-byte samples.
+fn sample_at(row: &Vector<i64>, bit_pos: i64, depth: i64) -> i64 {
+    if depth == 8 {
+        return __nexa_vec_get_i64(row, bit_pos / 8);
+    }
+    if depth == 16 {
+        let index = bit_pos / 8;
+        return __nexa_vec_get_i64(row, index) << 8 | __nexa_vec_get_i64(row, index + 1);
+    }
+    let byte = __nexa_vec_get_i64(row, bit_pos / 8);
+    let shift = 8 - depth - bit_pos % 8;
+    return byte >> shift & (1 << depth) - 1;
+}
+
+// Scale a raw sample to 0..255.
+fn scale_sample(value: i64, depth: i64) -> i64 {
+    if depth == 8 {
+        return value;
+    }
+    if depth == 16 {
+        return value >> 8;
+    }
+    return value * 255 / ((1 << depth) - 1);
+}
+
+fn paeth(a: i64, b: i64, c: i64) -> i64 {
+    let p = a + b - c;
+    var pa = p - a;
+    if pa < 0 {
+        pa = -pa;
+    }
+    var pb = p - b;
+    if pb < 0 {
+        pb = -pb;
+    }
+    var pc = p - c;
+    if pc < 0 {
+        pc = -pc;
+    }
+    if pa <= pb && pa <= pc {
+        return a;
+    }
+    if pb <= pc {
+        return b;
+    }
+    return c;
+}
+
+// Adam7 pass geometry: (x start, y start, x step, y step) per
+// pass, or the single trivial pass for non-interlaced images.
+fn pass_geometry(interlace: i64, pass: i64) -> Vector<i64> {
+    if interlace == 0 {
+        return [0, 0, 1, 1];
+    }
+    if pass == 0 {
+        return [0, 0, 8, 8];
+    }
+    if pass == 1 {
+        return [4, 0, 8, 8];
+    }
+    if pass == 2 {
+        return [0, 4, 4, 8];
+    }
+    if pass == 3 {
+        return [2, 0, 4, 4];
+    }
+    if pass == 4 {
+        return [0, 2, 2, 4];
+    }
+    if pass == 5 {
+        return [1, 0, 2, 2];
+    }
+    return [0, 1, 1, 2];
+}
+
+fn pass_size(total: i64, start: i64, step: i64) -> i64 {
+    if total <= start {
+        return 0;
+    }
+    return (total - start + step - 1) / step;
+}
+
+struct PngParts {
+    header: Header,
+    palette: Vector<i64>,
+    transparency: Vector<i64>,
+    idat: Vector<i64>,
+}
+
+fn chunk_kind(bytes: &Vector<i64>, index: i64) -> String {
+    var kind: String = "";
+    var i: i64 = 0;
+    while i < 4 {
+        let code = byte_at(bytes, index + i);
+        if code < 0 {
+            return "";
+        }
+        kind = __nexa_str_concat(&kind, &__nexa_char_to_string(code as char));
+        i += 1;
+    }
+    return kind;
+}
+
+fn parse_chunks(bytes: &Vector<i64>) -> Result<PngParts, String> {
+    let len = __nexa_vec_len_i64(bytes);
+    let signature: Vector<i64> = [137, 80, 78, 71, 13, 10, 26, 10];
+    if len < 8 {
+        return Err("not a PNG file (too small)");
+    }
+    var i: i64 = 0;
+    while i < 8 {
+        if __nexa_vec_get_i64(bytes, i) != __nexa_vec_get_i64(&signature, i) {
+            return Err("not a PNG file (bad signature)");
+        }
+        i += 1;
+    }
+    var header = Header { width: 0, height: 0, depth: 0, color_type: -1, interlace: 0 };
+    var palette: Vector<i64> = [];
+    var transparency: Vector<i64> = [];
+    var idat: Vector<i64> = [];
+    var seen_ihdr = false;
+    var seen_plte = false;
+    var seen_trns = false;
+    var seen_idat = false;
+    var seen_iend = false;
+    var pos: i64 = 8;
+    while pos + 8 <= len {
+        let chunk_len = u32be(bytes, pos);
+        if chunk_len < 0 || chunk_len > 2147483647 {
+            return Err("corrupt PNG (chunk length out of range)");
+        }
+        if pos + 12 + chunk_len > len {
+            return Err("corrupt PNG (chunk truncated)");
+        }
+        let kind = chunk_kind(bytes, pos + 4);
+        let data_start = pos + 8;
+        let stored_crc = u32be(bytes, data_start + chunk_len);
+        if crc32_range(bytes, pos + 4, 4 + chunk_len) != stored_crc {
+            return Err(__nexa_str_concat(&"corrupt PNG (CRC-32 mismatch in ", &__nexa_str_concat(&kind, &" chunk)")));
+        }
+        if !seen_ihdr && kind != "IHDR" {
+            return Err("corrupt PNG (first chunk is not IHDR)");
+        }
+        if kind == "IHDR" {
+            if seen_ihdr {
+                return Err("corrupt PNG (duplicate IHDR)");
+            }
+            if chunk_len != 13 {
+                return Err("corrupt PNG (IHDR length is not 13)");
+            }
+            header.width = u32be(bytes, data_start);
+            header.height = u32be(bytes, data_start + 4);
+            header.depth = byte_at(bytes, data_start + 8);
+            header.color_type = byte_at(bytes, data_start + 9);
+            let compression = byte_at(bytes, data_start + 10);
+            let filter = byte_at(bytes, data_start + 11);
+            header.interlace = byte_at(bytes, data_start + 12);
+            if compression != 0 || filter != 0 {
+                return Err("unsupported PNG compression/filter method");
+            }
+            if header.interlace != 0 && header.interlace != 1 {
+                return Err("unsupported PNG interlace method");
+            }
+            if channels_of(header.color_type) == 0 {
+                return Err(__nexa_str_concat(&"unsupported PNG color type ", &__nexa_int_to_string(header.color_type)));
+            }
+            if !depth_allowed(header.color_type, header.depth) {
+                return Err("unsupported PNG bit depth for its color type");
+            }
+            match check_dimensions(header.width, header.height) {
+                Some(message) => {
+                    return Err(message);
+                }
+                None => {}
+            }
+            seen_ihdr = true;
+        } else if kind == "PLTE" {
+            if seen_plte {
+                return Err("corrupt PNG (duplicate PLTE)");
+            }
+            if seen_idat {
+                return Err("corrupt PNG (PLTE after IDAT)");
+            }
+            if chunk_len % 3 != 0 || chunk_len == 0 || chunk_len / 3 > 256 {
+                return Err("corrupt PNG (bad PLTE length)");
+            }
+            palette = slice(bytes, data_start, chunk_len);
+            seen_plte = true;
+        } else if kind == "tRNS" {
+            if seen_trns {
+                return Err("corrupt PNG (duplicate tRNS)");
+            }
+            if seen_idat {
+                return Err("corrupt PNG (tRNS after IDAT)");
+            }
+            transparency = slice(bytes, data_start, chunk_len);
+            seen_trns = true;
+        } else if kind == "IDAT" {
+            seen_idat = true;
+            if __nexa_vec_len_i64(&idat) + chunk_len > 67108864 {
+                return Err("PNG compressed data over 64 MiB is not supported");
+            }
+            var k: i64 = 0;
+            while k < chunk_len {
+                __nexa_vec_push_i64(&mut idat, __nexa_vec_get_i64(bytes, data_start + k));
+                k += 1;
+            }
+        } else if kind == "IEND" {
+            seen_iend = true;
+            break;
+        } else {
+            // Unknown chunk: critical (uppercase first letter) is
+            // an error, ancillary is ignored.
+            let first = byte_at(bytes, pos + 4);
+            if first >= 65 && first <= 90 {
+                return Err(__nexa_str_concat(&"unsupported critical PNG chunk ", &kind));
+            }
+        }
+        pos += 12 + chunk_len;
+    }
+    if !seen_ihdr {
+        return Err("corrupt PNG (no IHDR)");
+    }
+    if !seen_idat {
+        return Err("corrupt PNG (no IDAT)");
+    }
+    if !seen_iend {
+        return Err("corrupt PNG (no IEND)");
+    }
+    if header.color_type == 3 && !seen_plte {
+        return Err("corrupt PNG (palette image without PLTE)");
+    }
+    return Ok(PngParts { header: header, palette: palette, transparency: transparency, idat: idat });
+}
+
+fn inflate_zlib(idat: &Vector<i64>, expected: i64) -> Result<Vector<i64>, String> {
+    let len = __nexa_vec_len_i64(idat);
+    if len < 6 {
+        return Err("corrupt PNG (IDAT too small for a zlib stream)");
+    }
+    let cmf = __nexa_vec_get_i64(idat, 0);
+    let flg = __nexa_vec_get_i64(idat, 1);
+    if cmf & 15 != 8 || cmf >> 4 > 7 {
+        return Err("corrupt PNG (bad zlib compression method)");
+    }
+    if (cmf * 256 + flg) % 31 != 0 {
+        return Err("corrupt PNG (bad zlib header check)");
+    }
+    if flg & 32 != 0 {
+        return Err("unsupported PNG (zlib preset dictionary)");
+    }
+    let deflate = slice(idat, 2, len - 6);
+    match inflate(&deflate, expected) {
+        Ok(raw) => {
+            if adler32(&raw) != u32be(idat, len - 4) {
+                return Err("corrupt PNG (Adler-32 mismatch)");
+            }
+            return Ok(raw);
+        }
+        Err(message) => {
+            return Err(message);
+        }
+    }
+}
+
+// Decode PNG bytes to RGBA8 (see the module header for exactly
+// which color types and bit depths are accepted).
+pub fn decode_png(bytes: &Vector<i64>) -> Result<Image, String> {
+    var i: i64 = 0;
+    while i < __nexa_vec_len_i64(bytes) {
+        if !check_channel(__nexa_vec_get_i64(bytes, i)) {
+            return Err("input bytes must be in 0..255");
+        }
+        i += 1;
+    }
+    let parts = parse_chunks(bytes)?;
+    let header = parts.header;
+    let channels = channels_of(header.color_type);
+    let bits_per_pixel = channels * header.depth;
+    let filter_bpp = (bits_per_pixel + 7) / 8;
+    let passes = if header.interlace == 1 { 7 } else { 1 };
+    var expected: i64 = 0;
+    var pass: i64 = 0;
+    while pass < passes {
+        let geometry = pass_geometry(header.interlace, pass);
+        let pw = pass_size(header.width, __nexa_vec_get_i64(&geometry, 0), __nexa_vec_get_i64(&geometry, 2));
+        let ph = pass_size(header.height, __nexa_vec_get_i64(&geometry, 1), __nexa_vec_get_i64(&geometry, 3));
+        if pw > 0 && ph > 0 {
+            expected += ph * (1 + (pw * bits_per_pixel + 7) / 8);
+        }
+        pass += 1;
+    }
+    let raw = inflate_zlib(&parts.idat, expected)?;
+
+    // Transparency values at native depth, -1 when absent.
+    var transparent_gray: i64 = -1;
+    var transparent_r: i64 = -1;
+    var transparent_g: i64 = -1;
+    var transparent_b: i64 = -1;
+    let trns_len = __nexa_vec_len_i64(&parts.transparency);
+    if header.color_type == 0 && trns_len > 0 {
+        if trns_len != 2 {
+            return Err("corrupt PNG (bad tRNS length for grayscale)");
+        }
+        transparent_gray = __nexa_vec_get_i64(&parts.transparency, 0) << 8 | __nexa_vec_get_i64(&parts.transparency, 1);
+    }
+    if header.color_type == 2 && trns_len > 0 {
+        if trns_len != 6 {
+            return Err("corrupt PNG (bad tRNS length for RGB)");
+        }
+        transparent_r = __nexa_vec_get_i64(&parts.transparency, 0) << 8 | __nexa_vec_get_i64(&parts.transparency, 1);
+        transparent_g = __nexa_vec_get_i64(&parts.transparency, 2) << 8 | __nexa_vec_get_i64(&parts.transparency, 3);
+        transparent_b = __nexa_vec_get_i64(&parts.transparency, 4) << 8 | __nexa_vec_get_i64(&parts.transparency, 5);
+    }
+    if header.color_type == 3 && trns_len > __nexa_vec_len_i64(&parts.palette) / 3 {
+        return Err("corrupt PNG (tRNS longer than PLTE)");
+    }
+    if (header.color_type == 4 || header.color_type == 6) && trns_len > 0 {
+        return Err("corrupt PNG (tRNS is not allowed with an alpha channel)");
+    }
+
+    var pixels: Vector<i64> = [];
+    i = 0;
+    while i < header.width * header.height * 4 {
+        __nexa_vec_push_i64(&mut pixels, 0);
+        i += 1;
+    }
+
+    var raw_pos: i64 = 0;
+    pass = 0;
+    while pass < passes {
+        let geometry = pass_geometry(header.interlace, pass);
+        let x_start = __nexa_vec_get_i64(&geometry, 0);
+        let y_start = __nexa_vec_get_i64(&geometry, 1);
+        let x_step = __nexa_vec_get_i64(&geometry, 2);
+        let y_step = __nexa_vec_get_i64(&geometry, 3);
+        let pw = pass_size(header.width, x_start, x_step);
+        let ph = pass_size(header.height, y_start, y_step);
+        if pw > 0 && ph > 0 {
+            let row_bytes = (pw * bits_per_pixel + 7) / 8;
+            var previous: Vector<i64> = [];
+            var z: i64 = 0;
+            while z < row_bytes {
+                __nexa_vec_push_i64(&mut previous, 0);
+                z += 1;
+            }
+            var row_index: i64 = 0;
+            while row_index < ph {
+                let filter = __nexa_vec_get_i64(&raw, raw_pos);
+                if filter > 4 {
+                    return Err(__nexa_str_concat(&"corrupt PNG (unknown row filter ", &__nexa_str_concat(&__nexa_int_to_string(filter), &")")));
+                }
+                var row: Vector<i64> = [];
+                var k: i64 = 0;
+                while k < row_bytes {
+                    let filtered = __nexa_vec_get_i64(&raw, raw_pos + 1 + k);
+                    var left: i64 = 0;
+                    var up_left: i64 = 0;
+                    if k >= filter_bpp {
+                        left = __nexa_vec_get_i64(&row, k - filter_bpp);
+                        up_left = __nexa_vec_get_i64(&previous, k - filter_bpp);
+                    }
+                    let up = __nexa_vec_get_i64(&previous, k);
+                    var predictor: i64 = 0;
+                    if filter == 1 {
+                        predictor = left;
+                    } else if filter == 2 {
+                        predictor = up;
+                    } else if filter == 3 {
+                        predictor = (left + up) / 2;
+                    } else if filter == 4 {
+                        predictor = paeth(left, up, up_left);
+                    }
+                    __nexa_vec_push_i64(&mut row, filtered + predictor & 255);
+                    k += 1;
+                }
+                raw_pos += 1 + row_bytes;
+                let y = y_start + row_index * y_step;
+                var px: i64 = 0;
+                while px < pw {
+                    let x = x_start + px * x_step;
+                    let offset = (y * header.width + x) * 4;
+                    let bit_pos = px * bits_per_pixel;
+                    var r: i64 = 0;
+                    var g: i64 = 0;
+                    var b: i64 = 0;
+                    var a: i64 = 255;
+                    if header.color_type == 3 {
+                        let index = sample_at(&row, bit_pos, header.depth);
+                        if index * 3 + 2 >= __nexa_vec_len_i64(&parts.palette) {
+                            return Err("corrupt PNG (palette index out of range)");
+                        }
+                        r = __nexa_vec_get_i64(&parts.palette, index * 3);
+                        g = __nexa_vec_get_i64(&parts.palette, index * 3 + 1);
+                        b = __nexa_vec_get_i64(&parts.palette, index * 3 + 2);
+                        if index < trns_len {
+                            a = __nexa_vec_get_i64(&parts.transparency, index);
+                        }
+                    } else if header.color_type == 0 {
+                        let sample = sample_at(&row, bit_pos, header.depth);
+                        let gray = scale_sample(sample, header.depth);
+                        r = gray;
+                        g = gray;
+                        b = gray;
+                        if sample == transparent_gray {
+                            a = 0;
+                        }
+                    } else if header.color_type == 4 {
+                        let gray = scale_sample(sample_at(&row, bit_pos, header.depth), header.depth);
+                        r = gray;
+                        g = gray;
+                        b = gray;
+                        a = scale_sample(sample_at(&row, bit_pos + header.depth, header.depth), header.depth);
+                    } else {
+                        let raw_r = sample_at(&row, bit_pos, header.depth);
+                        let raw_g = sample_at(&row, bit_pos + header.depth, header.depth);
+                        let raw_b = sample_at(&row, bit_pos + 2 * header.depth, header.depth);
+                        r = scale_sample(raw_r, header.depth);
+                        g = scale_sample(raw_g, header.depth);
+                        b = scale_sample(raw_b, header.depth);
+                        if header.color_type == 6 {
+                            a = scale_sample(sample_at(&row, bit_pos + 3 * header.depth, header.depth), header.depth);
+                        } else if raw_r == transparent_r && raw_g == transparent_g && raw_b == transparent_b {
+                            a = 0;
+                        }
+                    }
+                    __nexa_vec_set_i64(&mut pixels, offset, r);
+                    __nexa_vec_set_i64(&mut pixels, offset + 1, g);
+                    __nexa_vec_set_i64(&mut pixels, offset + 2, b);
+                    __nexa_vec_set_i64(&mut pixels, offset + 3, a);
+                    px += 1;
+                }
+                previous = row;
+                row_index += 1;
+            }
+        }
+        pass += 1;
+    }
+    return Ok(Image { width: header.width, height: header.height, pixels: pixels });
+}
+
+pub fn load_png(path: &String) -> Result<Image, String> {
+    match __nexa_fs_read_bytes(path) {
+        Ok(bytes) => decode_png(&bytes),
+        Err(message) => Err(message),
+    }
+}
+
+// ------------------------------------------------------------------
+// Inflate (RFC 1951 deflate decompression). The same algorithm as
+// std::zip's private inflater, duplicated because module-private
+// items are not importable; `expected` is the exact uncompressed
+// size and caps the output.
+// ------------------------------------------------------------------
+
+struct BitReader {
+    data: Vector<i64>,
+    pos: i64,
+    bitbuf: i64,
+    bitcnt: i64,
+    failed: bool,
+}
+
+fn read_bits(reader: &mut BitReader, count: i64) -> i64 {
+    while reader.bitcnt < count {
+        if reader.pos >= __nexa_vec_len_i64(&reader.data) {
+            reader.failed = true;
+            return 0;
+        }
+        reader.bitbuf = reader.bitbuf | __nexa_vec_get_i64(&reader.data, reader.pos) << reader.bitcnt;
+        reader.pos += 1;
+        reader.bitcnt += 8;
+    }
+    let value = reader.bitbuf & (1 << count) - 1;
+    reader.bitbuf = reader.bitbuf >> count;
+    reader.bitcnt -= count;
+    return value;
+}
+
+struct Huffman {
+    counts: Vector<i64>,
+    symbols: Vector<i64>,
+    // 0 = complete code, >0 = incomplete, <0 = over-subscribed.
+    left: i64,
+    coded: i64,
+}
+
+fn huffman_build(lengths: &Vector<i64>, start: i64, count: i64) -> Huffman {
+    var counts: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < 16 {
+        __nexa_vec_push_i64(&mut counts, 0);
+        i += 1;
+    }
+    i = 0;
+    while i < count {
+        let len = __nexa_vec_get_i64(lengths, start + i);
+        let current = __nexa_vec_get_i64(&counts, len);
+        __nexa_vec_set_i64(&mut counts, len, current + 1);
+        i += 1;
+    }
+    let coded = count - __nexa_vec_get_i64(&counts, 0);
+    var left: i64 = 1;
+    var len: i64 = 1;
+    while len < 16 {
+        left = left << 1;
+        left -= __nexa_vec_get_i64(&counts, len);
+        if left < 0 {
+            break;
+        }
+        len += 1;
+    }
+    var offsets: Vector<i64> = [];
+    i = 0;
+    while i < 16 {
+        __nexa_vec_push_i64(&mut offsets, 0);
+        i += 1;
+    }
+    len = 1;
+    while len < 15 {
+        let next_offset = __nexa_vec_get_i64(&offsets, len) + __nexa_vec_get_i64(&counts, len);
+        __nexa_vec_set_i64(&mut offsets, len + 1, next_offset);
+        len += 1;
+    }
+    var symbols: Vector<i64> = [];
+    i = 0;
+    while i < count {
+        __nexa_vec_push_i64(&mut symbols, 0);
+        i += 1;
+    }
+    i = 0;
+    while i < count {
+        let symbol_len = __nexa_vec_get_i64(lengths, start + i);
+        if symbol_len != 0 {
+            let offset = __nexa_vec_get_i64(&offsets, symbol_len);
+            __nexa_vec_set_i64(&mut symbols, offset, i);
+            __nexa_vec_set_i64(&mut offsets, symbol_len, offset + 1);
+        }
+        i += 1;
+    }
+    if coded == 0 {
+        left = 0;
+    }
+    return Huffman { counts: counts, symbols: symbols, left: left, coded: coded };
+}
+
+fn huffman_usable(huffman: &Huffman) -> bool {
+    if huffman.left < 0 {
+        return false;
+    }
+    if huffman.left > 0 && huffman.coded != 1 {
+        return false;
+    }
+    return true;
+}
+
+fn huffman_decode(reader: &mut BitReader, huffman: &Huffman) -> i64 {
+    var code: i64 = 0;
+    var first: i64 = 0;
+    var index: i64 = 0;
+    var len: i64 = 1;
+    while len < 16 {
+        code = code | read_bits(reader, 1);
+        if reader.failed {
+            return -1;
+        }
+        let count = __nexa_vec_get_i64(&huffman.counts, len);
+        if code - count < first {
+            return __nexa_vec_get_i64(&huffman.symbols, index + code - first);
+        }
+        index += count;
+        first = first + count << 1;
+        code = code << 1;
+        len += 1;
+    }
+    return -1;
+}
+
+fn length_bases() -> Vector<i64> {
+    return [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+}
+
+fn length_extra() -> Vector<i64> {
+    return [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+}
+
+fn dist_bases() -> Vector<i64> {
+    return [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+}
+
+fn dist_extra() -> Vector<i64> {
+    return [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+}
+
+fn inflate_block(reader: &mut BitReader, out: &mut Vector<i64>, expected: i64, lit: &Huffman, dist: &Huffman) -> bool {
+    let bases = length_bases();
+    let extras = length_extra();
+    let dists = dist_bases();
+    let dist_extras = dist_extra();
+    while true {
+        let symbol = huffman_decode(reader, lit);
+        if symbol < 0 {
+            return false;
+        }
+        if symbol < 256 {
+            __nexa_vec_push_i64(out, symbol);
+            if __nexa_vec_len_i64(out) > expected {
+                return false;
+            }
+        } else if symbol == 256 {
+            return true;
+        } else {
+            if symbol > 285 {
+                return false;
+            }
+            let length_index = symbol - 257;
+            var length = __nexa_vec_get_i64(&bases, length_index);
+            let extra = __nexa_vec_get_i64(&extras, length_index);
+            if extra > 0 {
+                length += read_bits(reader, extra);
+            }
+            let dist_symbol = huffman_decode(reader, dist);
+            if dist_symbol < 0 || dist_symbol > 29 {
+                return false;
+            }
+            var distance = __nexa_vec_get_i64(&dists, dist_symbol);
+            let dist_extra_bits = __nexa_vec_get_i64(&dist_extras, dist_symbol);
+            if dist_extra_bits > 0 {
+                distance += read_bits(reader, dist_extra_bits);
+            }
+            if reader.failed || distance > __nexa_vec_len_i64(out) {
+                return false;
+            }
+            var copied: i64 = 0;
+            while copied < length {
+                let from = __nexa_vec_len_i64(out) - distance;
+                __nexa_vec_push_i64(out, __nexa_vec_get_i64(out, from));
+                copied += 1;
+            }
+            if __nexa_vec_len_i64(out) > expected {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+fn fixed_tables() -> Vector<Huffman> {
+    var lit_lengths: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < 288 {
+        if i < 144 {
+            __nexa_vec_push_i64(&mut lit_lengths, 8);
+        } else if i < 256 {
+            __nexa_vec_push_i64(&mut lit_lengths, 9);
+        } else if i < 280 {
+            __nexa_vec_push_i64(&mut lit_lengths, 7);
+        } else {
+            __nexa_vec_push_i64(&mut lit_lengths, 8);
+        }
+        i += 1;
+    }
+    var dist_lengths: Vector<i64> = [];
+    i = 0;
+    while i < 32 {
+        __nexa_vec_push_i64(&mut dist_lengths, 5);
+        i += 1;
+    }
+    var tables: Vector<Huffman> = [];
+    __nexa_vec_push(&mut tables, huffman_build(&lit_lengths, 0, 288));
+    __nexa_vec_push(&mut tables, huffman_build(&dist_lengths, 0, 32));
+    return tables;
+}
+
+fn dynamic_tables(reader: &mut BitReader) -> Vector<Huffman> {
+    var tables: Vector<Huffman> = [];
+    let hlit = read_bits(reader, 5) + 257;
+    let hdist = read_bits(reader, 5) + 1;
+    let hclen = read_bits(reader, 4) + 4;
+    if reader.failed || hlit > 286 || hdist > 30 {
+        return tables;
+    }
+    let order: Vector<i64> = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    var code_lengths: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < 19 {
+        __nexa_vec_push_i64(&mut code_lengths, 0);
+        i += 1;
+    }
+    i = 0;
+    while i < hclen {
+        let index = __nexa_vec_get_i64(&order, i);
+        __nexa_vec_set_i64(&mut code_lengths, index, read_bits(reader, 3));
+        i += 1;
+    }
+    let code_huffman = huffman_build(&code_lengths, 0, 19);
+    if reader.failed || !huffman_usable(&code_huffman) || code_huffman.coded == 0 {
+        return tables;
+    }
+    let total = hlit + hdist;
+    var lengths: Vector<i64> = [];
+    i = 0;
+    while i < total {
+        __nexa_vec_push_i64(&mut lengths, 0);
+        i += 1;
+    }
+    var index: i64 = 0;
+    while index < total {
+        let symbol = huffman_decode(reader, &code_huffman);
+        if symbol < 0 {
+            return tables;
+        }
+        if symbol < 16 {
+            __nexa_vec_set_i64(&mut lengths, index, symbol);
+            index += 1;
+        } else if symbol == 16 {
+            if index == 0 {
+                return tables;
+            }
+            let previous = __nexa_vec_get_i64(&lengths, index - 1);
+            let repeat = 3 + read_bits(reader, 2);
+            if index + repeat > total {
+                return tables;
+            }
+            var k: i64 = 0;
+            while k < repeat {
+                __nexa_vec_set_i64(&mut lengths, index, previous);
+                index += 1;
+                k += 1;
+            }
+        } else if symbol == 17 {
+            let repeat = 3 + read_bits(reader, 3);
+            if index + repeat > total {
+                return tables;
+            }
+            index += repeat;
+        } else {
+            let repeat = 11 + read_bits(reader, 7);
+            if index + repeat > total {
+                return tables;
+            }
+            index += repeat;
+        }
+        if reader.failed {
+            return tables;
+        }
+    }
+    if __nexa_vec_get_i64(&lengths, 256) == 0 {
+        return tables;
+    }
+    let lit = huffman_build(&lengths, 0, hlit);
+    let dist = huffman_build(&lengths, hlit, hdist);
+    if !huffman_usable(&lit) || !huffman_usable(&dist) {
+        return tables;
+    }
+    __nexa_vec_push(&mut tables, lit);
+    __nexa_vec_push(&mut tables, dist);
+    return tables;
+}
+
+fn inflate(data: &Vector<i64>, expected: i64) -> Result<Vector<i64>, String> {
+    var reader = BitReader { data: slice(data, 0, __nexa_vec_len_i64(data)), pos: 0, bitbuf: 0, bitcnt: 0, failed: false };
+    var out: Vector<i64> = [];
+    while true {
+        let final_block = read_bits(&mut reader, 1);
+        let block_type = read_bits(&mut reader, 2);
+        if reader.failed {
+            return Err("corrupt PNG (deflate stream ends early)");
+        }
+        if block_type == 0 {
+            let drop = reader.bitcnt % 8;
+            reader.bitbuf = reader.bitbuf >> drop;
+            reader.bitcnt -= drop;
+            let length = read_bits(&mut reader, 16);
+            let complement = read_bits(&mut reader, 16);
+            if reader.failed || length != complement ^ 65535 {
+                return Err("corrupt PNG (bad stored deflate block)");
+            }
+            var i: i64 = 0;
+            while i < length {
+                __nexa_vec_push_i64(&mut out, read_bits(&mut reader, 8));
+                i += 1;
+            }
+            if reader.failed || __nexa_vec_len_i64(&out) > expected {
+                return Err("corrupt PNG (stored deflate block overruns)");
+            }
+        } else if block_type == 1 || block_type == 2 {
+            var tables: Vector<Huffman> = [];
+            if block_type == 1 {
+                tables = fixed_tables();
+            } else {
+                tables = dynamic_tables(&mut reader);
+            }
+            if __nexa_vec_len(&tables) != 2 {
+                return Err("corrupt PNG (bad deflate Huffman tables)");
+            }
+            if !inflate_block(&mut reader, &mut out, expected, &tables[0], &tables[1]) {
+                return Err("corrupt PNG (deflate stream is invalid)");
+            }
+        } else {
+            return Err("corrupt PNG (reserved deflate block type)");
+        }
+        if final_block == 1 {
+            break;
+        }
+    }
+    if __nexa_vec_len_i64(&out) != expected {
+        return Err("corrupt PNG (inflated size does not match IHDR)");
+    }
+    return Ok(out);
+}

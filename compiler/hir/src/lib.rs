@@ -36,7 +36,9 @@ use nexa_parser::ast::{
     Path, Pattern as AstPattern, PatternKind as AstPatternKind, Program as AstProgram,
     StmtKind as AstStmtKind, Type as AstType, TypeKind as AstTypeKind, UnaryOp,
 };
-use nexa_semantic::{DefinitionInfo, FunctionInfo, SemanticResult, Ty, VariantInfo};
+use nexa_semantic::{
+    DefinitionInfo, DynCoercionKind, FunctionInfo, SemanticResult, Ty, VariantInfo,
+};
 use nexa_source::Span;
 use std::collections::HashMap;
 
@@ -348,6 +350,9 @@ pub enum ExprKind {
     Spawn {
         function: String,
         args: Vec<Expr>,
+        /// `lazy worker(args)`: build a `Future<T>` without
+        /// starting the task; `await`/`.spawn()` starts it.
+        lazy: bool,
     },
     SpawnExpr(Box<Expr>),
     Await(Box<Expr>),
@@ -368,15 +373,19 @@ pub enum ExprKind {
         /// (recursive closure); backends patch it after creation.
         recursive_capture: Option<usize>,
     },
-    /// `&Concrete` coerced to `&dyn Trait`: build the fat pointer
+    /// Trait-object coercion: build the fat pointer
     /// `{ data, vtable }`. `methods` are the concrete
     /// `Type::method` targets in trait declaration order; empty
-    /// with a `dyn` concrete type is a `&mut dyn` -> `&dyn` reborrow.
+    /// for reborrows (`&mut dyn` -> `&dyn`, `&Box<dyn>` -> `&dyn`),
+    /// where the fat pointer is copied. `kind` distinguishes
+    /// borrowing in place, moving into a fresh `Box` allocation,
+    /// and borrowing through a box.
     DynCoerce {
         value: Box<Expr>,
         trait_name: String,
         concrete_ty: Ty,
         methods: Vec<String>,
+        kind: DynCoercionKind,
     },
     /// Method call through a trait object: dispatch via vtable slot.
     VirtualCall {
@@ -418,6 +427,18 @@ pub enum PatternKind {
         index: usize,
         fields: Vec<Pattern>,
     },
+    /// Struct destructuring: (field index, sub-pattern) pairs.
+    Struct {
+        fields: Vec<(usize, Pattern)>,
+    },
+    /// Tuple destructuring, fields in order.
+    Tuple {
+        fields: Vec<Pattern>,
+    },
+    /// Or-pattern: matches when any alternative matches. Binding
+    /// locals are shared across alternatives (semantic analysis
+    /// requires identical binding names/types).
+    Or(Vec<Pattern>),
     Const(Constant),
 }
 
@@ -437,6 +458,8 @@ pub fn lower(program: &AstProgram, semantic: &SemanticResult) -> Program {
         pending: Vec::new(),
         current_generics: Vec::new(),
         capture_scopes: Vec::new(),
+        pattern_record: Vec::new(),
+        pattern_reuse: Vec::new(),
     };
     let mut items = Vec::new();
     for item in &program.items {
@@ -541,6 +564,12 @@ struct Lowerer<'a> {
     /// Capture maps of the lifted closures being lowered, innermost
     /// last. Locals shadow captures of the same name.
     capture_scopes: Vec<HashMap<String, CaptureBinding>>,
+    /// Or-pattern binding bookkeeping: while lowering the first
+    /// alternative of an or-pattern, created binding locals are
+    /// recorded here; later alternatives reuse them via
+    /// `pattern_reuse` so the arm body sees one local per name.
+    pattern_record: Vec<HashMap<String, LocalId>>,
+    pattern_reuse: Vec<HashMap<String, LocalId>>,
 }
 
 impl Lowerer<'_> {
@@ -897,11 +926,17 @@ impl Lowerer<'_> {
                 AstExprKind::Cast { value, .. } => self.lower_expr(value),
                 _ => self.lower_expr_inner(expr),
             };
-            inner.ty = Ty::Reference {
-                mutable: info.mutable || matches!(info.concrete_ty, Ty::Dyn(_)),
-                inner: Box::new(info.concrete_ty.clone()),
+            inner.ty = match info.kind {
+                // The owned value moves into the box allocation.
+                DynCoercionKind::OwnedBox => info.concrete_ty.clone(),
+                DynCoercionKind::Borrow | DynCoercionKind::BorrowBox => Ty::Reference {
+                    mutable: info.mutable || matches!(info.concrete_ty, Ty::Dyn(_)),
+                    inner: Box::new(info.concrete_ty.clone()),
+                },
             };
-            let methods = if matches!(info.concrete_ty, Ty::Dyn(_)) {
+            let methods = if matches!(info.concrete_ty, Ty::Dyn(_))
+                || info.kind == DynCoercionKind::BorrowBox
+            {
                 Vec::new()
             } else {
                 let type_name = type_name_of(&info.concrete_ty);
@@ -913,17 +948,26 @@ impl Lowerer<'_> {
                     _ => Vec::new(),
                 }
             };
-            return Expr {
-                ty: Ty::Reference {
+            let ty = if info.kind == DynCoercionKind::OwnedBox {
+                Ty::Named {
+                    name: "Box".to_owned(),
+                    args: vec![Ty::Dyn(info.trait_name.clone())],
+                }
+            } else {
+                Ty::Reference {
                     mutable: info.mutable,
                     inner: Box::new(Ty::Dyn(info.trait_name.clone())),
-                },
+                }
+            };
+            return Expr {
+                ty,
                 span: expr.span,
                 kind: ExprKind::DynCoerce {
                     value: Box::new(inner),
                     trait_name: info.trait_name,
                     concrete_ty: info.concrete_ty,
                     methods,
+                    kind: info.kind,
                 },
             };
         }
@@ -950,6 +994,10 @@ impl Lowerer<'_> {
             AstExprKind::Path(path) => return self.lower_path(path, ty, span),
             AstExprKind::Array(items) => ExprKind::Aggregate {
                 kind: AggregateKind::Array,
+                fields: items.iter().map(|i| self.lower_expr(i)).collect(),
+            },
+            AstExprKind::Tuple(items) => ExprKind::Aggregate {
+                kind: AggregateKind::Tuple,
                 fields: items.iter().map(|i| self.lower_expr(i)).collect(),
             },
             AstExprKind::StructLiteral { path, fields } => {
@@ -1092,7 +1140,8 @@ impl Lowerer<'_> {
                 value: Box::new(self.lower_expr(value)),
                 to: self.annotation_ty(target),
             },
-            AstExprKind::Spawn(inner) => return self.lower_spawn(inner, ty, span),
+            AstExprKind::Spawn(inner) => return self.lower_spawn(inner, ty, span, false),
+            AstExprKind::Lazy(inner) => return self.lower_spawn(inner, ty, span, true),
             AstExprKind::Closure(closure) => return self.lower_closure(closure, ty, span),
             AstExprKind::Await(inner) => ExprKind::Await(Box::new(self.lower_expr(inner))),
         };
@@ -1767,7 +1816,7 @@ impl Lowerer<'_> {
         }
     }
 
-    fn lower_spawn(&mut self, inner: &AstExpr, ty: Ty, span: Span) -> Expr {
+    fn lower_spawn(&mut self, inner: &AstExpr, ty: Ty, span: Span, lazy: bool) -> Expr {
         if let AstExprKind::Call { callee, args } = &inner.kind {
             if let AstExprKind::Path(path) = &callee.kind {
                 if path.segments.len() == 1 {
@@ -1779,6 +1828,7 @@ impl Lowerer<'_> {
                                 kind: ExprKind::Spawn {
                                     function: path.last().to_owned(),
                                     args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                                    lazy,
                                 },
                                 ty,
                                 span,
@@ -1802,7 +1852,11 @@ impl Lowerer<'_> {
         // Method call: desugar to `Type::method(receiver, args...)`.
         if let AstExprKind::Field { base, name } = &callee.kind {
             let receiver = self.lower_expr(base);
-            if let Ty::Dyn(trait_name) = deref_ty(&receiver.ty) {
+            let dyn_trait = match deref_ty(&receiver.ty) {
+                Ty::Dyn(trait_name) => Some(trait_name),
+                ref ty => ty.box_dyn_trait().map(str::to_owned),
+            };
+            if let Some(trait_name) = dyn_trait {
                 let methods = match self.semantic.definitions.get(&trait_name) {
                     Some(DefinitionInfo::Trait { methods, .. }) => methods.clone(),
                     _ => Vec::new(),
@@ -1820,8 +1874,36 @@ impl Lowerer<'_> {
                         )
                     },
                 );
-                // Normalize `&&dyn` to `&dyn` for dispatch.
-                let receiver = if matches!(&receiver.ty, Ty::Reference { inner, .. } if matches!(&**inner, Ty::Reference { .. }))
+                // An owned box receiver is borrowed for the call
+                // (mutably for `&mut self` methods), so ownership
+                // analysis sees the borrow and rejects aliasing.
+                let receiver = if receiver.ty.is_box_dyn() {
+                    let needs_mut = methods.get(slot).is_some_and(|m| {
+                        matches!(
+                            m.params.first().map(|p| &p.ty),
+                            Some(Ty::Reference { mutable: true, .. })
+                        )
+                    });
+                    match expr_to_place(&receiver) {
+                        Some(place) => Expr {
+                            ty: Ty::Reference {
+                                mutable: needs_mut,
+                                inner: Box::new(receiver.ty.clone()),
+                            },
+                            span: receiver.span,
+                            kind: ExprKind::Borrow {
+                                mutable: needs_mut,
+                                place,
+                            },
+                        },
+                        None => receiver,
+                    }
+                } else {
+                    receiver
+                };
+                // Normalize `&&dyn` to `&dyn`, and `&Box<dyn>` to
+                // the box fat pointer, for dispatch.
+                let receiver = if matches!(&receiver.ty, Ty::Reference { inner, .. } if matches!(&**inner, Ty::Reference { .. }) || inner.is_box_dyn())
                 {
                     let inner_ty = match &receiver.ty {
                         Ty::Reference { inner, .. } => (**inner).clone(),
@@ -1911,6 +1993,18 @@ impl Lowerer<'_> {
             // `await_timeout` consumes the handle like `await` (on
             // timeout the task is cancelled), so the receiver passes
             // by value, not borrowed.
+            if deref_ty(&receiver.ty).is_future() && name.name == "spawn" {
+                let mut all_args = vec![receiver];
+                all_args.extend(args.iter().map(|a| self.lower_expr(a)));
+                return Expr {
+                    kind: ExprKind::Call {
+                        callee: Callee::Builtin("future_spawn".to_owned()),
+                        args: all_args,
+                    },
+                    ty,
+                    span,
+                };
+            }
             if matches!(deref_ty(&receiver.ty), Ty::TaskHandle(_)) && name.name == "await_timeout" {
                 let mut all_args = vec![receiver];
                 all_args.extend(args.iter().map(|a| self.lower_expr(a)));
@@ -2066,6 +2160,7 @@ impl Lowerer<'_> {
                             kind: ExprKind::Spawn {
                                 function: name.to_owned(),
                                 args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                                lazy: false,
                             },
                             ty,
                             span,
@@ -2242,6 +2337,7 @@ impl Lowerer<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn lower_pattern(&mut self, pattern: &AstPattern, scrut_ty: &Ty) -> Pattern {
         let span = pattern.span;
         let kind = match &pattern.kind {
@@ -2278,13 +2374,28 @@ impl Lowerer<'_> {
                         }
                     }
                 }
-                let local = self.new_local(
-                    &ident.name,
-                    scrut_ty.clone(),
-                    false,
-                    LocalKind::Pattern,
-                    span,
-                );
+                // Inside an or-pattern's later alternatives, reuse
+                // the local created by the first alternative.
+                let reused = self
+                    .pattern_reuse
+                    .iter()
+                    .rev()
+                    .find_map(|frame| frame.get(&ident.name).copied());
+                let local = if let Some(local) = reused {
+                    local
+                } else {
+                    let local = self.new_local(
+                        &ident.name,
+                        scrut_ty.clone(),
+                        false,
+                        LocalKind::Pattern,
+                        span,
+                    );
+                    for frame in &mut self.pattern_record {
+                        frame.insert(ident.name.clone(), local);
+                    }
+                    local
+                };
                 self.bind(&ident.name, local, scrut_ty.clone());
                 PatternKind::Binding {
                     local,
@@ -2309,9 +2420,44 @@ impl Lowerer<'_> {
                     fields,
                 }
             }
-            AstPatternKind::IntLiteral(raw) => PatternKind::Const(Constant::Int {
+            AstPatternKind::Struct { path, fields, .. } => {
+                return self.lower_struct_pattern(path, fields, scrut_ty, span);
+            }
+            AstPatternKind::TupleValue(fields) => {
+                let items = match scrut_ty {
+                    Ty::Tuple(items) => items.clone(),
+                    _ => Vec::new(),
+                };
+                let fields = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, field)| {
+                        let field_ty = items.get(i).cloned().unwrap_or(Ty::Unknown);
+                        self.lower_pattern(field, &field_ty)
+                    })
+                    .collect();
+                PatternKind::Tuple { fields }
+            }
+            AstPatternKind::Or(alternatives) => {
+                let mut lowered = Vec::new();
+                for (index, alternative) in alternatives.iter().enumerate() {
+                    if index == 0 {
+                        self.pattern_record.push(HashMap::new());
+                        lowered.push(self.lower_pattern(alternative, scrut_ty));
+                        let frame = self.pattern_record.pop().unwrap_or_default();
+                        self.pattern_reuse.push(frame);
+                    } else {
+                        lowered.push(self.lower_pattern(alternative, scrut_ty));
+                    }
+                }
+                if !alternatives.is_empty() {
+                    self.pattern_reuse.pop();
+                }
+                PatternKind::Or(lowered)
+            }
+            AstPatternKind::IntLiteral { raw, negative } => PatternKind::Const(Constant::Int {
                 magnitude: parse_int_magnitude(raw).unwrap_or(0),
-                negative: false,
+                negative: *negative,
             }),
             AstPatternKind::StringLiteral(value) => {
                 PatternKind::Const(Constant::String(value.clone()))
@@ -2321,6 +2467,77 @@ impl Lowerer<'_> {
         };
         Pattern {
             kind,
+            ty: scrut_ty.clone(),
+            span,
+        }
+    }
+
+    /// Struct pattern `Point { x, y: p, .. }` and struct-variant
+    /// pattern `Shape::Rect { w, .. }` (lowered to a variant pattern
+    /// with wildcards for unmentioned fields).
+    fn lower_struct_pattern(
+        &mut self,
+        path: &Path,
+        fields: &[nexa_parser::ast::FieldPattern],
+        scrut_ty: &Ty,
+        span: Span,
+    ) -> Pattern {
+        let ctor = path.last().to_owned();
+        // Plain struct type?
+        if let Some(DefinitionInfo::Struct {
+            fields: decl,
+            generics,
+            ..
+        }) = self.semantic.definitions.get(&ctor).cloned()
+        {
+            let substitutions: HashMap<String, Ty> = match scrut_ty {
+                Ty::Named { args, .. } => {
+                    generics.iter().cloned().zip(args.iter().cloned()).collect()
+                }
+                _ => HashMap::new(),
+            };
+            let lowered = fields
+                .iter()
+                .filter_map(|field| {
+                    let index = decl.iter().position(|(n, _)| n == &field.name.name)?;
+                    let field_ty = decl[index].1.substitute(&substitutions);
+                    Some((index, self.lower_pattern(&field.pattern, &field_ty)))
+                })
+                .collect();
+            return Pattern {
+                kind: PatternKind::Struct { fields: lowered },
+                ty: scrut_ty.clone(),
+                span,
+            };
+        }
+        // Struct variant of an enum.
+        let (enum_name, index, field_tys) = self.pattern_variant(path, &ctor, scrut_ty);
+        let decl_names: Vec<String> = match self.variant_info(&enum_name, &ctor) {
+            Some(VariantInfo::Struct(decl)) => decl.iter().map(|(n, _)| n.clone()).collect(),
+            _ => Vec::new(),
+        };
+        let mut lowered: Vec<Pattern> = decl_names
+            .iter()
+            .enumerate()
+            .map(|(i, _)| Pattern {
+                kind: PatternKind::Wildcard,
+                ty: field_tys.get(i).cloned().unwrap_or(Ty::Unknown),
+                span,
+            })
+            .collect();
+        for field in fields {
+            if let Some(index) = decl_names.iter().position(|n| n == &field.name.name) {
+                let field_ty = field_tys.get(index).cloned().unwrap_or(Ty::Unknown);
+                lowered[index] = self.lower_pattern(&field.pattern, &field_ty);
+            }
+        }
+        Pattern {
+            kind: PatternKind::Variant {
+                enum_name,
+                variant: ctor,
+                index,
+                fields: lowered,
+            },
             ty: scrut_ty.clone(),
             span,
         }

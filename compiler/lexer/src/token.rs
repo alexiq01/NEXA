@@ -97,6 +97,7 @@ pub enum TokenKind {
     DotDotEq, // ..=
     Question, // ?
     Hash,     // #
+    Dollar,   // $ (macro metavariables)
     LParen,
     RParen,
     LBrace,
@@ -201,6 +202,7 @@ impl TokenKind {
             Self::DotDotEq => "..=",
             Self::Question => "?",
             Self::Hash => "#",
+            Self::Dollar => "$",
             Self::LParen => "(",
             Self::RParen => ")",
             Self::LBrace => "{",

@@ -321,6 +321,9 @@ pub enum ExprKind {
     UnitLiteral,
     Path(Path),
     Array(Vec<Expr>),
+    /// Tuple literal `(a, b)` (at least one element, comma required:
+    /// `(a)` is grouping and `()` is unit).
+    Tuple(Vec<Expr>),
     StructLiteral {
         path: Path,
         fields: Vec<(Ident, Expr)>,
@@ -376,6 +379,11 @@ pub enum ExprKind {
     Unsafe(Block),
     Spawn(Box<Expr>),
     Await(Box<Expr>),
+    /// `lazy worker(args)`: a lazy future. The call's arguments are
+    /// evaluated now, but the async/task function body does not
+    /// start until the resulting `Future<T>` is awaited (or spawned
+    /// with `.spawn()`); dropping it unstarted cancels it.
+    Lazy(Box<Expr>),
     /// `expr as Type` explicit conversion.
     Cast {
         value: Box<Expr>,
@@ -490,12 +498,40 @@ pub enum PatternKind {
     Wildcard,
     /// Binding or unit variant; semantic analysis decides which.
     Name(Ident),
+    /// Variant constructor pattern `Some(p)`, `Shape::Rect(w, h)`.
     Tuple {
         path: Path,
         fields: Vec<Pattern>,
     },
-    IntLiteral(String),
+    /// Struct / struct-variant destructuring:
+    /// `Point { x, y: 0, .. }`, `Shape::Rect { w, .. }`.
+    /// `rest` is the trailing `..` (remaining fields ignored);
+    /// without it every field must be named.
+    Struct {
+        path: Path,
+        fields: Vec<FieldPattern>,
+        rest: bool,
+    },
+    /// Tuple destructuring `(p, q)`; a parenthesized single pattern
+    /// `(p)` is just `p`.
+    TupleValue(Vec<Pattern>),
+    /// Or-pattern `p | q | ...`: matches when any alternative
+    /// matches. Every alternative must bind the same names with the
+    /// same types (checked semantically, `NX0220`).
+    Or(Vec<Pattern>),
+    IntLiteral {
+        raw: String,
+        negative: bool,
+    },
     StringLiteral(String),
     CharLiteral(char),
     BoolLiteral(bool),
+}
+
+/// One `field` / `field: pattern` entry of a struct pattern. A
+/// shorthand `field` binds a variable of the same name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldPattern {
+    pub name: Ident,
+    pub pattern: Pattern,
 }

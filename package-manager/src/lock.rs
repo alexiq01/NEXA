@@ -533,7 +533,7 @@ pub fn package_checksum(package_dir: &Path) -> Result<String, PackageError> {
 /// CRLF -> LF, so checksums are stable across platforms whose git
 /// checkout rewrites line endings. Identity for LF-only input, so
 /// lockfiles generated before this normalization still verify.
-fn normalize_line_endings(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+pub(crate) fn normalize_line_endings(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if !bytes.windows(2).any(|pair| pair == b"\r\n") {
         return std::borrow::Cow::Borrowed(bytes);
     }

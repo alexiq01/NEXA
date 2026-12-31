@@ -89,6 +89,7 @@ fn resolve(dir: &Path, root: &Path) -> Result<nexa_npmx::Resolution, nexa_npmx::
         &ResolveOptions {
             cache_dir: Some(root.join("cache")),
             index: None,
+            ..ResolveOptions::default()
         },
     )
 }

@@ -180,8 +180,10 @@ pub enum Ty {
         params: Vec<Ty>,
         ret: Box<Ty>,
     },
-    /// Trait-object pointee `dyn Trait`; only valid under a reference,
-    /// where the value is a fat pointer `{ data, vtable }`.
+    /// Trait-object pointee `dyn Trait`; only valid under a reference
+    /// (`&dyn Trait`, a fat pointer `{ data, vtable }`) or inside
+    /// `Box<dyn Trait>` (the same fat pointer, but the data pointer
+    /// owns a heap allocation that drop frees through the vtable).
     Dyn(String),
 }
 
@@ -230,6 +232,38 @@ impl Ty {
         }
     }
 
+    /// `Box<dyn Trait>`: the trait name, if this is an owned trait
+    /// object type.
+    #[must_use]
+    pub fn box_dyn_trait(&self) -> Option<&str> {
+        match self {
+            Self::Named { name, args } if name == "Box" => match args.first() {
+                Some(Self::Dyn(trait_name)) => Some(trait_name),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_box_dyn(&self) -> bool {
+        self.box_dyn_trait().is_some()
+    }
+
+    /// `Future<T>`: the payload type, if this is a lazy future.
+    #[must_use]
+    pub fn future_payload(&self) -> Option<&Ty> {
+        match self {
+            Self::Named { name, args } if name == "Future" => args.first(),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_future(&self) -> bool {
+        self.future_payload().is_some()
+    }
+
     #[must_use]
     pub const fn is_integer(&self) -> bool {
         matches!(self, Self::Int(_))
@@ -251,6 +285,7 @@ impl Ty {
         match self {
             Self::Range { .. } | Self::TaskHandle(_) | Self::Dyn(_) => false,
             Self::Reference { inner, .. } if matches!(&**inner, Self::Dyn(_)) => false,
+            Self::Named { name, .. } if name == "Future" => false,
             // Closures capture an environment; they have no equality.
             // Only thin `extern "C"` function pointers compare.
             Self::FnPointer { extern_c, .. } => *extern_c,

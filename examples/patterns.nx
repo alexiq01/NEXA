@@ -1,0 +1,97 @@
+module main;
+
+// Patterns (v1.1): nested patterns, or-patterns, struct and tuple
+// destructuring, negative literal patterns. Match guards already
+// existed; they combine with all of these.
+//
+// Or-pattern alternatives must bind exactly the same names with
+// the same types (`Ok(x) | Err(x)` is fine; `Ok(x) | Err(y)` is
+// an error), and every alternative counts for exhaustiveness.
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+enum Shape {
+    Rect {
+        w: i64,
+        h: i64,
+    },
+    Dot,
+}
+
+fn classify(n: i64) -> String {
+    match n {
+        -1 => "minus one",
+        0 => "zero",
+        1 | 2 | 3 => "small",
+        x if x > 100 => "big",
+        _ => "other",
+    }
+}
+
+fn main() -> i32 {
+    print(classify(-1));
+    print(classify(0));
+    print(classify(2));
+    print(classify(500));
+    print(classify(42));
+
+    // Or-pattern with a shared binding.
+    let result: Result<i64, i64> = Ok(9);
+    let value = match result {
+        Ok(x) | Err(x) => x,
+    };
+    print(value);
+
+    // Nested patterns: variant inside Option, literal inside Some.
+    let nested: Option<Option<i64>> = Some(Some(5));
+    let found = match nested {
+        Some(Some(5)) => "five",
+        Some(Some(_)) => "some number",
+        Some(None) => "inner none",
+        None => "none",
+    };
+    print(found);
+
+    // Nested or-pattern.
+    let maybe: Option<i64> = Some(2);
+    let label = match maybe {
+        Some(1 | 2) => "one or two",
+        Some(_) => "other number",
+        None => "none",
+    };
+    print(label);
+
+    // Struct destructuring; `..` ignores the remaining fields.
+    // Without `..` every field must be mentioned.
+    let point = Point { x: 3, y: 4 };
+    let sum = match point {
+        Point { x, y } => x + y,
+    };
+    print(sum);
+    let point2 = Point { x: 10, y: 0 };
+    let axis = match point2 {
+        Point { y: 0, .. } => "on x axis",
+        Point { .. } => "elsewhere",
+    };
+    print(axis);
+
+    // Struct-variant destructuring.
+    let shape = Shape::Rect { w: 6, h: 7 };
+    let area = match shape {
+        Shape::Rect { w, h } => w * h,
+        Shape::Dot => 0,
+    };
+    print(area);
+
+    // Tuple destructuring with a nested or-pattern.
+    let pair = (8, 2);
+    let picked = match pair {
+        (a, 1 | 2) => a,
+        (a, _) => a + 100,
+    };
+    print(picked);
+    return 0;
+}

@@ -1,0 +1,75 @@
+module main;
+
+// Declarative macros (v1.1): `macro_rules!` definitions with
+// token-pattern matchers, expanded by the parser before semantic
+// analysis. Macros must be defined before use, in the same file,
+// and can be invoked in expression, statement and top-level item
+// position. An item expansion may produce several items.
+//
+// Matcher metavariables `$name:kind`:
+//   expr     an expression (validated by parsing it)
+//   ty       a type (validated by parsing it)
+//   ident    one identifier
+//   literal  one literal token
+//   block    one { ... } block
+//   tt       one token tree (token or balanced group)
+// One level of repetition: `$( ... ),*` in the matcher binds a
+// metavariable once per iteration; the same form in the
+// transcriber repeats it. `*` is zero or more, `+` one or more,
+// `?` zero or one; the separator token is optional. `$$` is a
+// literal `$`.
+//
+// Honest limits: expansion is token-based and unhygienic (names a
+// transcriber introduces can collide with call-site names — wrap
+// statement expansions in a block and use distinctive names), and
+// there is no automatic parenthesization, so parenthesize
+// substituted expressions as below. No type/pattern-position
+// invocations and no nested repetitions. Note: `nexac fmt`
+// formats the expanded program, so it inlines invocations and
+// drops the definitions — keep a copy before formatting a file
+// that defines macros.
+
+macro_rules! twice {
+    ($e:expr) => { ($e) + ($e) };
+    ($e:expr, $n:expr) => { ($e) * ($n) };
+}
+
+macro_rules! sum {
+    ($($e:expr),*) => { 0 $(+ ($e))* };
+}
+
+macro_rules! zero_of {
+    ($t:ty) => { 0 as $t };
+}
+
+macro_rules! log_pair {
+    ($a:expr, $b:expr) => {
+        print($a);
+        print($b);
+    };
+}
+
+// Item macro: generates a function.
+macro_rules! make_adder {
+    ($name:ident, $n:expr) => {
+        fn $name(x: i64) -> i64 {
+            return x + $n;
+        }
+    };
+}
+
+make_adder!(add_five, 5);
+
+fn main() -> i32 {
+    print(twice!(21));
+    print(twice!(10, 3));
+    print(sum!(1, 2, 3, 4));
+    print(sum!());
+    print(zero_of!(i64));
+    print(add_five(37));
+    // Statement macro expanding to two statements.
+    log_pair!(100, 200);
+    // Macros nest: an expr capture may contain an invocation.
+    print(twice!(sum!(1, 2)));
+    return 0;
+}

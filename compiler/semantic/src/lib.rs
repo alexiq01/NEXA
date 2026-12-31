@@ -229,15 +229,31 @@ pub struct ClosureInfo {
     pub recursive_name: Option<String>,
 }
 
-/// A recorded `&Concrete` -> `&dyn Trait` coercion at an expected-type
-/// site, for HIR lowering (fat-pointer construction).
+/// How a trait-object coercion builds its fat pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynCoercionKind {
+    /// `&Concrete` -> `&dyn Trait` (or a `&mut dyn` reborrow):
+    /// borrow the concrete value in place.
+    Borrow,
+    /// `Concrete` -> `Box<dyn Trait>`: move the value into a fresh
+    /// heap allocation owned by the box.
+    OwnedBox,
+    /// `&Box<dyn Trait>` -> `&dyn Trait`: borrow through the box
+    /// (the fat pointer is copied; ownership stays with the box).
+    BorrowBox,
+}
+
+/// A recorded trait-object coercion at an expected-type site, for
+/// HIR lowering (fat-pointer construction).
 #[derive(Debug, Clone)]
 pub struct DynCoercionInfo {
     pub trait_name: String,
-    /// Pointee type of the source reference (`Circle`, or `dyn Trait`
-    /// for a `&mut dyn` -> `&dyn` reborrow).
+    /// Concrete type behind the fat pointer (`Circle`, `dyn Trait`
+    /// for a `&mut dyn` -> `&dyn` reborrow, or `Box<dyn Trait>` for
+    /// a borrow through a box).
     pub concrete_ty: Ty,
     pub mutable: bool,
+    pub kind: DynCoercionKind,
 }
 
 #[derive(Debug, Default)]
@@ -1795,6 +1811,26 @@ impl Analyzer {
                     Ty::Unknown
                 });
             }
+            "Future" => {
+                // Lazy future type, produced by `lazy worker(args)`
+                // and collected with `await` (which starts it) or
+                // `.spawn()` (which starts it eagerly as a task).
+                self.check_generic_arity(name, 1, resolved_args.len(), span);
+                return Ty::Named {
+                    name: name.to_owned(),
+                    args: pad_args(resolved_args, 1),
+                };
+            }
+            "Box" if matches!(resolved_args.first(), Some(Ty::Dyn(_))) => {
+                // `Box<dyn Trait>`: owned trait object. Only the
+                // `dyn` form is builtin; `Box<T>` for other `T`
+                // still resolves to a user struct named `Box`.
+                self.check_generic_arity(name, 1, resolved_args.len(), span);
+                return Ty::Named {
+                    name: name.to_owned(),
+                    args: pad_args(resolved_args, 1),
+                };
+            }
             "Option" | "Vector" | "Channel" => {
                 self.check_generic_arity(name, 1, resolved_args.len(), span);
                 return Ty::Named {
@@ -2800,7 +2836,52 @@ impl Analyzer {
     /// forms): validate the impl and record the coercion for HIR.
     /// Same-type and `&mut dyn` -> `&dyn` reborrows are recorded too
     /// (the latter is a fat-pointer copy in the backends).
+    #[allow(clippy::too_many_lines)]
     fn maybe_dyn_coerce(&mut self, expr: &Expr, got: Ty, expected: &Ty) -> Ty {
+        if got.contains_unknown() {
+            return got;
+        }
+        // `Concrete` where `Box<dyn Trait>` is expected: the value
+        // moves into a heap allocation owned by the box.
+        if let Some(trait_name) = expected.box_dyn_trait() {
+            let trait_name = trait_name.to_owned();
+            if got.box_dyn_trait() == Some(trait_name.as_str()) {
+                return expected.clone();
+            }
+            if got.is_box_dyn() || got.contains_dyn() {
+                return got;
+            }
+            if matches!(got, Ty::Reference { .. }) {
+                self.error_help(
+                    "NX0231",
+                    format!("cannot build Box<dyn {trait_name}> from a borrowed {got}"),
+                    expr.span,
+                    "a box owns its value: pass the value itself, not a reference to it",
+                );
+                return expected.clone();
+            }
+            if !self.bound_satisfied(&got, &Bound::Trait(trait_name.clone())) {
+                self.error_help(
+                    "NX0229",
+                    format!(
+                        "type {got} does not implement trait `{trait_name}`, so it cannot be used as Box<dyn {trait_name}>"
+                    ),
+                    expr.span,
+                    format!("add `impl {trait_name} for {got} {{ ... }}`"),
+                );
+                return expected.clone();
+            }
+            self.dyn_coercions.insert(
+                (expr.span.start, expr.span.end),
+                DynCoercionInfo {
+                    trait_name,
+                    concrete_ty: got,
+                    mutable: true,
+                    kind: DynCoercionKind::OwnedBox,
+                },
+            );
+            return expected.clone();
+        }
         let Ty::Reference {
             mutable: want_mut,
             inner: want_inner,
@@ -2811,8 +2892,16 @@ impl Analyzer {
         let Ty::Dyn(trait_name) = &**want_inner else {
             return got;
         };
-        if got.contains_unknown() {
-            return got;
+        // An owned box where a borrowed trait object is expected:
+        // point at the explicit borrow instead of a bare mismatch.
+        if got.box_dyn_trait() == Some(trait_name.as_str()) {
+            self.error_help(
+                "NX0231",
+                format!("cannot use Box<dyn {trait_name}> where &dyn {trait_name} is expected"),
+                expr.span,
+                "borrow the box: `&boxed` (or `&mut boxed` for &mut dyn)",
+            );
+            return expected.clone();
         }
         let Ty::Reference {
             mutable: got_mut,
@@ -2821,6 +2910,28 @@ impl Analyzer {
         else {
             return got;
         };
+        // `&Box<dyn Trait>` -> `&dyn Trait`: borrow through the box.
+        if got_inner.box_dyn_trait() == Some(trait_name.as_str()) {
+            if *want_mut && !got_mut {
+                self.error_help(
+                    "NX0231",
+                    format!("cannot coerce &Box<dyn {trait_name}> to &mut dyn {trait_name}"),
+                    expr.span,
+                    "borrow the box mutably (`&mut boxed`) for a &mut dyn trait object",
+                );
+                return expected.clone();
+            }
+            self.dyn_coercions.insert(
+                (expr.span.start, expr.span.end),
+                DynCoercionInfo {
+                    trait_name: trait_name.clone(),
+                    concrete_ty: (**got_inner).clone(),
+                    mutable: *want_mut,
+                    kind: DynCoercionKind::BorrowBox,
+                },
+            );
+            return expected.clone();
+        }
         // Already a trait object of this trait.
         if let Ty::Dyn(got_trait) = &**got_inner {
             if got_trait == trait_name {
@@ -2840,6 +2951,7 @@ impl Analyzer {
                             trait_name: trait_name.clone(),
                             concrete_ty: Ty::Dyn(trait_name.clone()),
                             mutable: false,
+                            kind: DynCoercionKind::Borrow,
                         },
                     );
                 }
@@ -2874,6 +2986,7 @@ impl Analyzer {
                 trait_name: trait_name.clone(),
                 concrete_ty: concrete,
                 mutable: *want_mut,
+                kind: DynCoercionKind::Borrow,
             },
         );
         expected.clone()
@@ -2945,6 +3058,19 @@ impl Analyzer {
                         len: Some(items.len() as u64),
                     },
                 }
+            }
+            ExprKind::Tuple(items) => {
+                let expected_items = match expected {
+                    Some(Ty::Tuple(tys)) => tys.clone(),
+                    _ => Vec::new(),
+                };
+                Ty::Tuple(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| self.check_expr(item, expected_items.get(index)))
+                        .collect(),
+                )
             }
             ExprKind::StructLiteral { path, fields } => {
                 self.check_struct_literal(path, fields, expected, expr.span)
@@ -3186,19 +3312,23 @@ impl Analyzer {
                 self.unsafe_depth -= 1;
                 ty
             }
-            ExprKind::Spawn(inner) => self.check_spawn(inner, expr.span),
+            ExprKind::Spawn(inner) => self.check_spawn(inner, expr.span, false),
+            ExprKind::Lazy(inner) => self.check_spawn(inner, expr.span, true),
             ExprKind::Closure(closure) => self.check_closure(closure, expected, expr.span),
             ExprKind::Await(inner) => {
                 let inner_ty = self.check_expr(inner, None);
                 match inner_ty {
                     Ty::TaskHandle(payload) => *payload,
+                    // Awaiting a lazy future starts it (spawn) and
+                    // then collects the result.
+                    ref ty if ty.is_future() => ty.future_payload().cloned().unwrap_or(Ty::Unknown),
                     Ty::Unknown => Ty::Unknown,
                     other => {
                         self.error_help(
                             "NX0217",
                             format!("cannot await a value of type {other}"),
                             expr.span,
-                            "await expects a task handle returned by `spawn` or by calling an `async fn`",
+                            "await expects a task handle returned by `spawn` or by calling an `async fn`, or a `Future<T>` from `lazy worker(args)`",
                         );
                         Ty::Unknown
                     }
@@ -3432,6 +3562,16 @@ impl Analyzer {
     }
 
     fn field_type(&mut self, base_ty: &Ty, name: &Ident, span: Span) -> Ty {
+        if let Some(trait_name) = deref_ty(base_ty).box_dyn_trait() {
+            let trait_name = trait_name.to_owned();
+            self.error_help(
+                "NX0231",
+                format!("trait object Box<dyn {trait_name}> has no accessible fields"),
+                span,
+                "call a trait method on the trait object instead",
+            );
+            return Ty::Unknown;
+        }
         if let Ty::Dyn(trait_name) = deref_ty(base_ty) {
             self.error_help(
                 "NX0231",
@@ -4450,6 +4590,38 @@ impl Analyzer {
                     }
                 })
             }
+            Ty::Named {
+                name: type_name,
+                args: type_args,
+            } if type_name == "Future" => {
+                let element = type_args.first().cloned().unwrap_or(Ty::Unknown);
+                Some(if name.name == "spawn" {
+                    // Consumes the future and starts it eagerly.
+                    if !matches!(base_ty, Ty::Named { name, .. } if name == "Future") {
+                        self.error_help(
+                            "NX0217",
+                            "`spawn()` consumes the future".to_owned(),
+                            name.span,
+                            "call it on an owned `Future<T>`, not a reference",
+                        );
+                    }
+                    self.check_no_args(name, args, span);
+                    Ty::TaskHandle(Box::new(element))
+                } else {
+                    self.error_suggest(
+                            "NX0212",
+                            format!("future has no method `{}`", name.name),
+                            name.span,
+                            &name.name,
+                            ["spawn"],
+                            "a `Future<T>` supports `spawn()` to start it eagerly; use `await` to start it and collect the result",
+                        );
+                    for arg in args {
+                        self.check_expr(arg, None);
+                    }
+                    Ty::Unknown
+                })
+            }
             _ => None,
         }
     }
@@ -4467,11 +4639,34 @@ impl Analyzer {
         if let Some(ty) = self.check_runtime_method(&base_ty, name, args, span) {
             return ty;
         }
-        if let Ty::Dyn(trait_name) = deref_ty(&base_ty) {
+        let dyn_trait = match deref_ty(&base_ty) {
+            Ty::Dyn(trait_name) => Some(trait_name),
+            ref ty => ty.box_dyn_trait().map(str::to_owned),
+        };
+        if let Some(trait_name) = dyn_trait {
             // Receiver mutability: the reference directly wrapping
-            // `dyn` (`&&dyn` is shared even if the outer ref is mut).
+            // `dyn`/`Box<dyn>` (`&&dyn` is shared even if the outer
+            // ref is mut), or an owned box in a mutable place (a
+            // temporary box may also be mutated).
             let receiver_mutable = match &base_ty {
-                Ty::Reference { mutable, inner } if matches!(&**inner, Ty::Dyn(_)) => *mutable,
+                Ty::Reference { mutable, inner }
+                    if matches!(&**inner, Ty::Dyn(_)) || inner.is_box_dyn() =>
+                {
+                    *mutable
+                }
+                ty if ty.is_box_dyn() => {
+                    let is_place = matches!(
+                        base.kind,
+                        ExprKind::Path(_)
+                            | ExprKind::Field { .. }
+                            | ExprKind::Index { .. }
+                            | ExprKind::Unary {
+                                op: UnaryOp::Deref,
+                                ..
+                            }
+                    );
+                    !is_place || self.check_place(base).1
+                }
                 _ => false,
             };
             let methods = match self.symbols.get(&trait_name) {
@@ -4492,7 +4687,7 @@ impl Analyzer {
                                 name.name
                             ),
                             name.span,
-                            "use a &mut dyn trait object to call &mut self methods",
+                            "use a &mut dyn trait object, or declare the box with `var`, to call &mut self methods",
                         );
                 }
                 return self.check_call_args(&sig, args, span, 1);
@@ -5005,20 +5200,31 @@ impl Analyzer {
         }
     }
 
-    fn check_spawn(&mut self, inner: &Expr, span: Span) -> Ty {
+    fn check_spawn(&mut self, inner: &Expr, span: Span, lazy: bool) -> Ty {
         if let ExprKind::Call { callee, args } = &inner.kind {
             if let ExprKind::Path(path) = &callee.kind {
                 if path.segments.len() == 1 {
                     if let Some(Symbol::Fn(sig)) = self.symbols.get(path.last()).cloned() {
                         if sig.is_task || sig.is_async {
                             let ret = self.check_call_args(&sig, args, inner.span, 0);
-                            return Ty::TaskHandle(Box::new(ret));
+                            return if lazy {
+                                Ty::Named {
+                                    name: "Future".to_owned(),
+                                    args: vec![ret],
+                                }
+                            } else {
+                                Ty::TaskHandle(Box::new(ret))
+                            };
                         }
                         self.error_help(
                             "NX0217",
                             format!("`{}` is not a task function", sig.name),
                             span,
-                            "only `task fn` and `async fn` functions can be spawned",
+                            if lazy {
+                                "only `task fn` and `async fn` functions can be made lazy"
+                            } else {
+                                "only `task fn` and `async fn` functions can be spawned"
+                            },
                         );
                         self.check_call_args(&sig, args, inner.span, 0);
                         return Ty::Unknown;
@@ -5028,7 +5234,11 @@ impl Analyzer {
         }
         self.error_help(
             "NX0217",
-            "spawn expects a call to a task or async function, e.g. `spawn worker(1)`",
+            if lazy {
+                "lazy expects a call to a task or async function, e.g. `lazy worker(1)`"
+            } else {
+                "spawn expects a call to a task or async function, e.g. `spawn worker(1)`"
+            },
             span,
             "declare the function with `task fn` (or `async fn`) and spawn a call to it",
         );
@@ -5052,9 +5262,10 @@ impl Analyzer {
             return;
         }
         if from.contains_dyn() || to.contains_dyn() {
-            // The one legal dyn cast is the explicit coercion
-            // `&value as &dyn Trait` (or `&mut` forms / reborrow).
-            let legal = match (from, to) {
+            // Legal dyn casts are the explicit coercions:
+            // `&value as &dyn Trait` (or `&mut` forms / reborrow),
+            // `&boxed as &dyn Trait`, and `value as Box<dyn Trait>`.
+            let info = match (from, to) {
                 (
                     Ty::Reference {
                         mutable: from_mut,
@@ -5065,43 +5276,66 @@ impl Analyzer {
                         inner: to_inner,
                     },
                 ) => match (&**from_inner, &**to_inner) {
-                    (Ty::Dyn(a), Ty::Dyn(b)) => a == b && (!to_mut || *from_mut),
-                    (concrete, Ty::Dyn(trait_name)) => {
-                        (!to_mut || *from_mut)
-                            && self.bound_satisfied(concrete, &Bound::Trait(trait_name.clone()))
+                    (Ty::Dyn(a), Ty::Dyn(b)) if a == b && (!to_mut || *from_mut) => {
+                        Some(DynCoercionInfo {
+                            trait_name: b.clone(),
+                            concrete_ty: (**from_inner).clone(),
+                            mutable: *to_mut,
+                            kind: DynCoercionKind::Borrow,
+                        })
                     }
-                    _ => false,
+                    (concrete, Ty::Dyn(trait_name))
+                        if concrete.box_dyn_trait() == Some(trait_name.as_str())
+                            && (!to_mut || *from_mut) =>
+                    {
+                        Some(DynCoercionInfo {
+                            trait_name: trait_name.clone(),
+                            concrete_ty: concrete.clone(),
+                            mutable: *to_mut,
+                            kind: DynCoercionKind::BorrowBox,
+                        })
+                    }
+                    (concrete, Ty::Dyn(trait_name))
+                        if (!to_mut || *from_mut)
+                            && self
+                                .bound_satisfied(concrete, &Bound::Trait(trait_name.clone())) =>
+                    {
+                        Some(DynCoercionInfo {
+                            trait_name: trait_name.clone(),
+                            concrete_ty: concrete.clone(),
+                            mutable: *to_mut,
+                            kind: DynCoercionKind::Borrow,
+                        })
+                    }
+                    _ => None,
                 },
-                _ => false,
-            };
-            if legal {
-                if let (
-                    Ty::Reference {
-                        inner: from_inner, ..
-                    },
-                    Ty::Reference {
-                        mutable: to_mut,
-                        inner: to_inner,
-                    },
-                ) = (from, to)
-                {
-                    if let Ty::Dyn(trait_name) = &**to_inner {
-                        self.dyn_coercions.insert(
-                            (span.start, span.end),
-                            DynCoercionInfo {
-                                trait_name: trait_name.clone(),
-                                concrete_ty: (**from_inner).clone(),
-                                mutable: *to_mut,
-                            },
-                        );
+                (concrete, to_ty) => match to_ty.box_dyn_trait() {
+                    Some(trait_name)
+                        if !concrete.contains_dyn()
+                            && !matches!(concrete, Ty::Reference { .. })
+                            && self.bound_satisfied(
+                                concrete,
+                                &Bound::Trait(trait_name.to_owned()),
+                            ) =>
+                    {
+                        Some(DynCoercionInfo {
+                            trait_name: trait_name.to_owned(),
+                            concrete_ty: concrete.clone(),
+                            mutable: true,
+                            kind: DynCoercionKind::OwnedBox,
+                        })
                     }
-                }
+                    _ => None,
+                },
+            };
+            if let Some(info) = info {
+                self.dyn_coercions.insert((span.start, span.end), info);
             } else {
                 self.error_help(
                     "NX0231",
                     format!("cannot cast {from} to {to}"),
                     span,
-                    "the only trait-object cast is `&value as &dyn Trait` where the type implements the trait",
+                    "trait-object casts are `&value as &dyn Trait`, `&boxed as &dyn Trait`, and `value as Box<dyn Trait>`, where the type implements the trait",
                 );
             }
             return;
@@ -5764,13 +5998,11 @@ impl Analyzer {
         let mut has_catch_all = false;
         for arm in arms {
             self.scopes.push(HashMap::new());
-            let (variant, catch_all) = self.check_pattern(&arm.pattern, &scrut_ty);
+            let (variants, catch_all) = self.check_pattern(&arm.pattern, &scrut_ty);
             // A guarded arm may not match at runtime, so it never
             // counts toward exhaustiveness.
             if arm.guard.is_none() {
-                if let Some(v) = variant {
-                    covered.push(v);
-                }
+                covered.extend(variants);
                 has_catch_all |= catch_all;
             }
             if let Some(guard) = &arm.guard {
@@ -5884,25 +6116,38 @@ impl Analyzer {
         }
     }
 
-    /// Returns (covered variant name, is catch-all). Binds pattern
-    /// variables in the current scope.
-    fn check_pattern(&mut self, pattern: &Pattern, scrut_ty: &Ty) -> (Option<String>, bool) {
+    /// Returns (covered variant names, is catch-all). Binds pattern
+    /// variables in the current scope. Or-patterns cover every
+    /// variant any alternative covers.
+    #[allow(clippy::too_many_lines)]
+    fn check_pattern(&mut self, pattern: &Pattern, scrut_ty: &Ty) -> (Vec<String>, bool) {
         match &pattern.kind {
-            PatternKind::Wildcard => (None, true),
+            PatternKind::Wildcard => (Vec::new(), true),
             PatternKind::Name(ident) => {
                 // Unit variant of the scrutinee enum, or `None`.
                 if let Ty::Named { name, .. } = scrut_ty {
                     if name == "Option" && ident.name == "None" {
-                        return (Some("None".to_owned()), false);
+                        return (vec!["None".to_owned()], false);
                     }
                     if let Some(Symbol::Enum { variants, .. }) = self.symbols.get(name) {
                         if variants
                             .iter()
                             .any(|(n, d)| n == &ident.name && matches!(d, VariantDef::Unit))
                         {
-                            return (Some(ident.name.clone()), false);
+                            return (vec![ident.name.clone()], false);
                         }
                     }
+                }
+                if self
+                    .scopes
+                    .last()
+                    .is_some_and(|scope| scope.contains_key(&ident.name))
+                {
+                    self.error(
+                        "NX0220",
+                        format!("duplicate binding `{}` in one pattern", ident.name),
+                        ident.span,
+                    );
                 }
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.insert(
@@ -5913,7 +6158,7 @@ impl Analyzer {
                         },
                     );
                 }
-                (None, true)
+                (Vec::new(), true)
             }
             PatternKind::Tuple { path, fields } => {
                 let ctor = path.last().to_owned();
@@ -5936,39 +6181,324 @@ impl Analyzer {
                     for field in fields.iter().skip(tys.len()) {
                         self.check_pattern(field, &Ty::Unknown);
                     }
-                    (Some(ctor), false)
+                    (vec![ctor], false)
                 } else {
                     for field in fields {
                         self.check_pattern(field, &Ty::Unknown);
                     }
-                    (None, false)
+                    (Vec::new(), false)
                 }
             }
-            PatternKind::IntLiteral(raw) => {
-                self.check_int_literal(raw, Some(scrut_ty), false, pattern.span);
+            PatternKind::Struct { path, fields, rest } => {
+                self.check_struct_pattern(path, fields, *rest, scrut_ty, pattern.span)
+            }
+            PatternKind::TupleValue(fields) => {
+                match scrut_ty {
+                    Ty::Tuple(items) => {
+                        if items.len() != fields.len() {
+                            self.error(
+                                "NX0206",
+                                format!(
+                                    "tuple pattern expects {} field(s), got {}",
+                                    items.len(),
+                                    fields.len()
+                                ),
+                                pattern.span,
+                            );
+                        }
+                        for (field, ty) in fields.iter().zip(items.iter()) {
+                            self.check_pattern(field, ty);
+                        }
+                        for field in fields.iter().skip(items.len()) {
+                            self.check_pattern(field, &Ty::Unknown);
+                        }
+                    }
+                    Ty::Unknown => {
+                        for field in fields {
+                            self.check_pattern(field, &Ty::Unknown);
+                        }
+                    }
+                    other => {
+                        self.error(
+                            "NX0220",
+                            format!("tuple pattern cannot match a value of type {other}"),
+                            pattern.span,
+                        );
+                        for field in fields {
+                            self.check_pattern(field, &Ty::Unknown);
+                        }
+                    }
+                }
+                (Vec::new(), false)
+            }
+            PatternKind::Or(alternatives) => {
+                // Every alternative must bind the same names with
+                // the same types, so the arm body sees one set of
+                // bindings whichever alternative matched.
+                let base: Vec<String> = self
+                    .scopes
+                    .last()
+                    .map(|scope| scope.keys().cloned().collect())
+                    .unwrap_or_default();
+                let mut covered: Vec<String> = Vec::new();
+                let mut catch_all = false;
+                let mut first_bindings: Option<Vec<(String, Ty)>> = None;
+                for alternative in alternatives {
+                    let (variants, alt_catch_all) = self.check_pattern(alternative, scrut_ty);
+                    covered.extend(variants);
+                    catch_all |= alt_catch_all;
+                    let mut bindings: Vec<(String, Ty)> = self
+                        .scopes
+                        .last()
+                        .map(|scope| {
+                            scope
+                                .iter()
+                                .filter(|(name, _)| !base.contains(name))
+                                .map(|(name, binding)| (name.clone(), binding.ty.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    bindings.sort_by(|a, b| a.0.cmp(&b.0));
+                    // Remove this alternative's bindings before
+                    // checking the next one (the first set is
+                    // re-inserted below).
+                    if let Some(scope) = self.scopes.last_mut() {
+                        for (name, _) in &bindings {
+                            scope.remove(name);
+                        }
+                    }
+                    match &first_bindings {
+                        None => first_bindings = Some(bindings),
+                        Some(first) => {
+                            if *first != bindings
+                                && !first.iter().any(|(_, ty)| ty.contains_unknown())
+                                && !bindings.iter().any(|(_, ty)| ty.contains_unknown())
+                            {
+                                self.error_help(
+                                    "NX0220",
+                                    "or-pattern alternatives must bind the same names with the same types"
+                                        .to_owned(),
+                                    alternative.span,
+                                    format!(
+                                        "the first alternative binds {}; this one binds {}",
+                                        describe_bindings(first),
+                                        describe_bindings(&bindings)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(scope) = self.scopes.last_mut() {
+                    for (name, ty) in first_bindings.unwrap_or_default() {
+                        scope.insert(name, Binding { ty, mutable: false });
+                    }
+                }
+                (covered, catch_all)
+            }
+            PatternKind::IntLiteral { raw, negative } => {
+                self.check_int_literal(raw, Some(scrut_ty), *negative, pattern.span);
                 if !scrut_ty.is_integer() && !scrut_ty.is_unknown() {
                     self.pattern_type_error("integer", scrut_ty, pattern.span);
                 }
-                (None, false)
+                (Vec::new(), false)
             }
             PatternKind::StringLiteral(_) => {
                 if *scrut_ty != Ty::Str && !scrut_ty.is_unknown() {
                     self.pattern_type_error("string", scrut_ty, pattern.span);
                 }
-                (None, false)
+                (Vec::new(), false)
             }
             PatternKind::CharLiteral(_) => {
                 if *scrut_ty != Ty::Char && !scrut_ty.is_unknown() {
                     self.pattern_type_error("char", scrut_ty, pattern.span);
                 }
-                (None, false)
+                (Vec::new(), false)
             }
             PatternKind::BoolLiteral(value) => {
                 if *scrut_ty != Ty::Bool && !scrut_ty.is_unknown() {
                     self.pattern_type_error("bool", scrut_ty, pattern.span);
                 }
-                (Some(value.to_string()), false)
+                (vec![value.to_string()], false)
             }
+        }
+    }
+
+    /// Struct / struct-variant pattern: `Point { x, y: 0, .. }`.
+    /// Returns the same (covered, catch-all) pair as `check_pattern`;
+    /// a struct pattern covers its variant, and is a catch-all only
+    /// when the scrutinee is that struct (every value matches the
+    /// shape; field patterns may still fail, so it is *not* a
+    /// catch-all unless every field pattern is).
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn check_struct_pattern(
+        &mut self,
+        path: &Path,
+        fields: &[nexa_parser::ast::FieldPattern],
+        rest: bool,
+        scrut_ty: &Ty,
+        span: Span,
+    ) -> (Vec<String>, bool) {
+        let ctor = path.last().to_owned();
+        // Resolve the field list: a struct type, or a struct variant
+        // of the scrutinee enum.
+        let resolved: Option<(Vec<(String, Ty)>, Option<String>)> = (|| {
+            if let Some(Symbol::Struct {
+                fields: decl,
+                generics,
+                ..
+            }) = self.symbols.get(&ctor).cloned()
+            {
+                if let Ty::Named { name, args } = scrut_ty {
+                    if *name != ctor {
+                        self.error(
+                            "NX0220",
+                            format!("pattern `{ctor}` cannot match a value of type {scrut_ty}"),
+                            span,
+                        );
+                    }
+                    let map: HashMap<String, Ty> =
+                        generics.iter().cloned().zip(args.iter().cloned()).collect();
+                    return Some((
+                        decl.iter()
+                            .map(|(n, ty)| (n.clone(), ty.substitute(&map)))
+                            .collect(),
+                        None,
+                    ));
+                }
+                if !scrut_ty.is_unknown() {
+                    self.error(
+                        "NX0220",
+                        format!("pattern `{ctor}` cannot match a value of type {scrut_ty}"),
+                        span,
+                    );
+                }
+                return Some((decl, None));
+            }
+            let enum_name = if path.segments.len() >= 2 {
+                Some(path.segments[path.segments.len() - 2].name.clone())
+            } else if let Ty::Named { name, .. } = scrut_ty {
+                Some(name.clone())
+            } else {
+                None
+            };
+            if let Some(enum_name) = enum_name {
+                if let Some(Symbol::Enum {
+                    variants, generics, ..
+                }) = self.symbols.get(&enum_name).cloned()
+                {
+                    if let Ty::Named { name, .. } = scrut_ty {
+                        if *name != enum_name {
+                            self.error(
+                                "NX0220",
+                                format!(
+                                    "pattern `{enum_name}::{ctor}` cannot match a value of type {scrut_ty}"
+                                ),
+                                span,
+                            );
+                        }
+                    }
+                    let map: HashMap<String, Ty> = match scrut_ty {
+                        Ty::Named { args, .. } => {
+                            generics.iter().cloned().zip(args.iter().cloned()).collect()
+                        }
+                        _ => HashMap::new(),
+                    };
+                    return match variants.iter().find(|(n, _)| n == &ctor) {
+                        Some((_, VariantDef::Struct(decl))) => Some((
+                            decl.iter()
+                                .map(|(n, ty)| (n.clone(), ty.substitute(&map)))
+                                .collect(),
+                            Some(ctor.clone()),
+                        )),
+                        Some(_) => {
+                            self.error_help(
+                                "NX0220",
+                                format!(
+                                    "variant `{ctor}` is not a struct variant, so it has no named fields"
+                                ),
+                                span,
+                                format!("match it positionally: `{ctor}(...)`"),
+                            );
+                            None
+                        }
+                        None => {
+                            self.error_suggest(
+                                "NX0220",
+                                format!("enum `{enum_name}` has no variant `{ctor}`"),
+                                span,
+                                &ctor,
+                                variants.iter().map(|(n, _)| n.as_str()),
+                                "check the variant spelling",
+                            );
+                            None
+                        }
+                    };
+                }
+            }
+            if !scrut_ty.is_unknown() {
+                self.error(
+                    "NX0220",
+                    format!("pattern `{ctor}` cannot match a value of type {scrut_ty}"),
+                    span,
+                );
+            }
+            None
+        })();
+        let Some((decl_fields, variant)) = resolved else {
+            for field in fields {
+                self.check_pattern(&field.pattern, &Ty::Unknown);
+            }
+            return (Vec::new(), false);
+        };
+        let mut seen: Vec<String> = Vec::new();
+        let mut all_catch_all = true;
+        for field in fields {
+            if seen.contains(&field.name.name) {
+                self.error(
+                    "NX0220",
+                    format!("duplicate field `{}` in pattern", field.name.name),
+                    field.name.span,
+                );
+            }
+            seen.push(field.name.name.clone());
+            if let Some((_, ty)) = decl_fields.iter().find(|(n, _)| n == &field.name.name) {
+                let (_, field_catch_all) = self.check_pattern(&field.pattern, ty);
+                all_catch_all &= field_catch_all;
+            } else {
+                self.error_suggest(
+                    "NX0220",
+                    format!("`{ctor}` has no field `{}`", field.name.name),
+                    field.name.span,
+                    &field.name.name,
+                    decl_fields.iter().map(|(n, _)| n.as_str()),
+                    "check the field spelling",
+                );
+                self.check_pattern(&field.pattern, &Ty::Unknown);
+                all_catch_all = false;
+            }
+        }
+        if !rest {
+            let missing: Vec<&str> = decl_fields
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .filter(|n| !seen.iter().any(|s| s == n))
+                .collect();
+            if !missing.is_empty() {
+                self.error_help(
+                    "NX0220",
+                    format!(
+                        "pattern `{ctor}` does not mention field(s) {}",
+                        missing.join(", ")
+                    ),
+                    span,
+                    "name every field, or add `..` to ignore the rest",
+                );
+            }
+        }
+        match variant {
+            Some(variant) => (vec![variant], false),
+            None => (Vec::new(), all_catch_all),
         }
     }
 
@@ -6200,6 +6730,17 @@ fn is_printable(ty: &Ty) -> bool {
 /// references and tuples/arrays/ranges of those. Named types are
 /// treated as move types even when every field is copy, because a
 /// guard that fails must leave the scrutinee intact for later arms.
+fn describe_bindings(bindings: &[(String, Ty)]) -> String {
+    if bindings.is_empty() {
+        return "nothing".to_owned();
+    }
+    bindings
+        .iter()
+        .map(|(name, ty)| format!("`{name}: {ty}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn is_guard_copy(ty: &Ty) -> bool {
     match ty {
         Ty::Unknown

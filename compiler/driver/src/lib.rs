@@ -180,6 +180,9 @@ pub const STDLIB_MODULES: &[(&str, &str)] = &[
     ("env", include_str!("../../../std/env.nx")),
     ("process", include_str!("../../../std/process.nx")),
     ("test", include_str!("../../../std/test.nx")),
+    ("image", include_str!("../../../std/image.nx")),
+    ("audio", include_str!("../../../std/audio.nx")),
+    ("mail", include_str!("../../../std/mail.nx")),
 ];
 
 /// Names of the standard-library modules (`std::<name>`).
@@ -1606,7 +1609,7 @@ impl Rewriter<'_> {
     fn rewrite_pattern(&mut self, pattern: &mut Pattern, bindings: &mut Vec<String>) {
         match &mut pattern.kind {
             PatternKind::Wildcard
-            | PatternKind::IntLiteral(_)
+            | PatternKind::IntLiteral { .. }
             | PatternKind::StringLiteral(_)
             | PatternKind::CharLiteral(_)
             | PatternKind::BoolLiteral(_) => {}
@@ -1619,6 +1622,19 @@ impl Rewriter<'_> {
             }
             PatternKind::Tuple { path, fields } => {
                 self.rewrite_path(path, true);
+                for field in fields {
+                    self.rewrite_pattern(field, bindings);
+                }
+            }
+            PatternKind::Struct { path, fields, .. } => {
+                self.rewrite_path(path, true);
+                for field in fields {
+                    // Shorthand `field` is a Name pattern, so it
+                    // binds through the normal path.
+                    self.rewrite_pattern(&mut field.pattern, bindings);
+                }
+            }
+            PatternKind::TupleValue(fields) | PatternKind::Or(fields) => {
                 for field in fields {
                     self.rewrite_pattern(field, bindings);
                 }
@@ -1660,7 +1676,7 @@ impl Rewriter<'_> {
                     }
                 }
             }
-            ExprKind::Array(elements) => {
+            ExprKind::Array(elements) | ExprKind::Tuple(elements) => {
                 for element in elements {
                     self.rewrite_expr(element);
                 }
@@ -1682,7 +1698,10 @@ impl Rewriter<'_> {
                     self.rewrite_expr(arg);
                 }
             }
-            ExprKind::Try(inner) | ExprKind::Spawn(inner) | ExprKind::Await(inner) => {
+            ExprKind::Try(inner)
+            | ExprKind::Spawn(inner)
+            | ExprKind::Await(inner)
+            | ExprKind::Lazy(inner) => {
                 self.rewrite_expr(inner);
             }
             ExprKind::Unary { operand, .. } => self.rewrite_expr(operand),
@@ -1858,8 +1877,20 @@ fn shift_pattern(pattern: &mut Pattern, base: u32) {
                 shift_pattern(field, base);
             }
         }
+        PatternKind::Struct { path, fields, .. } => {
+            shift_path(path, base);
+            for field in fields {
+                shift_ident(&mut field.name, base);
+                shift_pattern(&mut field.pattern, base);
+            }
+        }
+        PatternKind::TupleValue(fields) | PatternKind::Or(fields) => {
+            for field in fields {
+                shift_pattern(field, base);
+            }
+        }
         PatternKind::Wildcard
-        | PatternKind::IntLiteral(_)
+        | PatternKind::IntLiteral { .. }
         | PatternKind::StringLiteral(_)
         | PatternKind::CharLiteral(_)
         | PatternKind::BoolLiteral(_) => {}
@@ -1884,7 +1915,7 @@ fn shift_expr(expr: &mut Expr, base: u32) {
                 }
             }
         }
-        ExprKind::Array(elements) => {
+        ExprKind::Array(elements) | ExprKind::Tuple(elements) => {
             for element in elements {
                 shift_expr(element, base);
             }
@@ -1910,7 +1941,10 @@ fn shift_expr(expr: &mut Expr, base: u32) {
                 shift_expr(arg, base);
             }
         }
-        ExprKind::Try(inner) | ExprKind::Spawn(inner) | ExprKind::Await(inner) => {
+        ExprKind::Try(inner)
+        | ExprKind::Spawn(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Lazy(inner) => {
             shift_expr(inner, base);
         }
         ExprKind::Unary { operand, .. } => shift_expr(operand, base),

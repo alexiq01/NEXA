@@ -735,3 +735,25 @@ fn panics() {
 - وعد الاستقرار للإصدارات 1.x: [stability.md](stability.md).
   ملاحظات الإصدار الكاملة:
   [release-notes-v1.0.0.md](release-notes-v1.0.0.md).
+
+## جديد في 1.1.0
+
+- `Box<dyn Trait>` كائنات traits مملوكة (ترجع من دوال وتنحفظ
+  بمجموعات)، وماكرو `macro_rules!`، وأنماط `|` (or-patterns)
+  وتفكيك structs/tuples، وfutures كسولة:
+  `let f = lazy worker(21);` ما تشتغل إلا بـ`await f`.
+  أمثلة متحقق منها: `examples/box_dyn_trait.nx` و
+  `examples/macros.nx` و`examples/patterns.nx` و
+  `examples/lazy_future.nx`.
+- سجل حزم مستضاف: سيرفر registry مكتوب بـNEXA
+  (`examples/registry_server/`) ويا
+  `nexac install <pkg> --registry <url>`؛ يحتاج حاوية
+  (Docker) ومو Vercel — [registry-deploy.md](registry-deploy.md).
+- مكتبات جديدة: `std::image` (PNG) و`std::audio` (WAV)
+  و`std::mail` (SMTP، TLS ضمني فقط بدون STARTTLS).
+- `nexac build apk` يبني APK موقّع debug بدون Gradle (يحتاج
+  أدوات Android SDK)؛ الغلاف يحزم المصدر وواجهة ويب وبعده
+  ما يشغّل VM على الجهاز.
+- VM أسرع بحوالي الضعف (تحسين مفسر، مو JIT)، وتسرب ذاكرة
+  إلغاء المهام native انصلح.
+- ملاحظات الإصدار: [release-notes-v1.1.0.md](release-notes-v1.1.0.md).

@@ -57,7 +57,7 @@ NEXA uses [Semantic Versioning](https://semver.org/):
 
 - **Bytecode compatibility.** `.nxbc` files are a build
   artifact, not a distribution format. The format is versioned
-  (v7 in 1.0.0, see `specs/bytecode.md`) and the VM rejects
+  (v7 in 1.0.0, v8 in 1.1.0, see `specs/bytecode.md`) and the VM rejects
   other versions with a clear error: recompile from source.
   Within one bytecode version, the intrinsic registry is
   append-only; a new bytecode version may renumber. Do not ship

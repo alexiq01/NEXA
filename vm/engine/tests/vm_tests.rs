@@ -333,3 +333,108 @@ fn interpolated_strings_guards_and_stored_ranges() {
         "hi Daj 3 true 2.5 x {}\nDaj\ntotal=10\ncompute=15\nerr=odd\n"
     );
 }
+
+#[test]
+fn fused_superinstruction_patterns_preserve_semantics() {
+    // Exercises the v1.1.0 prepared-code fusion shapes: local/const
+    // binary stores, call/store/jump, branch-on-local, return tails
+    // and string binary stores, across nested and recursive calls.
+    let (stdout, exit) = run(
+        "module main;\n\
+         fn fib(n: i64) -> i64 { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }\n\
+         fn classify(n: i64) -> i64 { if n < 0 { return 0 - 1; } if n == 0 { return 0; } return 1; }\n\
+         fn greet(name: String) -> String { let msg = \"hi \" + name; return msg; }\n\
+         fn main() -> i32 {\n\
+             print(fib(20));\n\
+             print(classify(0 - 5));\n\
+             print(classify(0));\n\
+             print(classify(9));\n\
+             print(greet(\"nexa\"));\n\
+             var total: i64 = 0;\n\
+             var i: i64 = 0;\n\
+             while i < 100 { i += 1; if i % 2 == 0 { total += i; } }\n\
+             print(total);\n\
+             let a: i64 = 9223372036854775807;\n\
+             print(a - 1);\n\
+             print(1 << 62);\n\
+             return 0;\n\
+         }",
+    );
+    assert_eq!(
+        stdout,
+        "6765\n-1\n0\n1\nhi nexa\n2550\n9223372036854775806\n4611686018427387904\n"
+    );
+    assert_eq!(exit, 0);
+}
+
+#[test]
+fn fused_integer_overflow_and_shift_still_error() {
+    // The 64-bit fast path must report the same overflow errors as
+    // the generic i128 path, including left shifts that would wrap
+    // in i64.
+    let err = run_err(
+        "module main;\nfn main() -> i32 { let a: i64 = 9223372036854775807; print(a + 1); return 0; }",
+    );
+    assert!(err.contains("integer overflow"), "{err}");
+    let err = run_err(
+        "module main;\nfn main() -> i32 { let a: i64 = 4611686018427387904; print(a << 1); return 0; }",
+    );
+    assert!(err.contains("integer overflow"), "{err}");
+    let err =
+        run_err("module main;\nfn main() -> i32 { let a: i64 = 1; print(a << 64); return 0; }");
+    assert!(err.contains("shift overflow"), "{err}");
+    let err = run_err(
+        "module main;\nfn main() -> i32 { let a: i64 = 7; let b: i64 = 0; print(a / b); return 0; }",
+    );
+    assert!(err.contains("division by zero"), "{err}");
+}
+
+#[test]
+fn pooled_frames_do_not_alias_escaped_cells() {
+    // Closures capturing locals and references into locals must keep
+    // observing their own cells after many intervening calls reuse
+    // pooled frames.
+    let (stdout, _) = run("module main;\n\
+         fn make_adder(n: i64) -> fn(i64) -> i64 { return |x| x + n; }\n\
+         fn churn(n: i64) -> i64 { if n <= 0 { return 0; } return churn(n - 1) + 1; }\n\
+         fn inc(x: &mut i64) { *x += 1; }\n\
+         fn main() -> i32 {\n\
+             let add5 = make_adder(5);\n\
+             let add7 = make_adder(7);\n\
+             print(churn(200));\n\
+             print(add5(10));\n\
+             print(add7(10));\n\
+             var v: i64 = 1;\n\
+             inc(&mut v);\n\
+             print(churn(50));\n\
+             inc(&mut v);\n\
+             print(v);\n\
+             return 0;\n\
+         }");
+    assert_eq!(stdout, "200\n15\n17\n50\n3\n");
+}
+
+#[test]
+fn debugger_hook_observes_unfused_instructions() {
+    // With a debug hook attached, fusion is disabled: the hook runs
+    // before every original instruction and execution is unchanged.
+    let file = SourceFile::new(
+        "test.nx",
+        "module main;\nfn fib(n: i64) -> i64 { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }\nfn main() -> i32 { print(fib(10)); return 0; }",
+    );
+    let module = compile_source_to_bytecode(&file).expect("compiles");
+    let mut seen = 0usize;
+    let mut max_depth = 0usize;
+    let mut hook = |location: &nexa_vm::DebugLocation,
+                    _inspect: &dyn Fn() -> nexa_vm::DebugSnapshot| {
+        seen += 1;
+        max_depth = max_depth.max(location.depth);
+        nexa_vm::DebugAction::Continue
+    };
+    let output = nexa_vm::run_module_debug(&module, VmConfig::default(), &mut hook).expect("runs");
+    assert_eq!(output.stdout, "55\n");
+    // fib(10) executes well over a thousand original instructions;
+    // a fused dispatch would report only a few hundred operations.
+    assert!(seen > 1000, "hook saw only {seen} instructions");
+    assert!(max_depth >= 10, "hook max depth {max_depth}");
+}

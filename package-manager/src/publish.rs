@@ -21,9 +21,10 @@
 //! Publishing the same name+version twice is refused (`NX0912`)
 //! unless forced, because silently replacing a version other
 //! projects may already have locked would break the checksum
-//! contract. There is no hosted registry to upload to; the index
-//! directory is the registry, and sharing it (git, a file share)
-//! is the publisher's choice.
+//! contract. For the hosted-registry counterpart (uploading a
+//! bundle over HTTP with a bearer token) see [`crate::hosted`];
+//! here the index directory is the registry, and sharing it
+//! (git, a file share) is the publisher's choice.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,17 +77,17 @@ fn publish_error(message: impl Into<String>) -> PackageError {
 }
 
 /// A package that passed publish validation.
-struct ValidatedPackage {
-    manifest: crate::manifest::Manifest,
-    name: String,
-    version: Version,
-    dependencies: Vec<IndexDependency>,
-    warnings: Vec<String>,
+pub(crate) struct ValidatedPackage {
+    pub(crate) manifest: crate::manifest::Manifest,
+    pub(crate) name: String,
+    pub(crate) version: Version,
+    pub(crate) dependencies: Vec<IndexDependency>,
+    pub(crate) warnings: Vec<String>,
 }
 
 /// Validate the package manifest for publishing and collect the
 /// solver dependency metadata.
-fn validate_publishable(package_dir: &Path) -> Result<ValidatedPackage, PackageError> {
+pub(crate) fn validate_publishable(package_dir: &Path) -> Result<ValidatedPackage, PackageError> {
     let manifest =
         load_manifest(package_dir).map_err(|message| PackageError::new("NX0902", message))?;
     let name = manifest.name.clone().ok_or_else(|| {
@@ -302,6 +303,7 @@ fn resolve_publish_index(
     let resolve_options = ResolveOptions {
         cache_dir: None,
         index: options.index.clone(),
+        registry_url: None,
     };
     let index_file = match index_location(cwd, None, &resolve_options) {
         Some(location) => index_path(&location, cwd)?,
@@ -404,7 +406,7 @@ fn copy_package_sources(from: &Path, to: &Path) -> Result<(), PackageError> {
     Ok(())
 }
 
-fn collect_nx_relative(
+pub(crate) fn collect_nx_relative(
     dir: &Path,
     relative: &Path,
     out: &mut Vec<PathBuf>,

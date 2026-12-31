@@ -880,4 +880,397 @@ fn main() -> i32 {
 }
 `,
   },
+  {
+    id: "box-dyn-trait",
+    file: "box_dyn_trait.nx",
+    title: { en: "Box<dyn Trait>", ar: "Box<dyn Trait>" },
+    desc: {
+      en: "Owned trait objects: return and store heterogeneous values.",
+      ar: "كائنات مملوكة: ترجع وتنحفظ بمجموعات.",
+    },
+    code: `module main;
+
+// Owned trait objects: \`Box<dyn Trait>\` (v1.1).
+//
+// \`&dyn Trait\` (see dyn_trait.nx) borrows a value that lives
+// somewhere else. \`Box<dyn Trait>\` owns the concrete value on the
+// heap, so trait objects can be returned from functions, stored in
+// collections, and outlive the scope that created them. Method
+// calls dispatch through the vtable exactly like \`&dyn Trait\`, and
+// dropping the box drops the concrete value and frees the heap
+// allocation.
+//
+// A box is created by coercion: wherever a \`Box<dyn Trait>\` is
+// expected (annotation, return type, argument, vector element,
+// struct field), an owned value of a type implementing the trait
+// is boxed automatically. \`value as Box<dyn Trait>\` also works.
+// There is no \`Box::new(...)\`; \`Box<T>\` for a non-\`dyn\` \`T\` is
+// still an ordinary user struct name, as before.
+
+trait Shape {
+    fn area(self: &Self) -> i64;
+    fn name(self: &Self) -> String;
+}
+
+trait Counter {
+    fn bump(self: &mut Self) -> i64;
+}
+
+struct Square {
+    side: i64,
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+}
+
+// Owns heap data (a String); dropping the box must drop it too.
+struct Label {
+    text: String,
+}
+
+struct Tally {
+    n: i64,
+}
+
+impl Shape for Square {
+    fn area(self: &Self) -> i64 {
+        return self.side * self.side;
+    }
+
+    fn name(self: &Self) -> String {
+        return "square";
+    }
+}
+
+impl Shape for Rect {
+    fn area(self: &Self) -> i64 {
+        return self.w * self.h;
+    }
+
+    fn name(self: &Self) -> String {
+        return "rect";
+    }
+}
+
+impl Shape for Label {
+    fn area(self: &Self) -> i64 {
+        return 7;
+    }
+
+    fn name(self: &Self) -> String {
+        return "label";
+    }
+}
+
+impl Counter for Tally {
+    fn bump(self: &mut Self) -> i64 {
+        self.n += 1;
+        return self.n;
+    }
+}
+
+// Returning an owned trait object: the caller decides nothing
+// about the concrete type.
+fn make_shape(which: i64) -> Box<dyn Shape> {
+    if which == 0 {
+        return Square { side: 4 };
+    }
+    return Rect { w: 3, h: 6 };
+}
+
+fn describe(shape: &dyn Shape) {
+    print(shape.name());
+    print(shape.area());
+}
+
+fn main() -> i32 {
+    // Heterogeneous owned collection: each element is boxed by
+    // coercion to the vector's element type.
+    let shapes: Vector<Box<dyn Shape>> = [Square { side: 3 }, Rect { w: 2, h: 5 }, Label { text: "owned" }];
+    var total: i64 = 0;
+    for shape in shapes {
+        describe(&shape);
+        total += shape.area();
+    }
+    print(total);
+
+    // Box returned from a function; method calls go straight
+    // through the box.
+    let made = make_shape(1);
+    print(made.name());
+    print(made.area());
+
+    // Cast form of boxing.
+    let casted = Square { side: 5 } as Box<dyn Shape>;
+    print(casted.area());
+
+    // \`&mut self\` methods need a mutable box (\`var\`).
+    var counter: Box<dyn Counter> = Tally { n: 10 };
+    print(counter.bump());
+    print(counter.bump());
+    return 0;
+}
+`,
+  },
+  {
+    id: "macros",
+    file: "macros.nx",
+    title: { en: "Macros", ar: "الماكرو" },
+    desc: {
+      en: "Declarative macro_rules! with fragments and repetition.",
+      ar: "ماكرو macro_rules! تعريفي.",
+    },
+    code: `module main;
+
+// Declarative macros (v1.1): \`macro_rules!\` definitions with
+// token-pattern matchers, expanded by the parser before semantic
+// analysis. Macros must be defined before use, in the same file,
+// and can be invoked in expression, statement and top-level item
+// position. An item expansion may produce several items.
+//
+// Matcher metavariables \`$name:kind\`:
+//   expr     an expression (validated by parsing it)
+//   ty       a type (validated by parsing it)
+//   ident    one identifier
+//   literal  one literal token
+//   block    one { ... } block
+//   tt       one token tree (token or balanced group)
+// One level of repetition: \`$( ... ),*\` in the matcher binds a
+// metavariable once per iteration; the same form in the
+// transcriber repeats it. \`*\` is zero or more, \`+\` one or more,
+// \`?\` zero or one; the separator token is optional. \`$$\` is a
+// literal \`$\`.
+//
+// Honest limits: expansion is token-based and unhygienic (names a
+// transcriber introduces can collide with call-site names — wrap
+// statement expansions in a block and use distinctive names), and
+// there is no automatic parenthesization, so parenthesize
+// substituted expressions as below. No type/pattern-position
+// invocations and no nested repetitions. Note: \`nexac fmt\`
+// formats the expanded program, so it inlines invocations and
+// drops the definitions — keep a copy before formatting a file
+// that defines macros.
+
+macro_rules! twice {
+    ($e:expr) => { ($e) + ($e) };
+    ($e:expr, $n:expr) => { ($e) * ($n) };
+}
+
+macro_rules! sum {
+    ($($e:expr),*) => { 0 $(+ ($e))* };
+}
+
+macro_rules! zero_of {
+    ($t:ty) => { 0 as $t };
+}
+
+macro_rules! log_pair {
+    ($a:expr, $b:expr) => {
+        print($a);
+        print($b);
+    };
+}
+
+// Item macro: generates a function.
+macro_rules! make_adder {
+    ($name:ident, $n:expr) => {
+        fn $name(x: i64) -> i64 {
+            return x + $n;
+        }
+    };
+}
+
+make_adder!(add_five, 5);
+
+fn main() -> i32 {
+    print(twice!(21));
+    print(twice!(10, 3));
+    print(sum!(1, 2, 3, 4));
+    print(sum!());
+    print(zero_of!(i64));
+    print(add_five(37));
+    // Statement macro expanding to two statements.
+    log_pair!(100, 200);
+    // Macros nest: an expr capture may contain an invocation.
+    print(twice!(sum!(1, 2)));
+    return 0;
+}
+`,
+  },
+  {
+    id: "patterns",
+    file: "patterns.nx",
+    title: { en: "Patterns", ar: "الأنماط" },
+    desc: {
+      en: "Or-patterns, struct/tuple destructuring, guards.",
+      ar: "أنماط | وتفكيك structs وtuples.",
+    },
+    code: `module main;
+
+// Patterns (v1.1): nested patterns, or-patterns, struct and tuple
+// destructuring, negative literal patterns. Match guards already
+// existed; they combine with all of these.
+//
+// Or-pattern alternatives must bind exactly the same names with
+// the same types (\`Ok(x) | Err(x)\` is fine; \`Ok(x) | Err(y)\` is
+// an error), and every alternative counts for exhaustiveness.
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+enum Shape {
+    Rect {
+        w: i64,
+        h: i64,
+    },
+    Dot,
+}
+
+fn classify(n: i64) -> String {
+    match n {
+        -1 => "minus one",
+        0 => "zero",
+        1 | 2 | 3 => "small",
+        x if x > 100 => "big",
+        _ => "other",
+    }
+}
+
+fn main() -> i32 {
+    print(classify(-1));
+    print(classify(0));
+    print(classify(2));
+    print(classify(500));
+    print(classify(42));
+
+    // Or-pattern with a shared binding.
+    let result: Result<i64, i64> = Ok(9);
+    let value = match result {
+        Ok(x) | Err(x) => x,
+    };
+    print(value);
+
+    // Nested patterns: variant inside Option, literal inside Some.
+    let nested: Option<Option<i64>> = Some(Some(5));
+    let found = match nested {
+        Some(Some(5)) => "five",
+        Some(Some(_)) => "some number",
+        Some(None) => "inner none",
+        None => "none",
+    };
+    print(found);
+
+    // Nested or-pattern.
+    let maybe: Option<i64> = Some(2);
+    let label = match maybe {
+        Some(1 | 2) => "one or two",
+        Some(_) => "other number",
+        None => "none",
+    };
+    print(label);
+
+    // Struct destructuring; \`..\` ignores the remaining fields.
+    // Without \`..\` every field must be mentioned.
+    let point = Point { x: 3, y: 4 };
+    let sum = match point {
+        Point { x, y } => x + y,
+    };
+    print(sum);
+    let point2 = Point { x: 10, y: 0 };
+    let axis = match point2 {
+        Point { y: 0, .. } => "on x axis",
+        Point { .. } => "elsewhere",
+    };
+    print(axis);
+
+    // Struct-variant destructuring.
+    let shape = Shape::Rect { w: 6, h: 7 };
+    let area = match shape {
+        Shape::Rect { w, h } => w * h,
+        Shape::Dot => 0,
+    };
+    print(area);
+
+    // Tuple destructuring with a nested or-pattern.
+    let pair = (8, 2);
+    let picked = match pair {
+        (a, 1 | 2) => a,
+        (a, _) => a + 100,
+    };
+    print(picked);
+    return 0;
+}
+`,
+  },
+  {
+    id: "lazy-future",
+    file: "lazy_future.nx",
+    title: { en: "Lazy futures", ar: "Futures كسولة" },
+    desc: {
+      en: "lazy worker(21) starts only on await or spawn().",
+      ar: "ما تشتغل إلا بـawait أو spawn().",
+    },
+    code: `module main;
+
+// Lazy futures (v1.1): \`lazy worker(args)\` creates a \`Future<T>\`
+// without starting the task. The body runs only when the future
+// is awaited (\`await future\`) or explicitly started
+// (\`future.spawn()\`, which returns the usual \`Task<T>\` handle).
+// Arguments are evaluated when the future is created. Dropping a
+// future that was never started cancels it by never running it;
+// its captured arguments are dropped with it.
+//
+// Honest scope: this is a deferred task, not a Rust-style
+// poll/state-machine future. There is no poll protocol, no
+// combinators, and no nonblocking I/O reactor; once started, the
+// body is an ordinary task. Calling an \`async fn\` directly is
+// still eager (see async_await.nx) — \`lazy\` is how you opt in to
+// deferring the start. \`Future<T>\` is a builtin type name, like
+// \`Task<T>\` and \`Vector<T>\`.
+
+async fn worker(x: i64) -> i64 {
+    print("worker runs");
+    return x * 2;
+}
+
+fn deferred(x: i64) -> Future<i64> {
+    return lazy worker(x);
+}
+
+fn main() -> i32 {
+    // Creation does not run the body: "created" prints first.
+    let future = lazy worker(21);
+    print("created");
+    print(await future);
+
+    // A future can be returned and stored like any owned value.
+    let returned = deferred(10);
+    print(await returned);
+
+    // spawn() starts it now and hands back a Task handle.
+    let started = lazy worker(5);
+    let handle = started.spawn();
+    print(await handle);
+
+    // Futures in a collection, awaited in order.
+    let futures: Vector<Future<i64>> = [lazy worker(1), lazy worker(2)];
+    for pending in futures {
+        print(await pending);
+    }
+
+    // Dropping an unstarted future never runs its body:
+    // no "worker runs" between these two lines.
+    {
+        let dropped = lazy worker(99);
+        print("dropping");
+    }
+    print("dropped");
+    return 0;
+}
+`,
+  },
 ];

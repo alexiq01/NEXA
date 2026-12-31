@@ -607,3 +607,94 @@ fn closure_forms_parse() {
         Vec::<&str>::new()
     );
 }
+
+// -- v1.1: macros, patterns, Box<dyn Trait>, lazy futures ----------------
+
+#[test]
+fn macro_expression_expands() {
+    let program = ok("module main;\n\
+         macro_rules! twice { ($e:expr) => { ($e) + ($e) }; }\n\
+         fn main() -> i32 { print(twice!(21)); return 0; }");
+    // Definition is consumed; only main remains.
+    assert_eq!(program.items.len(), 1);
+}
+
+#[test]
+fn macro_repetition_and_item_expansion() {
+    let program = ok("module main;\n\
+         macro_rules! sum { ($($e:expr),*) => { 0 $(+ ($e))* }; }\n\
+         macro_rules! make { ($name:ident) => { fn $name() -> i64 { return sum!(1, 2); } }; }\n\
+         make!(answer);\n\
+         fn main() -> i32 { print(answer()); return 0; }");
+    assert_eq!(program.items.len(), 2);
+}
+
+#[test]
+fn macro_unknown_and_no_matching_rule_are_nx0109() {
+    assert!(codes("module main;\nfn main() { print(nope!(1)); }").contains(&"NX0109"));
+    assert!(codes(
+        "module main;\n\
+         macro_rules! one { ($e:expr) => { $e }; }\n\
+         fn main() { print(one!(1, 2)); }"
+    )
+    .contains(&"NX0109"));
+}
+
+#[test]
+fn macro_recursive_expansion_is_capped() {
+    assert!(codes(
+        "module main;\n\
+         macro_rules! spin { () => { spin!() }; }\n\
+         fn main() { print(spin!()); }"
+    )
+    .contains(&"NX0109"));
+}
+
+#[test]
+fn macro_definition_errors_are_nx0109() {
+    // Unknown fragment kind.
+    assert!(codes("module main;\nmacro_rules! m { ($e:banana) => { $e }; }").contains(&"NX0109"));
+    // Unbound metavariable in transcriber.
+    assert!(codes("module main;\nmacro_rules! m { ($e:expr) => { $f }; }").contains(&"NX0109"));
+    // Nested repetition.
+    assert!(
+        codes("module main;\nmacro_rules! m { ($($($e:expr),*),*) => { 0 }; }").contains(&"NX0109")
+    );
+}
+
+#[test]
+fn or_struct_tuple_and_negative_patterns_parse() {
+    ok("module main;\n\
+         struct Point { x: i64, y: i64 }\n\
+         fn main() -> i32 {\n\
+             let r: Result<i64, i64> = Ok(1);\n\
+             let a = match r { Ok(x) | Err(x) => x };\n\
+             let p = Point { x: 1, y: 0 };\n\
+             let b = match p { Point { y: 0, .. } => 1, Point { x, y } => x + y };\n\
+             let c = match (1, 2) { (n, 1 | 2) => n, (n, _) => n };\n\
+             let d = match a { -1 => 0, 1 | 2 => 3, _ => 4 };\n\
+             print(a + b + c + d);\n\
+             return 0;\n\
+         }");
+}
+
+#[test]
+fn box_dyn_and_lazy_parse() {
+    ok("module main;\n\
+         trait Shape { fn area(self: &Self) -> i64; }\n\
+         async fn work(x: i64) -> i64 { return x; }\n\
+         fn main() -> i32 {\n\
+             let f: Future<i64> = lazy work(1);\n\
+             print(await f);\n\
+             return 0;\n\
+         }");
+    // Bare `dyn Trait` is still not a value type.
+    assert_ne!(
+        codes(
+            "module main;\n\
+         trait Shape { fn area(self: &Self) -> i64; }\n\
+         fn f(s: dyn Shape) { }"
+        ),
+        Vec::<&str>::new()
+    );
+}

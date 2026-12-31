@@ -1,0 +1,57 @@
+module main;
+
+// Lazy futures (v1.1): `lazy worker(args)` creates a `Future<T>`
+// without starting the task. The body runs only when the future
+// is awaited (`await future`) or explicitly started
+// (`future.spawn()`, which returns the usual `Task<T>` handle).
+// Arguments are evaluated when the future is created. Dropping a
+// future that was never started cancels it by never running it;
+// its captured arguments are dropped with it.
+//
+// Honest scope: this is a deferred task, not a Rust-style
+// poll/state-machine future. There is no poll protocol, no
+// combinators, and no nonblocking I/O reactor; once started, the
+// body is an ordinary task. Calling an `async fn` directly is
+// still eager (see async_await.nx) — `lazy` is how you opt in to
+// deferring the start. `Future<T>` is a builtin type name, like
+// `Task<T>` and `Vector<T>`.
+
+async fn worker(x: i64) -> i64 {
+    print("worker runs");
+    return x * 2;
+}
+
+fn deferred(x: i64) -> Future<i64> {
+    return lazy worker(x);
+}
+
+fn main() -> i32 {
+    // Creation does not run the body: "created" prints first.
+    let future = lazy worker(21);
+    print("created");
+    print(await future);
+
+    // A future can be returned and stored like any owned value.
+    let returned = deferred(10);
+    print(await returned);
+
+    // spawn() starts it now and hands back a Task handle.
+    let started = lazy worker(5);
+    let handle = started.spawn();
+    print(await handle);
+
+    // Futures in a collection, awaited in order.
+    let futures: Vector<Future<i64>> = [lazy worker(1), lazy worker(2)];
+    for pending in futures {
+        print(await pending);
+    }
+
+    // Dropping an unstarted future never runs its body:
+    // no "worker runs" between these two lines.
+    {
+        let dropped = lazy worker(99);
+        print("dropping");
+    }
+    print("dropped");
+    return 0;
+}

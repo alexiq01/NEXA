@@ -33,6 +33,7 @@ fn nexac(dir: &Path, cache: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .env("NEXA_CACHE_DIR", cache)
         .env_remove("NEXA_INDEX")
+        .env_remove("NEXA_REGISTRY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -201,7 +202,11 @@ fn add_exact_version_and_failures_leave_manifest_unchanged() {
     let out = nexac(&app, &cache, &["add", "mathlib"]);
     assert_eq!(out.code, 1, "stdout: {}", out.stdout);
     assert!(out.stderr.contains("error[NX0905]"), "{}", out.stderr);
-    assert!(out.stderr.contains("no hosted"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("no registry is configured"),
+        "{}",
+        out.stderr
+    );
     assert_eq!(
         std::fs::read_to_string(app.join("nexa.toml")).expect("manifest"),
         original

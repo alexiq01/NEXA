@@ -509,7 +509,7 @@ fn registry_dependencies_are_a_clear_diagnostic() {
     assert_eq!(out.code, 1, "stderr: {}", out.stderr);
     assert!(out.stderr.contains("error[NX0905]"), "{}", out.stderr);
     assert!(
-        out.stderr.contains("no registry index is configured"),
+        out.stderr.contains("no registry is configured"),
         "{}",
         out.stderr
     );

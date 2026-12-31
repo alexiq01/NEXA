@@ -1602,6 +1602,64 @@ recompile `.nxbc` from source when upgrading; it is not a
 distribution format. See [stability.md](stability.md).
 
 
+## الفصل 20: إصدار 1.1.0
+
+إصدار 1.1.0 (2026-12-30) متوافق ويا 1.0.0 ويضيف:
+
+- **`Box<dyn Trait>`** كائنات مملوكة: تنشأ بالتحويل التلقائي
+  وين ما يُتوقع النوع، وترجع من الدوال وتنحفظ بمجموعات.
+  مثال كامل: `examples/box_dyn_trait.nx`.
+- **ماكرو `macro_rules!`** تعريفي بأجزاء
+  `expr/ty/ident/literal/block/tt` وتكرار واحد.
+  مثال: `examples/macros.nx`.
+- **أنماط أعمق**: `Ok(x) | Err(x)` وتفكيك
+  `Point { x, y: 0, .. }` وtuples. مثال: `examples/patterns.nx`.
+- **Futures كسولة**: `let f = lazy worker(21);` ما يشتغل الجسم
+  إلا بـ`await f` أو `f.spawn()`؛ إسقاطها قبل التشغيل يلغيها.
+  هي مهمة مؤجلة، مو poll future. مثال: `examples/lazy_future.nx`.
+- **سجل NPMX مستضاف**: سيرفر مكتوب بـNEXA
+  (`examples/registry_server/`) و
+  `nexac install <pkg> --registry <url>` ويا checksums وتوثيق
+  token؛ النشر يحتاج حاوية Docker ومو Vercel.
+- **مكتبات**: `std::image` (PNG)، `std::audio` (WAV)،
+  `std::mail` (SMTP، TLS ضمني فقط).
+- **`nexac build apk`** APK موقّع debug بدون Gradle؛ الغلاف
+  بعده ما يشغّل VM على الجهاز.
+- **VM أسرع بحوالي الضعف** (تحسين مفسر: threaded code
+  وsuperinstructions — مو JIT)، وتسرب ذاكرة إلغاء/ذعر المهام
+  native انصلح. البايت كود صار v8: أعد ترجمة `.nxbc`.
+
+## Chapter 20: v1.1.0
+
+v1.1.0 (2026-12-30) is backward compatible with 1.0.0 and adds:
+
+- **`Box<dyn Trait>`** owned trait objects, created by coercion
+  wherever the type is expected; they can be returned and
+  stored in collections. Full example:
+  `examples/box_dyn_trait.nx`.
+- **Declarative `macro_rules!`** with
+  `expr/ty/ident/literal/block/tt` fragments and one repetition
+  level. Example: `examples/macros.nx`.
+- **Deeper patterns**: `Ok(x) | Err(x)`, struct destructuring
+  `Point { x, y: 0, .. }`, tuples. Example:
+  `examples/patterns.nx`.
+- **Lazy futures**: `let f = lazy worker(21);` runs only on
+  `await f` or `f.spawn()`; dropping unstarted cancels. A
+  deferred task, not a poll future. Example:
+  `examples/lazy_future.nx`.
+- **Hosted NPMX registry**: server written in NEXA
+  (`examples/registry_server/`) plus
+  `nexac install <pkg> --registry <url>` with checksums and
+  token auth; deploy on a Docker container host, not Vercel.
+- **Stdlib**: `std::image` (PNG), `std::audio` (WAV),
+  `std::mail` (SMTP, implicit TLS only).
+- **`nexac build apk`**: debug-signed APK without Gradle; the
+  shell does not yet execute the VM on-device.
+- **~2x faster VM** (interpreter optimization: threaded code +
+  superinstructions — not a JIT) and the native cancel/panic
+  leak fix. Bytecode is v8: recompile `.nxbc` from source.
+
+
 ---
 
 **وين تكمل؟ / Where next?**

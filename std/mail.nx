@@ -1,0 +1,833 @@
+module mail;
+
+// SMTP mail sending (v1.1.0), in pure NEXA over the TCP/TLS
+// intrinsics, with std::base64 for AUTH and MIME bodies. The same
+// code runs on the VM and the native target; in the browser every
+// send fails with the networking "not available" error, like
+// std::networking. No new runtime intrinsics were needed.
+//
+//   use std::mail;
+//   var message = mail::new_message(&"me@example.com",
+//       &"you@example.com", &"Hello", &"Body text\n");
+//   mail::add_cc(&mut message, &"copy@example.com");
+//   // Implicit TLS (port 465 style), certificate verified:
+//   mail::send_tls_auth(&"smtp.example.com", 465,
+//       &"me@example.com", &password, &message)?;
+//   // Plain SMTP, no auth (a local relay / test server):
+//   mail::send(&"127.0.0.1", 2525, &message)?;
+//
+// The client speaks RFC 5321 SMTP: greeting, EHLO (falling back
+// to HELO when EHLO is refused with a 5xx), optional AUTH, MAIL
+// FROM, one RCPT TO per to/cc/bcc recipient, DATA, QUIT.
+// Multiline replies are parsed properly, every step's reply code
+// is checked, and a 30 second socket timeout bounds each read and
+// write. The message itself is RFC 5322 + MIME: From/To/Cc/
+// Subject/Date/Message-ID headers, a base64 UTF-8 text/plain body
+// (so non-ASCII text and long lines survive any server), and
+// optional base64 attachments under multipart/mixed. A non-ASCII
+// subject becomes RFC 2047 encoded-words. Addresses are validated
+// as single addr-specs and header injection (CR/LF in a header
+// field) is rejected before anything is sent.
+//
+// AUTH: when a username is given, the mechanism is chosen from
+// the server's EHLO advertisement — PLAIN preferred, LOGIN
+// otherwise — and credentials are never sent to a server that did
+// not advertise AUTH. Passwords are only ever passed to the
+// server the caller named; this module stores nothing.
+//
+// Honest limits: implicit TLS only (the port-465 style, verified
+// against WebPKI roots on the VM / the OS trust store natively).
+// STARTTLS upgrade of a plain connection is NOT supported — there
+// is no intrinsic to wrap an existing socket in TLS — so a server
+// that requires STARTTLS on port 587 cannot be used until that
+// exists; use its implicit-TLS port if it has one. `send_auth`
+// over plain TCP sends the password base64-encoded but readable
+// by anyone on the path: local/test servers only. No OAuth2/XOAUTH2,
+// no DKIM signing, no HTML alternative part, no inline images, no
+// address display names ("Name <a@b>" is rejected; bare addresses
+// only), no SMTPUTF8 (non-ASCII addresses are rejected), one
+// message per connection, and the whole message is held in memory.
+
+use std::base64;
+use std::datetime;
+
+pub struct Attachment {
+    pub filename: String,
+    pub content_type: String,
+    pub bytes: Vector<i64>,
+}
+
+pub struct Message {
+    pub from: String,
+    pub to: Vector<String>,
+    pub cc: Vector<String>,
+    // Envelope-only recipients: they get the mail but no header.
+    pub bcc: Vector<String>,
+    pub subject: String,
+    pub body: String,
+    pub attachments: Vector<Attachment>,
+}
+
+pub struct Smtp {
+    pub host: String,
+    pub port: i64,
+    // Implicit TLS from the first byte (port 465 style).
+    pub use_tls: bool,
+    // Empty username means no AUTH.
+    pub username: String,
+    pub password: String,
+    // Name sent with EHLO/HELO.
+    pub helo_name: String,
+}
+
+// A message from `from` to one recipient. Add more recipients
+// with add_to/add_cc/add_bcc and files with add_attachment.
+pub fn new_message(from: &String, to: &String, subject: &String, body: &String) -> Message {
+    var recipients: Vector<String> = [];
+    __nexa_vec_push_str(&mut recipients, __nexa_str_concat(to, &""));
+    var cc: Vector<String> = [];
+    var bcc: Vector<String> = [];
+    var attachments: Vector<Attachment> = [];
+    return Message { from: __nexa_str_concat(from, &""), to: recipients, cc: cc, bcc: bcc, subject: __nexa_str_concat(subject, &""), body: __nexa_str_concat(body, &""), attachments: attachments };
+}
+
+pub fn add_to(message: &mut Message, address: &String) {
+    __nexa_vec_push_str(&mut message.to, __nexa_str_concat(address, &""));
+}
+
+pub fn add_cc(message: &mut Message, address: &String) {
+    __nexa_vec_push_str(&mut message.cc, __nexa_str_concat(address, &""));
+}
+
+pub fn add_bcc(message: &mut Message, address: &String) {
+    __nexa_vec_push_str(&mut message.bcc, __nexa_str_concat(address, &""));
+}
+
+// Attach raw bytes under `filename` with a MIME `content_type`
+// such as "image/png" or "application/pdf".
+pub fn add_attachment(message: &mut Message, filename: &String, content_type: &String, bytes: &Vector<i64>) {
+    var copy: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < __nexa_vec_len_i64(bytes) {
+        __nexa_vec_push_i64(&mut copy, __nexa_vec_get_i64(bytes, i));
+        i += 1;
+    }
+    __nexa_vec_push(&mut message.attachments, Attachment { filename: __nexa_str_concat(filename, &""), content_type: __nexa_str_concat(content_type, &""), bytes: copy });
+}
+
+// Connection settings with defaults: plain or implicit TLS, no
+// auth, EHLO name "nexa.local". Set fields before send_with.
+pub fn smtp(host: &String, port: i64, use_tls: bool) -> Smtp {
+    return Smtp { host: __nexa_str_concat(host, &""), port: port, use_tls: use_tls, username: "", password: "", helo_name: "nexa.local" };
+}
+
+// ------------------------------------------------------------------
+// Validation
+// ------------------------------------------------------------------
+
+fn is_ascii_alnum(code: i64) -> bool {
+    return code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122;
+}
+
+// Whether `address` is a single bare addr-spec this module will
+// put in an envelope or header: ASCII, exactly one '@', a
+// dot-atom local part, and a domain of letter/digit/hyphen labels
+// separated by dots. Display names, quoted strings, address
+// literals and non-ASCII (SMTPUTF8) are rejected.
+pub fn validate_address(address: &String) -> bool {
+    let len = __nexa_str_len(address);
+    if len < 3 || len > 254 {
+        return false;
+    }
+    var at: i64 = -1;
+    var i: i64 = 0;
+    while i < len {
+        let code = __nexa_str_char_at(address, i);
+        if code <= 32 || code >= 127 {
+            return false;
+        }
+        if code == 64 {
+            if at >= 0 {
+                return false;
+            }
+            at = i;
+        }
+        i += 1;
+    }
+    if at <= 0 || at == len - 1 || at > 64 {
+        return false;
+    }
+    // Local part: atext plus dots, no leading/trailing/double dot.
+    let specials = "!#$%&'*+-/=?^_`{|}~.";
+    i = 0;
+    while i < at {
+        let code = __nexa_str_char_at(address, i);
+        if !is_ascii_alnum(code) && !__nexa_str_contains(&specials, &__nexa_str_substr(address, i, 1)) {
+            return false;
+        }
+        if code == 46 && (i == 0 || i == at - 1 || __nexa_str_char_at(address, i - 1) == 46) {
+            return false;
+        }
+        i += 1;
+    }
+    // Domain: labels of alphanumerics and interior hyphens.
+    var label_start = at + 1;
+    i = at + 1;
+    while i <= len {
+        if i == len || __nexa_str_char_at(address, i) == 46 {
+            let label_len = i - label_start;
+            if label_len < 1 || label_len > 63 {
+                return false;
+            }
+            if __nexa_str_char_at(address, label_start) == 45 || __nexa_str_char_at(address, i - 1) == 45 {
+                return false;
+            }
+            label_start = i + 1;
+        } else {
+            let code = __nexa_str_char_at(address, i);
+            if !is_ascii_alnum(code) && code != 45 {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn has_crlf(text: &String) -> bool {
+    return __nexa_str_contains(text, &"\r") || __nexa_str_contains(text, &"\n");
+}
+
+fn validate_addresses(addresses: &Vector<String>) -> Option<String> {
+    var i: i64 = 0;
+    while i < __nexa_vec_len_str(addresses) {
+        let address = __nexa_vec_get_str(addresses, i);
+        if !validate_address(&address) {
+            return Some(__nexa_str_concat(&"invalid recipient address: ", &address));
+        }
+        i += 1;
+    }
+    return None;
+}
+
+fn validate_message(message: &Message) -> Option<String> {
+    if !validate_address(&message.from) {
+        return Some(__nexa_str_concat(&"invalid From address: ", &message.from));
+    }
+    if __nexa_vec_len_str(&message.to) == 0 {
+        return Some("message has no To recipient");
+    }
+    match validate_addresses(&message.to) {
+        Some(problem) => {
+            return Some(problem);
+        }
+        None => {}
+    }
+    match validate_addresses(&message.cc) {
+        Some(problem) => {
+            return Some(problem);
+        }
+        None => {}
+    }
+    match validate_addresses(&message.bcc) {
+        Some(problem) => {
+            return Some(problem);
+        }
+        None => {}
+    }
+    if has_crlf(&message.subject) {
+        return Some("subject must not contain CR or LF");
+    }
+    var i: i64 = 0;
+    while i < __nexa_vec_len(&message.attachments) {
+        if __nexa_str_len(&message.attachments[i].filename) == 0 || has_crlf(&message.attachments[i].filename) || __nexa_str_contains(&message.attachments[i].filename, &"\"") {
+            return Some("attachment filename is empty or contains a quote/CR/LF");
+        }
+        if __nexa_str_len(&message.attachments[i].content_type) == 0 || has_crlf(&message.attachments[i].content_type) {
+            return Some("attachment content type is empty or contains CR/LF");
+        }
+        var k: i64 = 0;
+        while k < __nexa_vec_len_i64(&message.attachments[i].bytes) {
+            let byte = __nexa_vec_get_i64(&message.attachments[i].bytes, k);
+            if byte < 0 || byte > 255 {
+                return Some("attachment bytes must be in 0..255");
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    return None;
+}
+
+// ------------------------------------------------------------------
+// Message building (RFC 5322 + MIME)
+// ------------------------------------------------------------------
+
+fn join_addresses(addresses: &Vector<String>) -> String {
+    var out: String = "";
+    var i: i64 = 0;
+    while i < __nexa_vec_len_str(addresses) {
+        if i > 0 {
+            out = __nexa_str_concat(&out, &", ");
+        }
+        out = __nexa_str_concat(&out, &__nexa_vec_get_str(addresses, i));
+        i += 1;
+    }
+    return out;
+}
+
+fn padded2(value: i64) -> String {
+    if value < 10 {
+        return __nexa_str_concat(&"0", &__nexa_int_to_string(value));
+    }
+    return __nexa_int_to_string(value);
+}
+
+// RFC 5322 date in UTC, e.g. "Tue, 30 Dec 2026 08:51:44 +0000".
+fn date_header(now_ms: i64) -> String {
+    let value = datetime::from_unix_ms(now_ms);
+    let weekdays: Vector<String> = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let months: Vector<String> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    var out = __nexa_vec_get_str(&weekdays, value.weekday);
+    out = __nexa_str_concat(&out, &", ");
+    out = __nexa_str_concat(&out, &__nexa_int_to_string(value.day));
+    out = __nexa_str_concat(&out, &" ");
+    out = __nexa_str_concat(&out, &__nexa_vec_get_str(&months, value.month - 1));
+    out = __nexa_str_concat(&out, &" ");
+    out = __nexa_str_concat(&out, &__nexa_int_to_string(value.year));
+    out = __nexa_str_concat(&out, &" ");
+    out = __nexa_str_concat(&out, &padded2(value.hour));
+    out = __nexa_str_concat(&out, &":");
+    out = __nexa_str_concat(&out, &padded2(value.minute));
+    out = __nexa_str_concat(&out, &":");
+    out = __nexa_str_concat(&out, &padded2(value.second));
+    out = __nexa_str_concat(&out, &" +0000");
+    return out;
+}
+
+fn is_ascii_printable(text: &String) -> bool {
+    var i: i64 = 0;
+    while i < __nexa_str_len(text) {
+        let code = __nexa_str_char_at(text, i);
+        if code < 32 || code > 126 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Subject header value: plain when printable ASCII, otherwise
+// RFC 2047 encoded-words (UTF-8, base64) folded with CRLF + space
+// so no line exceeds 78 characters.
+fn subject_header(subject: &String) -> String {
+    if is_ascii_printable(subject) && __nexa_str_len(subject) <= 69 {
+        return __nexa_str_concat(subject, &"");
+    }
+    if is_ascii_printable(subject) {
+        // Long ASCII: fold at spaces where possible.
+        var out: String = "";
+        var line_len: i64 = 9;
+        // "Subject: " already on the first line.
+        let words = __nexa_str_split(subject, &" ");
+        var i: i64 = 0;
+        while i < __nexa_vec_len_str(&words) {
+            let word = __nexa_vec_get_str(&words, i);
+            let word_len = __nexa_str_len(&word);
+            if line_len > 9 && line_len + 1 + word_len > 78 {
+                out = __nexa_str_concat(&out, &"\r\n ");
+                line_len = 1;
+            } else if i > 0 {
+                out = __nexa_str_concat(&out, &" ");
+                line_len += 1;
+            }
+            out = __nexa_str_concat(&out, &word);
+            line_len += word_len;
+            i += 1;
+        }
+        return out;
+    }
+    // Encoded-words: at most 45 UTF-8 bytes per word keeps each
+    // "=?UTF-8?B?...?=" within 75 characters.
+    var out: String = "";
+    var chunk: String = "";
+    var chunk_bytes: i64 = 0;
+    var first = true;
+    var i: i64 = 0;
+    while i <= __nexa_str_len(subject) {
+        var char_bytes: i64 = 0;
+        if i < __nexa_str_len(subject) {
+            let code = __nexa_str_char_at(subject, i);
+            if code < 128 {
+                char_bytes = 1;
+            } else if code < 2048 {
+                char_bytes = 2;
+            } else if code < 65536 {
+                char_bytes = 3;
+            } else {
+                char_bytes = 4;
+            }
+        }
+        if i == __nexa_str_len(subject) || chunk_bytes + char_bytes > 45 {
+            if !first {
+                out = __nexa_str_concat(&out, &"\r\n ");
+            }
+            first = false;
+            out = __nexa_str_concat(&out, &"=?UTF-8?B?");
+            out = __nexa_str_concat(&out, &base64::encode(&chunk));
+            out = __nexa_str_concat(&out, &"?=");
+            chunk = "";
+            chunk_bytes = 0;
+            if i == __nexa_str_len(subject) {
+                break;
+            }
+        }
+        chunk = __nexa_str_concat(&chunk, &__nexa_str_substr(subject, i, 1));
+        chunk_bytes += char_bytes;
+        i += 1;
+    }
+    return out;
+}
+
+// Base64 wrapped at 76 characters with CRLF, as MIME requires.
+fn base64_wrapped(bytes: &Vector<i64>) -> String {
+    let encoded = base64::encode_bytes(bytes);
+    var out: String = "";
+    var pos: i64 = 0;
+    let len = __nexa_str_len(&encoded);
+    while pos < len {
+        var take = len - pos;
+        if take > 76 {
+            take = 76;
+        }
+        out = __nexa_str_concat(&out, &__nexa_str_substr(&encoded, pos, take));
+        out = __nexa_str_concat(&out, &"\r\n");
+        pos += take;
+    }
+    return out;
+}
+
+fn domain_of(address: &String) -> String {
+    var i: i64 = 0;
+    while i < __nexa_str_len(address) {
+        if __nexa_str_char_at(address, i) == 64 {
+            return __nexa_str_substr(address, i + 1, __nexa_str_len(address) - i - 1);
+        }
+        i += 1;
+    }
+    return "nexa.local";
+}
+
+// A small polynomial hash, only to make Message-IDs differ
+// between messages sent in the same millisecond. The value is
+// kept under 2^31 at every step: NEXA integer overflow is a
+// runtime error, so a wrapping 64-bit FNV multiply cannot be
+// used here.
+fn hash_text(text: &String, seed: i64) -> i64 {
+    var hash = seed % 2147483647;
+    if hash < 0 {
+        hash = -hash;
+    }
+    var i: i64 = 0;
+    while i < __nexa_str_len(text) {
+        hash = (hash * 131 + __nexa_str_char_at(text, i)) % 2147483647;
+        i += 1;
+    }
+    return hash;
+}
+
+// The full RFC 5322 message text (CRLF line endings), exactly as
+// it is sent in the DATA phase before dot-stuffing. Exposed so
+// callers can inspect or archive what would be sent.
+pub fn build_message(message: &Message) -> Result<String, String> {
+    match validate_message(message) {
+        Some(problem) => {
+            return Err(problem);
+        }
+        None => {}
+    }
+    let now_ms = __nexa_now_ms();
+    var out: String = "";
+    out = __nexa_str_concat(&out, &"From: ");
+    out = __nexa_str_concat(&out, &message.from);
+    out = __nexa_str_concat(&out, &"\r\nTo: ");
+    out = __nexa_str_concat(&out, &join_addresses(&message.to));
+    out = __nexa_str_concat(&out, &"\r\n");
+    if __nexa_vec_len_str(&message.cc) > 0 {
+        out = __nexa_str_concat(&out, &"Cc: ");
+        out = __nexa_str_concat(&out, &join_addresses(&message.cc));
+        out = __nexa_str_concat(&out, &"\r\n");
+    }
+    out = __nexa_str_concat(&out, &"Subject: ");
+    out = __nexa_str_concat(&out, &subject_header(&message.subject));
+    out = __nexa_str_concat(&out, &"\r\nDate: ");
+    out = __nexa_str_concat(&out, &date_header(now_ms));
+    let unique = hash_text(&message.subject, hash_text(&message.body, now_ms));
+    out = __nexa_str_concat(&out, &"\r\nMessage-ID: <nexa.");
+    out = __nexa_str_concat(&out, &__nexa_int_to_string(now_ms));
+    out = __nexa_str_concat(&out, &".");
+    out = __nexa_str_concat(&out, &__nexa_int_to_string(unique));
+    out = __nexa_str_concat(&out, &"@");
+    out = __nexa_str_concat(&out, &domain_of(&message.from));
+    out = __nexa_str_concat(&out, &">\r\nMIME-Version: 1.0\r\n");
+
+    let body_bytes = base64::bytes_of(&message.body);
+    if __nexa_vec_len(&message.attachments) == 0 {
+        out = __nexa_str_concat(&out, &"Content-Type: text/plain; charset=utf-8\r\n");
+        out = __nexa_str_concat(&out, &"Content-Transfer-Encoding: base64\r\n\r\n");
+        out = __nexa_str_concat(&out, &base64_wrapped(&body_bytes));
+        return Ok(out);
+    }
+    // The boundary contains '-', which never appears in base64,
+    // so it cannot collide with an encoded part.
+    var boundary: String = "nexa-boundary-";
+    boundary = __nexa_str_concat(&boundary, &__nexa_int_to_string(now_ms));
+    boundary = __nexa_str_concat(&boundary, &"-");
+    boundary = __nexa_str_concat(&boundary, &__nexa_int_to_string(unique));
+    out = __nexa_str_concat(&out, &"Content-Type: multipart/mixed; boundary=\"");
+    out = __nexa_str_concat(&out, &boundary);
+    out = __nexa_str_concat(&out, &"\"\r\n\r\n");
+    out = __nexa_str_concat(&out, &"--");
+    out = __nexa_str_concat(&out, &boundary);
+    out = __nexa_str_concat(&out, &"\r\nContent-Type: text/plain; charset=utf-8\r\n");
+    out = __nexa_str_concat(&out, &"Content-Transfer-Encoding: base64\r\n\r\n");
+    out = __nexa_str_concat(&out, &base64_wrapped(&body_bytes));
+    var i: i64 = 0;
+    while i < __nexa_vec_len(&message.attachments) {
+        out = __nexa_str_concat(&out, &"--");
+        out = __nexa_str_concat(&out, &boundary);
+        out = __nexa_str_concat(&out, &"\r\nContent-Type: ");
+        out = __nexa_str_concat(&out, &message.attachments[i].content_type);
+        out = __nexa_str_concat(&out, &"; name=\"");
+        out = __nexa_str_concat(&out, &message.attachments[i].filename);
+        out = __nexa_str_concat(&out, &"\"\r\nContent-Transfer-Encoding: base64\r\n");
+        out = __nexa_str_concat(&out, &"Content-Disposition: attachment; filename=\"");
+        out = __nexa_str_concat(&out, &message.attachments[i].filename);
+        out = __nexa_str_concat(&out, &"\"\r\n\r\n");
+        out = __nexa_str_concat(&out, &base64_wrapped(&message.attachments[i].bytes));
+        i += 1;
+    }
+    out = __nexa_str_concat(&out, &"--");
+    out = __nexa_str_concat(&out, &boundary);
+    out = __nexa_str_concat(&out, &"--\r\n");
+    return Ok(out);
+}
+
+// ------------------------------------------------------------------
+// SMTP conversation
+// ------------------------------------------------------------------
+
+struct Conn {
+    handle: i64,
+    buffer: String,
+}
+
+struct Reply {
+    code: i64,
+    text: String,
+}
+
+// Read one CRLF-terminated line, buffering any extra bytes the
+// server sent in the same packet. Err on close/timeout.
+fn read_line(conn: &mut Conn) -> Result<String, String> {
+    while true {
+        var i: i64 = 0;
+        let len = __nexa_str_len(&conn.buffer);
+        while i + 1 < len {
+            if __nexa_str_char_at(&conn.buffer, i) == 13 && __nexa_str_char_at(&conn.buffer, i + 1) == 10 {
+                let line = __nexa_str_substr(&conn.buffer, 0, i);
+                conn.buffer = __nexa_str_substr(&conn.buffer, i + 2, len - i - 2);
+                return Ok(line);
+            }
+            i += 1;
+        }
+        match __nexa_tcp_recv(conn.handle, 4096) {
+            Ok(chunk) => {
+                if __nexa_str_len(&chunk) == 0 {
+                    return Err("SMTP server closed the connection");
+                }
+                conn.buffer = __nexa_str_concat(&conn.buffer, &chunk);
+                if __nexa_str_len(&conn.buffer) > 65536 {
+                    return Err("SMTP reply line too long");
+                }
+            }
+            Err(message) => {
+                return Err(message);
+            }
+        }
+    }
+    return Err("unreachable");
+}
+
+// Read a full reply, following "250-..." continuation lines until
+// the final "250 ..." line. The code must stay the same.
+fn read_reply(conn: &mut Conn) -> Result<Reply, String> {
+    var code: i64 = -1;
+    var text: String = "";
+    while true {
+        let line = read_line(conn)?;
+        if __nexa_str_len(&line) < 3 {
+            return Err(__nexa_str_concat(&"malformed SMTP reply: ", &line));
+        }
+        match __nexa_str_parse_int(&__nexa_str_substr(&line, 0, 3)) {
+            Some(value) => {
+                if code < 0 {
+                    code = value;
+                } else if value != code {
+                    return Err("malformed SMTP reply (code changed mid-reply)");
+                }
+            }
+            None => {
+                return Err(__nexa_str_concat(&"malformed SMTP reply: ", &line));
+            }
+        }
+        if __nexa_str_len(&text) > 0 {
+            text = __nexa_str_concat(&text, &"\n");
+        }
+        if __nexa_str_len(&line) > 4 {
+            text = __nexa_str_concat(&text, &__nexa_str_substr(&line, 4, __nexa_str_len(&line) - 4));
+        }
+        if __nexa_str_len(&line) == 3 || __nexa_str_char_at(&line, 3) == 32 {
+            return Ok(Reply { code: code, text: text });
+        }
+        if __nexa_str_char_at(&line, 3) != 45 {
+            return Err(__nexa_str_concat(&"malformed SMTP reply: ", &line));
+        }
+    }
+    return Err("unreachable");
+}
+
+fn send_line(conn: &mut Conn, line: &String) -> Result<Unit, String> {
+    return __nexa_tcp_send(conn.handle, &__nexa_str_concat(line, &"\r\n"));
+}
+
+fn expect(reply: &Reply, wanted: i64, step: &String) -> Result<Unit, String> {
+    if reply.code == wanted {
+        return Ok(());
+    }
+    var message = __nexa_str_concat(&"SMTP ", step);
+    message = __nexa_str_concat(&message, &" failed: ");
+    message = __nexa_str_concat(&message, &__nexa_int_to_string(reply.code));
+    message = __nexa_str_concat(&message, &" ");
+    message = __nexa_str_concat(&message, &reply.text);
+    return Err(message);
+}
+
+fn command(conn: &mut Conn, line: &String, wanted: i64, step: &String) -> Result<Reply, String> {
+    send_line(conn, line)?;
+    let reply = read_reply(conn)?;
+    expect(&reply, wanted, step)?;
+    return Ok(reply);
+}
+
+// Whether the EHLO reply advertises `mechanism` under AUTH
+// (either "AUTH PLAIN LOGIN" or the legacy "AUTH=PLAIN" form).
+fn auth_advertised(ehlo_text: &String, mechanism: &String) -> bool {
+    let upper = __nexa_str_upper(ehlo_text);
+    let lines = __nexa_str_split(&upper, &"\n");
+    var i: i64 = 0;
+    while i < __nexa_vec_len_str(&lines) {
+        var line = __nexa_vec_get_str(&lines, i);
+        if __nexa_str_starts_with(&line, &"AUTH=") {
+            line = __nexa_str_concat(&"AUTH ", &__nexa_str_substr(&line, 5, __nexa_str_len(&line) - 5));
+        }
+        if __nexa_str_starts_with(&line, &"AUTH ") {
+            let mechanisms = __nexa_str_split(&__nexa_str_substr(&line, 5, __nexa_str_len(&line) - 5), &" ");
+            var k: i64 = 0;
+            while k < __nexa_vec_len_str(&mechanisms) {
+                if __nexa_vec_get_str(&mechanisms, k) == *mechanism {
+                    return true;
+                }
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn authenticate(conn: &mut Conn, config: &Smtp, ehlo_text: &String) -> Result<Unit, String> {
+    if auth_advertised(ehlo_text, &"PLAIN") {
+        var credentials: Vector<i64> = [];
+        __nexa_vec_push_i64(&mut credentials, 0);
+        let user_bytes = base64::bytes_of(&config.username);
+        var i: i64 = 0;
+        while i < __nexa_vec_len_i64(&user_bytes) {
+            __nexa_vec_push_i64(&mut credentials, __nexa_vec_get_i64(&user_bytes, i));
+            i += 1;
+        }
+        __nexa_vec_push_i64(&mut credentials, 0);
+        let password_bytes = base64::bytes_of(&config.password);
+        i = 0;
+        while i < __nexa_vec_len_i64(&password_bytes) {
+            __nexa_vec_push_i64(&mut credentials, __nexa_vec_get_i64(&password_bytes, i));
+            i += 1;
+        }
+        var line: String = "AUTH PLAIN ";
+        line = __nexa_str_concat(&line, &base64::encode_bytes(&credentials));
+        command(conn, &line, 235, &"AUTH PLAIN")?;
+        return Ok(());
+    }
+    if auth_advertised(ehlo_text, &"LOGIN") {
+        command(conn, &"AUTH LOGIN", 334, &"AUTH LOGIN")?;
+        command(conn, &base64::encode(&config.username), 334, &"AUTH LOGIN username")?;
+        command(conn, &base64::encode(&config.password), 235, &"AUTH LOGIN password")?;
+        return Ok(());
+    }
+    return Err("SMTP server does not advertise AUTH PLAIN or AUTH LOGIN; credentials not sent");
+}
+
+// Dot-stuffing: a line starting with '.' gets an extra '.', so
+// the body can never end the DATA phase early. (Our bodies are
+// base64, which has no dots, but headers are checked too.)
+fn dot_stuff(text: &String) -> String {
+    var out: String = "";
+    var line_start = true;
+    var i: i64 = 0;
+    let len = __nexa_str_len(text);
+    while i < len {
+        let code = __nexa_str_char_at(text, i);
+        if line_start && code == 46 {
+            out = __nexa_str_concat(&out, &".");
+        }
+        out = __nexa_str_concat(&out, &__nexa_str_substr(text, i, 1));
+        line_start = code == 10;
+        i += 1;
+    }
+    return out;
+}
+
+// Send one message with explicit connection settings.
+pub fn send_with(config: &Smtp, message: &Message) -> Result<Unit, String> {
+    if __nexa_str_len(&config.host) == 0 || has_crlf(&config.host) {
+        return Err("SMTP host is empty or contains CR/LF");
+    }
+    if config.port < 1 || config.port > 65535 {
+        return Err("SMTP port must be in 1..65535");
+    }
+    if __nexa_str_len(&config.helo_name) == 0 || has_crlf(&config.helo_name) || __nexa_str_contains(&config.helo_name, &" ") {
+        return Err("EHLO name is empty or contains a space/CR/LF");
+    }
+    let text = build_message(message)?;
+    var handle: i64 = -1;
+    if config.use_tls {
+        // Mode 0: verify against the public roots / OS store.
+        match __nexa_tls_connect(&config.host, config.port, 0, &"") {
+            Ok(value) => {
+                handle = value;
+            }
+            Err(problem) => {
+                return Err(problem);
+            }
+        }
+    } else {
+        match __nexa_tcp_connect(&config.host, config.port) {
+            Ok(value) => {
+                handle = value;
+            }
+            Err(problem) => {
+                return Err(problem);
+            }
+        }
+    }
+    var conn = Conn { handle: handle, buffer: "" };
+    match __nexa_tcp_set_timeout(handle, 30000) {
+        Ok(_) => {}
+        Err(problem) => {
+            __nexa_tcp_close(handle);
+            return Err(problem);
+        }
+    }
+    let result = converse(&mut conn, config, message, &text);
+    // Best-effort QUIT; the result above is what counts.
+    match send_line(&mut conn, &"QUIT") {
+        Ok(_) => {
+            match read_reply(&mut conn) {
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        Err(_) => {}
+    }
+    __nexa_tcp_close(handle);
+    return result;
+}
+
+fn send_rcpts(conn: &mut Conn, addresses: &Vector<String>) -> Result<Unit, String> {
+    var i: i64 = 0;
+    while i < __nexa_vec_len_str(addresses) {
+        var rcpt: String = "RCPT TO:<";
+        rcpt = __nexa_str_concat(&rcpt, &__nexa_vec_get_str(addresses, i));
+        rcpt = __nexa_str_concat(&rcpt, &">");
+        command(conn, &rcpt, 250, &"RCPT TO")?;
+        i += 1;
+    }
+    return Ok(());
+}
+
+fn converse(conn: &mut Conn, config: &Smtp, message: &Message, text: &String) -> Result<Unit, String> {
+    let greeting = read_reply(conn)?;
+    expect(&greeting, 220, &"greeting")?;
+    var ehlo_text: String = "";
+    send_line(conn, &__nexa_str_concat(&"EHLO ", &config.helo_name))?;
+    let ehlo = read_reply(conn)?;
+    if ehlo.code == 250 {
+        ehlo_text = ehlo.text;
+    } else if ehlo.code >= 500 && ehlo.code < 600 {
+        // Old servers refuse EHLO; HELO has no extensions, so no
+        // AUTH is possible on this connection.
+        command(conn, &__nexa_str_concat(&"HELO ", &config.helo_name), 250, &"HELO")?;
+    } else {
+        expect(&ehlo, 250, &"EHLO")?;
+    }
+    if __nexa_str_len(&config.username) > 0 {
+        authenticate(conn, config, &ehlo_text)?;
+    }
+    var mail_from: String = "MAIL FROM:<";
+    mail_from = __nexa_str_concat(&mail_from, &message.from);
+    mail_from = __nexa_str_concat(&mail_from, &">");
+    command(conn, &mail_from, 250, &"MAIL FROM")?;
+    send_rcpts(conn, &message.to)?;
+    send_rcpts(conn, &message.cc)?;
+    send_rcpts(conn, &message.bcc)?;
+    command(conn, &"DATA", 354, &"DATA")?;
+    var payload = dot_stuff(text);
+    if !__nexa_str_ends_with(&payload, &"\r\n") {
+        payload = __nexa_str_concat(&payload, &"\r\n");
+    }
+    payload = __nexa_str_concat(&payload, &".\r\n");
+    __nexa_tcp_send(conn.handle, &payload)?;
+    let accepted = read_reply(conn)?;
+    expect(&accepted, 250, &"message delivery")?;
+    return Ok(());
+}
+
+// Plain SMTP, no authentication. For a local relay or test
+// server; real providers require TLS + AUTH (send_tls_auth).
+pub fn send(host: &String, port: i64, message: &Message) -> Result<Unit, String> {
+    let config = smtp(host, port, false);
+    return send_with(&config, message);
+}
+
+// Implicit TLS (verified), no authentication.
+pub fn send_tls(host: &String, port: i64, message: &Message) -> Result<Unit, String> {
+    let config = smtp(host, port, true);
+    return send_with(&config, message);
+}
+
+// Plain SMTP with AUTH. The password crosses the network
+// base64-encoded but readable: local/test servers only.
+pub fn send_auth(host: &String, port: i64, username: &String, password: &String, message: &Message) -> Result<Unit, String> {
+    var config = smtp(host, port, false);
+    config.username = __nexa_str_concat(username, &"");
+    config.password = __nexa_str_concat(password, &"");
+    return send_with(&config, message);
+}
+
+// Implicit TLS (verified) with AUTH: the usual port-465 setup.
+pub fn send_tls_auth(host: &String, port: i64, username: &String, password: &String, message: &Message) -> Result<Unit, String> {
+    var config = smtp(host, port, true);
+    config.username = __nexa_str_concat(username, &"");
+    config.password = __nexa_str_concat(password, &"");
+    return send_with(&config, message);
+}

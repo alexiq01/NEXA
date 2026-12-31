@@ -70,9 +70,15 @@ pub struct Manifest {
     pub link_libs_present: bool,
     /// `[registry] index`: local index file (path relative to this
     /// package, or a `file://` URL) listing registry packages. Only
-    /// the root project's value is used. There is no hosted
-    /// registry; see [`crate::registry`].
+    /// the root project's value is used. Takes priority over
+    /// `[registry] url` when both are set; see [`crate::registry`].
     pub registry_index: Option<String>,
+    /// `[registry] url`: base URL of a hosted NPMX registry
+    /// (e.g. `https://registry.example.com`), used by
+    /// `nexac publish/search/install --registry` and to resolve
+    /// registry dependencies when no local index is configured.
+    /// See `docs/registry-deploy.md`.
+    pub registry_url: Option<String>,
     /// Where the manifest was loaded from, when loaded from disk.
     pub path: Option<PathBuf>,
 }
@@ -376,10 +382,16 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, ManifestError> {
                     }
                     manifest.registry_index = Some(parse_string(value, line_no)?);
                 }
+                "url" => {
+                    if manifest.registry_url.is_some() {
+                        return Err(err(line_no, "duplicate [registry] key `url`"));
+                    }
+                    manifest.registry_url = Some(parse_string(value, line_no)?);
+                }
                 other => {
                     return Err(err(
                         line_no,
-                        format!("unknown key `{other}` in [registry] (supported: `index`)"),
+                        format!("unknown key `{other}` in [registry] (supported: `index`, `url`)"),
                     ));
                 }
             },
@@ -475,9 +487,14 @@ mod tests {
         assert!(error.message.contains("unknown key `branch`"), "{error}");
         let error = parse_manifest("[link]\ndirs = [\"/opt/lib\"]\n").expect_err("dirs rejected");
         assert!(error.message.contains("unknown key `dirs`"), "{error}");
-        let error = parse_manifest("[registry]\nurl = \"https://example.invalid\"\n")
-            .expect_err("registry url rejected");
-        assert!(error.message.contains("unknown key `url`"), "{error}");
+        let parsed = parse_manifest("[registry]\nurl = \"https://example.invalid\"\n")
+            .expect("registry url parses");
+        assert_eq!(
+            parsed.registry_url.as_deref(),
+            Some("https://example.invalid")
+        );
+        let error = parse_manifest("[registry]\nfoo = \"x\"\n").expect_err("unknown registry key");
+        assert!(error.message.contains("unknown key `foo`"), "{error}");
         let error =
             parse_manifest("[dependencies]\nfoo = {}\n").expect_err("empty dependency rejected");
         assert!(error.message.contains("none of"), "{error}");

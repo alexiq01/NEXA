@@ -641,6 +641,7 @@ impl<'a> Lexer<'a> {
             }
             '?' => TokenKind::Question,
             '#' => TokenKind::Hash,
+            '$' => TokenKind::Dollar,
             '(' => TokenKind::LParen,
             ')' => TokenKind::RParen,
             '{' => TokenKind::LBrace,

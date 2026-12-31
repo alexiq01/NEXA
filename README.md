@@ -80,11 +80,17 @@ ABI classification lands.
 
 ## Status
 
-NEXA **v1.0.0** (2026-12-28) is the current release and the first
-stable one — see [docs/stability.md](docs/stability.md) for what
+NEXA **v1.1.0** (2026-12-30) is the current release; v1.0.0
+(2026-12-28) was the first stable one — see [docs/stability.md](docs/stability.md) for what
 the 1.x series promises and
-[docs/release-notes-v1.0.0.md](docs/release-notes-v1.0.0.md) for
-the full notes. v1.0.0 adds borrowed trait objects
+[docs/release-notes-v1.1.0.md](docs/release-notes-v1.1.0.md) for
+the full notes. v1.1.0 adds `Box<dyn Trait>`, `macro_rules!`
+macros, or-patterns, lazy futures, a hosted NPMX registry
+(server written in NEXA, `nexac install --registry <url>`),
+`std::image`/`std::audio`/`std::mail`, `nexac build apk`
+(debug-signed), expanded `std::gui`, a ~2x faster VM
+interpreter (dispatch optimization, not a JIT; bytecode v8),
+and the native cancel/panic leak fix. v1.0.0 added borrowed trait objects
 (`&dyn Trait` / `&mut dyn Trait`, vtable dispatch on both
 targets, `NX0231` object-safety, bytecode v7), eager
 `async fn` + `await` (calling spawns immediately and returns
@@ -97,7 +103,7 @@ concurrent TLS web server (`web::serve_concurrent`,
 (argv, no shell), `std::test`, `nexac fmt`/`test`/`doc`
 upgrades, an NPMX backtracking semver solver with
 `nexac publish`/`search` (local index, `NX0912`), and NEXA
-Studio 1.0.0 with a replay-based debugger panel.
+Studio 1.1.0 with a replay-based debugger panel.
 
 Earlier releases: v0.1.0 (2026-12-26) was the first, with all
 ten milestones below implemented and tested; v0.2.0 added
@@ -119,14 +125,14 @@ native fib 2.0 ms vs C 1.34 ms; native web ≈4.2–4.6k req/s on
 loopback; an unresolved VM regression vs v0.2 on the shared
 measurement host is reported there as-is).
 
-### Known limitations (v1.0.0)
+### Known limitations (v1.1.0)
 
-- No owned `Box<dyn Trait>` — NEXA has no box type yet, so trait
-  objects are borrowed only (`&dyn` / `&mut dyn`); bare
-  `dyn Trait` is a diagnostic. No default trait methods,
+- Bare `dyn Trait` is a diagnostic (use `&dyn`, `&mut dyn`, or
+  `Box<dyn Trait>`). No default trait methods,
   associated types, supertraits, or arithmetic bounds yet.
-- `async fn` is eager, not lazy futures: calling it spawns the
-  task immediately. There is no `Future<T>` value to poll later.
+- `async fn` is eager (calling spawns immediately); lazy
+  futures (`let f = lazy worker(21);`) are deferred tasks, not
+  poll/state-machine futures — no combinators or IO reactor.
 - Native TLS loads the system OpenSSL at runtime and native
   `std::db` loads system `libsqlite3`; without them those calls
   fail with a clear error naming what to install. The VM bundles
@@ -138,11 +144,16 @@ measurement host is reported there as-is).
   stored + deflate). Database parameters bind as TEXT (column
   affinity converts). `std::http` has no compression, cookies,
   connection reuse, or client certificates.
-- Native memory is freed at scope exit/drop, but values still
-  live across a panic are not dropped, and native task
-  cancellation/panic can leak owning locals (spec section 10).
-  On the VM, a recursive closure's environment cycle is not
-  reclaimed.
+- Native cancel/panic drops owning locals via a cleanup stack
+  (v1.1.0); values handed to an `extern "C"` callee remain the
+  callee's responsibility. On the VM, a recursive closure's
+  environment cycle is not reclaimed.
+- `nexac build apk` produces debug-signed APKs whose shell
+  bundles source/bytecode + web UI; it does not yet execute
+  the NEXA VM on-device. The hosted registry is a small-team
+  sequential server (one publish token, 900 KB bundles) and
+  needs a container host, not Vercel/serverless. `std::mail`
+  has implicit TLS only (no STARTTLS).
 - Generics are monomorphized per concrete instantiation on both
   targets; type arguments are inferred (no turbofish), and
   expanding recursive instantiation is `NX0501` past 256

@@ -2,8 +2,10 @@ module gui;
 
 // Immediate-mode-ish GUI served over HTTP from NEXA itself.
 //
-// The program declares widgets on an `App` (label, button, text
-// input, counter, list), then `serve` listens on a TCP port and
+// The program declares widgets on an `App` (heading, label,
+// separator, button, text input, textarea, checkbox, slider,
+// select, counter, progress bar, list), then `serve` listens on a
+// TCP port and
 // answers browsers itself: `GET /` returns a self-contained
 // HTML/JS page, `GET /state` returns the widget tree as JSON, and
 // the page posts user actions to `POST /event` as
@@ -37,6 +39,9 @@ pub struct Widget {
     pub text: String,
     pub value: String,
     pub number: i64,
+    // Select options (newline-joined) or slider bounds
+    // ("min,max,step"); empty for other kinds.
+    pub options: String,
 }
 
 pub struct App {
@@ -66,7 +71,11 @@ fn find(app: &App, id: &String) -> i64 {
 }
 
 fn declare(app: &mut App, kind: &String, id: &String, text: &String, value: &String, number: i64) {
-    let widget = Widget { kind: __nexa_str_concat(kind, &""), id: __nexa_str_concat(id, &""), text: __nexa_str_concat(text, &""), value: __nexa_str_concat(value, &""), number: number };
+    declare_options(app, kind, id, text, value, number, &"");
+}
+
+fn declare_options(app: &mut App, kind: &String, id: &String, text: &String, value: &String, number: i64, options: &String) {
+    let widget = Widget { kind: __nexa_str_concat(kind, &""), id: __nexa_str_concat(id, &""), text: __nexa_str_concat(text, &""), value: __nexa_str_concat(value, &""), number: number, options: __nexa_str_concat(options, &"") };
     let existing = find(app, id);
     if existing >= 0 {
         __nexa_vec_set(&mut app.widgets, existing, widget);
@@ -100,6 +109,147 @@ pub fn counter(app: &mut App, id: &String, text: &String, initial: i64) {
 
 pub fn list(app: &mut App, id: &String, text: &String) {
     declare(app, &"list", id, text, &"", 0);
+}
+
+// A section heading (larger than a label).
+pub fn heading(app: &mut App, id: &String, text: &String) {
+    declare(app, &"heading", id, text, &"", 0);
+}
+
+// A horizontal rule between sections.
+pub fn separator(app: &mut App, id: &String) {
+    declare(app, &"separator", id, &"", &"", 0);
+}
+
+// A multi-line text area. Like a text input, its value is synced
+// into the App before every handler call; read it with
+// `value(app, id)`. The page posts an event for it on change.
+pub fn textarea(app: &mut App, id: &String, text: &String, initial: &String) {
+    declare(app, &"textarea", id, text, initial, 0);
+}
+
+// A checkbox. Read it with `checked(app, id)`; toggling posts an
+// event whose value is "true" or "false".
+pub fn checkbox(app: &mut App, id: &String, text: &String, initial: bool) {
+    var value: String = "false";
+    if initial {
+        value = "true";
+    }
+    declare(app, &"checkbox", id, text, &value, 0);
+}
+
+// Whether a checkbox is checked (false when unknown).
+pub fn checked(app: &App, id: &String) -> bool {
+    return value(app, id) == "true";
+}
+
+pub fn set_checked(app: &mut App, id: &String, is_checked: bool) -> bool {
+    if is_checked {
+        return set_value(app, id, &"true");
+    }
+    return set_value(app, id, &"false");
+}
+
+// A slider between `min` and `max` (inclusive). Read it with
+// `number(app, id)`; moving it posts an event whose value is the
+// new number as text, and the number is synced before the handler.
+pub fn slider(app: &mut App, id: &String, text: &String, min: i64, max: i64, initial: i64) {
+    var lo = min;
+    var hi = max;
+    if hi < lo {
+        let swap = lo;
+        lo = hi;
+        hi = swap;
+    }
+    var start = initial;
+    if start < lo {
+        start = lo;
+    }
+    if start > hi {
+        start = hi;
+    }
+    let bounds = f"{lo},{hi},1";
+    declare_options(app, &"slider", id, text, &"", start, &bounds);
+}
+
+// A drop-down select. Options are shown in order; read the chosen
+// one with `value(app, id)`. `initial` should be one of the options
+// (the first option is used when it is not). Changing it posts an
+// event whose value is the chosen option.
+pub fn select(app: &mut App, id: &String, text: &String, options: &Vector<String>, initial: &String) {
+    var joined: String = "";
+    var chosen = __nexa_str_concat(initial, &"");
+    var found = false;
+    var i: i64 = 0;
+    while i < __nexa_vec_len_str(options) {
+        if i > 0 {
+            joined = __nexa_str_concat(&joined, &"\n");
+        }
+        joined = __nexa_str_concat(&joined, &one_line(&options[i]));
+        if options[i] == *initial {
+            found = true;
+        }
+        i += 1;
+    }
+    if !found && __nexa_vec_len_str(options) > 0 {
+        chosen = __nexa_str_concat(&options[0], &"");
+    }
+    declare_options(app, &"select", id, text, &chosen, 0, &joined);
+}
+
+// A progress bar, `percent` clamped to 0..100. Update it from the
+// handler with `set_progress`; it posts no events.
+pub fn progress(app: &mut App, id: &String, text: &String, percent: i64) {
+    declare(app, &"progress", id, text, &"", clamp_percent(percent));
+}
+
+fn clamp_percent(percent: i64) -> i64 {
+    if percent < 0 {
+        return 0;
+    }
+    if percent > 100 {
+        return 100;
+    }
+    return percent;
+}
+
+pub fn set_progress(app: &mut App, id: &String, percent: i64) -> bool {
+    return set_number(app, id, clamp_percent(percent));
+}
+
+// Remove a widget; false when the id is unknown.
+pub fn remove(app: &mut App, id: &String) -> bool {
+    let index = find(app, id);
+    if index < 0 {
+        return false;
+    }
+    var kept: Vector<Widget> = [];
+    var i: i64 = 0;
+    while i < __nexa_vec_len(&app.widgets) {
+        if i != index {
+            // Copy field by field: pushing `app.widgets[i]` would
+            // move out of the borrowed App (NX0301).
+            let copy = Widget { kind: __nexa_str_concat(&app.widgets[i].kind, &""), id: __nexa_str_concat(&app.widgets[i].id, &""), text: __nexa_str_concat(&app.widgets[i].text, &""), value: __nexa_str_concat(&app.widgets[i].value, &""), number: app.widgets[i].number, options: __nexa_str_concat(&app.widgets[i].options, &"") };
+            __nexa_vec_push(&mut kept, copy);
+        }
+        i += 1;
+    }
+    app.widgets = kept;
+    return true;
+}
+
+// Remove every widget (the title stays).
+pub fn clear(app: &mut App) {
+    var empty: Vector<Widget> = [];
+    app.widgets = empty;
+}
+
+pub fn widget_count(app: &App) -> i64 {
+    return __nexa_vec_len(&app.widgets);
+}
+
+pub fn has_widget(app: &App, id: &String) -> bool {
+    return find(app, id) >= 0;
 }
 
 pub fn set_text(app: &mut App, id: &String, text: &String) -> bool {
@@ -230,8 +380,8 @@ fn json_quote(text: &String) -> String {
 }
 
 // The widget tree as JSON: {"title": ..., "widgets": [{kind, id,
-// text, value, number}, ...]}. This is what GET /state and every
-// POST /event reply carry.
+// text, value, number, options}, ...]}. This is what GET /state
+// and every POST /event reply carry.
 pub fn state_json(app: &App) -> String {
     var out = __nexa_str_concat(&"{\"title\":", &json_quote(&app.title));
     out = __nexa_str_concat(&out, &",\"widgets\":[");
@@ -249,6 +399,8 @@ pub fn state_json(app: &App) -> String {
         widget = __nexa_str_concat(&widget, &json_quote(&app.widgets[i].value));
         widget = __nexa_str_concat(&widget, &",\"number\":");
         widget = __nexa_str_concat(&widget, &__nexa_int_to_string(app.widgets[i].number));
+        widget = __nexa_str_concat(&widget, &",\"options\":");
+        widget = __nexa_str_concat(&widget, &json_quote(&app.widgets[i].options));
         widget = __nexa_str_concat(&widget, &"}");
         out = __nexa_str_concat(&out, &widget);
         i += 1;
@@ -289,11 +441,12 @@ pub fn page_html(app: &App) -> String {
     page = __nexa_str_concat(&page, &".w{margin:.6rem 0}button{padding:.4rem 1rem;cursor:pointer}");
     page = __nexa_str_concat(&page, &"input{padding:.4rem;width:100%;box-sizing:border-box}");
     page = __nexa_str_concat(&page, &".counter span{display:inline-block;min-width:3rem;text-align:center;font-weight:600}");
+    page = __nexa_str_concat(&page, &"textarea,select{padding:.4rem;width:100%;box-sizing:border-box}hr{border:0;border-top:1px solid #ccc}progress{width:100%}input[type=range]{padding:0}input[type=checkbox]{width:auto}label{display:block;margin-bottom:.2rem}.check label{display:inline;margin-left:.4rem}");
     page = __nexa_str_concat(&page, &"</style></head><body><h1 id=\"title\"></h1><div id=\"app\"></div><script>");
-    page = __nexa_str_concat(&page, &"function collect(){var inputs={};document.querySelectorAll('input[data-id]').forEach(function(el){inputs[el.dataset.id]=el.value;});return inputs;}");
+    page = __nexa_str_concat(&page, &"function collect(){var inputs={};document.querySelectorAll('input[data-id],textarea[data-id],select[data-id]').forEach(function(el){inputs[el.dataset.id]=(el.type==='checkbox')?String(el.checked):el.value;});return inputs;}");
     page = __nexa_str_concat(&page, &"function post(id,value){fetch('/event',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id,value:value,inputs:collect()})}).then(function(r){return r.json();}).then(render);}");
     page = __nexa_str_concat(&page, &"function el(tag,text){var node=document.createElement(tag);node.textContent=text;return node;}");
-    page = __nexa_str_concat(&page, &"function render(state){document.getElementById('title').textContent=state.title;var active=document.activeElement;var focusId=active&&active.dataset?active.dataset.id:null;var focusValue=focusId?active.value:null;var root=document.getElementById('app');root.innerHTML='';state.widgets.forEach(function(w){var box=document.createElement('div');box.className='w';if(w.kind==='label'){box.appendChild(el('p',w.text));}else if(w.kind==='button'){var b=el('button',w.text);b.onclick=function(){post(w.id,'');};box.appendChild(b);}else if(w.kind==='text_input'){box.appendChild(el('label',w.text));var input=document.createElement('input');input.dataset.id=w.id;input.value=(w.id===focusId)?focusValue:w.value;input.onchange=function(){post(w.id,input.value);};input.onkeydown=function(e){if(e.key==='Enter'){post(w.id,input.value);}};box.appendChild(input);}else if(w.kind==='counter'){box.className='w counter';box.appendChild(el('span',w.text));var dec=el('button','-');dec.onclick=function(){post(w.id,'dec');};var num=el('span',String(w.number));var inc=el('button','+');inc.onclick=function(){post(w.id,'inc');};box.appendChild(dec);box.appendChild(num);box.appendChild(inc);}else if(w.kind==='list'){box.appendChild(el('p',w.text));var ul=document.createElement('ul');if(w.value){w.value.split('\\n').forEach(function(item){ul.appendChild(el('li',item));});}box.appendChild(ul);}root.appendChild(box);});if(focusId){var again=document.querySelector('input[data-id=\"'+focusId+'\"]');if(again){again.focus();}}}");
+    page = __nexa_str_concat(&page, &"function render(state){document.getElementById('title').textContent=state.title;var active=document.activeElement;var focusId=active&&active.dataset?active.dataset.id:null;var focusValue=focusId?active.value:null;var root=document.getElementById('app');root.innerHTML='';state.widgets.forEach(function(w){var box=document.createElement('div');box.className='w';if(w.kind==='label'){box.appendChild(el('p',w.text));}else if(w.kind==='button'){var b=el('button',w.text);b.onclick=function(){post(w.id,'');};box.appendChild(b);}else if(w.kind==='text_input'){box.appendChild(el('label',w.text));var input=document.createElement('input');input.dataset.id=w.id;input.value=(w.id===focusId)?focusValue:w.value;input.onchange=function(){post(w.id,input.value);};input.onkeydown=function(e){if(e.key==='Enter'){post(w.id,input.value);}};box.appendChild(input);}else if(w.kind==='counter'){box.className='w counter';box.appendChild(el('span',w.text));var dec=el('button','-');dec.onclick=function(){post(w.id,'dec');};var num=el('span',String(w.number));var inc=el('button','+');inc.onclick=function(){post(w.id,'inc');};box.appendChild(dec);box.appendChild(num);box.appendChild(inc);}else if(w.kind==='heading'){box.appendChild(el('h2',w.text));}else if(w.kind==='separator'){box.appendChild(document.createElement('hr'));}else if(w.kind==='textarea'){box.appendChild(el('label',w.text));var area=document.createElement('textarea');area.dataset.id=w.id;area.rows=4;area.value=(w.id===focusId)?focusValue:w.value;area.onchange=function(){post(w.id,area.value);};box.appendChild(area);}else if(w.kind==='checkbox'){box.className='w check';var check=document.createElement('input');check.type='checkbox';check.dataset.id=w.id;check.checked=(w.value==='true');check.onchange=function(){post(w.id,String(check.checked));};box.appendChild(check);box.appendChild(el('label',w.text));}else if(w.kind==='slider'){box.appendChild(el('label',w.text));var bounds=(w.options||'0,100,1').split(',');var range=document.createElement('input');range.type='range';range.dataset.id=w.id;range.min=bounds[0];range.max=bounds[1];range.step=bounds[2]||'1';range.value=String(w.number);var shown=el('span',String(w.number));range.oninput=function(){shown.textContent=range.value;};range.onchange=function(){post(w.id,range.value);};box.appendChild(range);box.appendChild(shown);}else if(w.kind==='select'){box.appendChild(el('label',w.text));var sel=document.createElement('select');sel.dataset.id=w.id;(w.options?w.options.split('\\n'):[]).forEach(function(option){var opt=el('option',option);opt.value=option;sel.appendChild(opt);});sel.value=w.value;sel.onchange=function(){post(w.id,sel.value);};box.appendChild(sel);}else if(w.kind==='progress'){box.appendChild(el('label',w.text));var bar=document.createElement('progress');bar.max=100;bar.value=w.number;box.appendChild(bar);box.appendChild(el('span',String(w.number)+'%'));}else if(w.kind==='list'){box.appendChild(el('p',w.text));var ul=document.createElement('ul');if(w.value){w.value.split('\\n').forEach(function(item){ul.appendChild(el('li',item));});}box.appendChild(ul);}root.appendChild(box);});if(focusId){var again=document.querySelector('[data-id=\"'+focusId+'\"]');if(again){again.focus();}}}");
     page = __nexa_str_concat(&page, &"fetch('/state').then(function(r){return r.json();}).then(render);");
     page = __nexa_str_concat(&page, &"</script></body></html>\n");
     return page;
@@ -544,7 +697,7 @@ fn apply_event(app: &mut App, body: &String, event: &Event) {
         var texts: Vector<String> = [];
         var i: i64 = 0;
         while i < __nexa_vec_len(&app.widgets) {
-            if app.widgets[i].kind == "text_input" {
+            if app.widgets[i].kind == "text_input" || app.widgets[i].kind == "textarea" || app.widgets[i].kind == "select" || app.widgets[i].kind == "checkbox" || app.widgets[i].kind == "slider" {
                 let widget_id = __nexa_str_concat(&app.widgets[i].id, &"");
                 match json_member(&inputs, &widget_id) {
                     Some(text) => {
@@ -558,15 +711,33 @@ fn apply_event(app: &mut App, body: &String, event: &Event) {
         }
         var j: i64 = 0;
         while j < __nexa_vec_len_str(&ids) {
-            set_value(app, &ids[j], &texts[j]);
+            let at = find(app, &ids[j]);
+            if at >= 0 && app.widgets[at].kind == "slider" {
+                match __nexa_str_parse_int(&texts[j]) {
+                    Some(number) => {
+                        set_number(app, &ids[j], number);
+                    }
+                    None => {}
+                }
+            } else {
+                set_value(app, &ids[j], &texts[j]);
+            }
             j += 1;
         }
     }
     let index = find(app, &event.id);
     if index >= 0 {
         let kind = __nexa_str_concat(&app.widgets[index].kind, &"");
-        if kind == "text_input" {
+        if kind == "text_input" || kind == "textarea" || kind == "select" || kind == "checkbox" {
             set_value(app, &event.id, &event.value);
+        }
+        if kind == "slider" {
+            match __nexa_str_parse_int(&event.value) {
+                Some(number) => {
+                    set_number(app, &event.id, number);
+                }
+                None => {}
+            }
         }
         if kind == "counter" {
             if event.value == "inc" {
