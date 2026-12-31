@@ -495,6 +495,81 @@ void nexa_free_owned(void *ptr) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Unwind cleanup stack                                                */
+/*                                                                     */
+/* Cancellation and panic unwind by longjmp, which bypasses the MIR */
+/* drop statements in the abandoned frames. To keep that from       */
+/* leaking owning locals, generated code registers each owning      */
+/* local (zero-initialized at frame entry, nulled by moves and by   */
+/* explicit drops, so dropping it here is always safe and at most   */
+/* once) plus transient owning spill slots that are live across a   */
+/* checkpoint (channel-send value, spawn argument block, moved      */
+/* aggregate fields / call arguments under construction) on this    */
+/* thread-local stack. The checkpoint/panic path runs the stack     */
+/* newest-first before longjmp, while the frames are still live;    */
+/* a frame unregisters with nexa_cleanup_pop_to on normal return,   */
+/* so the returned value (already loaded for the caller) and every  */
+/* local the MIR already dropped are never dropped twice. Node      */
+/* storage is a stack slot in the registering frame: registration   */
+/* allocates nothing and cannot fail.                               */
+/* ------------------------------------------------------------------ */
+
+typedef struct NexaCleanup {
+    void (*drop)(void *);
+    void *value;
+    struct NexaCleanup *prev;
+} NexaCleanup;
+
+static NX_THREAD_LOCAL NexaCleanup *nexa_cleanup_top = NULL;
+/* Set while the stack is being run. Drop glue never checkpoints,
+ * but it can release task handles / channels whose element glue
+ * recurses; a checkpoint observed mid-cleanup must not longjmp
+ * past the remaining entries, and a panic mid-cleanup abandons the
+ * rest to the task-boundary backstop in nexa_task_main. */
+static NX_THREAD_LOCAL int nexa_cleanup_running = 0;
+
+void *nexa_cleanup_mark(void) {
+    return nexa_cleanup_top;
+}
+
+void nexa_cleanup_push(void *node_storage, void (*drop)(void *),
+                       void *value) {
+    NexaCleanup *node = (NexaCleanup *)node_storage;
+    node->drop = drop;
+    node->value = value;
+    node->prev = nexa_cleanup_top;
+    nexa_cleanup_top = node;
+}
+
+/* Unregister every entry above `mark` without dropping (normal
+ * return / ownership transferred to a container, queue or callee).
+ * `mark` is a previous nexa_cleanup_mark result on this thread. */
+void nexa_cleanup_pop_to(void *mark) {
+    while (nexa_cleanup_top && nexa_cleanup_top != (NexaCleanup *)mark) {
+        nexa_cleanup_top = nexa_cleanup_top->prev;
+    }
+}
+
+/* Drop every registered value, newest first. Each entry is
+ * unlinked before its drop runs, so re-entrant cleanup (a drop
+ * that releases a task/channel whose glue drops more values) can
+ * never run an entry twice. */
+static void nexa_cleanup_run_all(void) {
+    if (nexa_cleanup_running) {
+        return;
+    }
+    nexa_cleanup_running = 1;
+    while (nexa_cleanup_top) {
+        NexaCleanup *node = nexa_cleanup_top;
+        nexa_cleanup_top = node->prev;
+        if (node->drop) {
+            node->drop(node->value);
+        }
+    }
+    nexa_cleanup_running = 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Tasks                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -535,8 +610,11 @@ static NX_THREAD_LOCAL NexaTask *nexa_current_task = NULL;
 
 static void nexa_checkpoint(void) {
     NexaTask *task = nexa_current_task;
-    if (task && task->jump_set &&
+    if (task && task->jump_set && !nexa_cleanup_running &&
         atomic_load(&task->cancel_requested)) {
+        /* Drop owning locals of every abandoned frame while they
+         * are still live, then unwind. */
+        nexa_cleanup_run_all();
         longjmp(task->jump, 2);
     }
 }
@@ -553,6 +631,16 @@ static void *nexa_task_main(void *arg) {
         atomic_store(&task->state, TASK_PANICKED);
     } else {
         atomic_store(&task->state, TASK_CANCELLED);
+    }
+    if (code != 0) {
+        /* Backstop: the checkpoint/panic path already ran the
+         * cleanup stack before longjmp, so this is normally empty.
+         * It only has entries when a panic interrupted cleanup
+         * itself (drop glue panicking); the abandoned frames'
+         * stack memory is still intact here, so dropping the
+         * remaining registered values is still safe. */
+        nexa_cleanup_running = 0;
+        nexa_cleanup_run_all();
     }
     nexa_current_task = NULL;
     nexa_task_drop_ref(task, 1);
@@ -683,14 +771,31 @@ void nexa_sleep_ms(int64_t ms) {
 void nexa_panic(const char *message) {
     NexaTask *task = nexa_current_task;
     if (task && task->jump_set) {
-        snprintf(task->panic_message, sizeof(task->panic_message), "%s",
-                 message ? message : "panic");
+        if (!nexa_cleanup_running || !task->panic_message[0]) {
+            snprintf(task->panic_message, sizeof(task->panic_message),
+                     "%s", message ? message : "panic");
+        }
         nexa_free_owned((void *)message);
+        if (nexa_cleanup_running) {
+            /* Panic inside drop glue during cleanup: abandon the
+             * remaining entries to the task-boundary backstop. */
+            longjmp(task->jump, 1);
+        }
+        /* Copy/free the message first: it may be owned by a local
+         * the cleanup stack is about to drop (the registry makes
+         * that second free a no-op). */
+        nexa_cleanup_run_all();
         longjmp(task->jump, 1);
     }
     printf("%s\n", message ? message : "panic");
     fflush(stdout);
     nexa_free_owned((void *)message);
+    if (!nexa_cleanup_running) {
+        /* Main-thread panic exits the process, but dropping first
+         * releases task handles/channels deterministically instead
+         * of abandoning them. */
+        nexa_cleanup_run_all();
+    }
     _Exit(101);
 }
 
