@@ -48,6 +48,14 @@
 //! clock and the instruction limit still apply), because
 //! `std::time::Instant`/`SystemTime` panic on
 //! `wasm32-unknown-unknown`.
+//!
+//! Execution uses predecoded threaded code with fused
+//! superinstructions and pooled call frames (see the `prepared`
+//! module). That is an interpreter dispatch optimization, not a
+//! JIT: no native code is generated, and the bytecode format is
+//! unchanged.
+
+mod prepared;
 
 use nexa_bytecode::{
     verify, AggregateKind, BinOp, Constant, Instruction, Module, TypeTag, UnOp, VecOp,
@@ -322,8 +330,15 @@ fn run_module_inner<'a>(
     })?;
     let stdin_lines = config.stdin.clone().map(VecDeque::from);
     let args = config.args.clone();
+    // Predecode once per run. Fusion is disabled with a debugger
+    // hook (it must observe every original instruction) and with a
+    // per-task cpu instruction budget (accounting stays exact).
+    let fuse = debug_hook.is_none() && module.resources.cpu_instructions.is_none();
+    let prepared = Rc::new(prepared::prepare_module(module, fuse));
     let mut vm = Vm {
         module,
+        prepared,
+        frame_pool: Vec::new(),
         config,
         output: String::new(),
         stderr: String::new(),
@@ -431,11 +446,20 @@ enum Value {
     Channel(Rc<RefCell<ChannelState>>),
     /// Task handle (scheduler task id).
     Task(u32),
-    /// Trait object `&dyn Trait`: borrowed data cell plus vtable
-    /// (function table indices in trait declaration order).
+    /// Trait object `&dyn Trait` / `Box<dyn Trait>`: data cell plus
+    /// vtable (function table indices in trait declaration order).
+    /// For a box the cell is owned by the box value; dropping the
+    /// last reference reclaims it.
     Dyn {
         data: Cell,
         vtable: Rc<Vec<u32>>,
+    },
+    /// Lazy future: a task function plus its captured arguments.
+    /// The task does not exist until `Await`/`FutureSpawn` starts
+    /// it; dropping the future cancels it unstarted.
+    Future {
+        func: u32,
+        args: Vec<Value>,
     },
 }
 
@@ -470,7 +494,13 @@ fn value_size(value: &Value, depth: usize) -> u64 {
                 .as_ref()
                 .map_or(0, |env| value_size(&env.borrow(), depth + 1))
         }
-        Value::Dyn { .. } => 32,
+        Value::Dyn { data, .. } => 32 + value_size(&data.borrow(), depth + 1),
+        Value::Future { args, .. } => {
+            64 + args
+                .iter()
+                .map(|arg| value_size(arg, depth + 1))
+                .sum::<u64>()
+        }
         Value::Channel(_) => 128,
         Value::Task(_) => 64,
         _ => 16,
@@ -615,6 +645,7 @@ fn format_value(value: &Value, depth: usize) -> String {
         Value::Ref(inner) => format_value(&inner.borrow(), depth + 1),
         Value::Fn(_) | Value::Closure { .. } => "<fn>".to_owned(),
         Value::Dyn { .. } => "<dyn>".to_owned(),
+        Value::Future { .. } => "<future>".to_owned(),
         Value::Channel(_) => "<channel>".to_owned(),
         Value::Task(id) => format!("<task {id}>"),
         Value::Array(items) | Value::Vector(items) => {
@@ -651,9 +682,15 @@ fn format_value(value: &Value, depth: usize) -> String {
 
 struct Frame {
     function: usize,
+    /// Index into the function's prepared code (see `prepared`),
+    /// not a byte offset; `Vm::byte_pc_of` translates for the line
+    /// table.
     pc: usize,
     locals: Vec<Cell>,
     stack: Vec<Value>,
+    /// Fused-call return handling for this frame as a caller (see
+    /// `prepared::PendingReturn`); `None` for ordinary calls.
+    pending_return: Option<prepared::PendingReturn>,
 }
 
 /// Instructions a task may run before the scheduler preempts it at a
@@ -799,6 +836,12 @@ struct Vm<'a, 'h> {
     next_channel_id: u64,
     accounted_consts: HashSet<u32>,
     debug_hook: Option<&'h mut DebugHook<'a>>,
+    /// Predecoded threaded code for this run (see `prepared`).
+    prepared: Rc<prepared::PreparedModule>,
+    /// Recycled call frames. A pooled frame's local cells are only
+    /// reused when uniquely owned, so a reference that escaped the
+    /// frame can never observe a later call's locals.
+    frame_pool: Vec<Frame>,
 }
 
 impl Vm<'_, '_> {
@@ -810,6 +853,22 @@ impl Vm<'_, '_> {
         &mut self.tasks[self.current].frames
     }
 
+    /// Original bytecode offset for a frame's prepared-code pc, for
+    /// line-table lookups. One past the last operation maps to the
+    /// code length, matching the pre-prepared interpreter, whose pc
+    /// advanced past the executing instruction before its handler
+    /// ran (so error locations are unchanged).
+    fn byte_pc_of(&self, frame: &Frame) -> u32 {
+        self.prepared
+            .functions
+            .get(frame.function)
+            .map_or(0, |func| {
+                func.code
+                    .get(frame.pc)
+                    .map_or(func.byte_len, |decoded| decoded.byte_pc)
+            })
+    }
+
     /// Snapshot for the debugger hook (see [`DebugSnapshot`]).
     fn debug_snapshot(&self) -> DebugSnapshot {
         let frames = self
@@ -818,7 +877,7 @@ impl Vm<'_, '_> {
             .map(|frame| {
                 let func = &self.module.functions[frame.function];
                 let (line, column) = func
-                    .line_at(u32::try_from(frame.pc).unwrap_or(u32::MAX))
+                    .line_at(self.byte_pc_of(frame))
                     .map_or((None, None), |(l, c)| (Some(l), Some(c)));
                 DebugFrame {
                     function_index: frame.function,
@@ -850,8 +909,23 @@ impl Vm<'_, '_> {
             || ("<vm>".to_owned(), None, None),
             |frame| {
                 let func = &self.module.functions[frame.function];
+                // The pc advanced past the executing group before
+                // its handler ran; attribute the error to that
+                // group's last instruction, not the next group
+                // (a fused group may span source lines).
+                let byte_pc = frame
+                    .pc
+                    .checked_sub(1)
+                    .and_then(|prev| {
+                        self.prepared
+                            .functions
+                            .get(frame.function)
+                            .and_then(|prepared| prepared.code.get(prev))
+                            .map(|decoded| decoded.last_byte_pc)
+                    })
+                    .unwrap_or_else(|| self.byte_pc_of(frame));
                 let (line, column) = func
-                    .line_at(u32::try_from(frame.pc).unwrap_or(u32::MAX))
+                    .line_at(byte_pc)
                     .map_or((None, None), |(l, c)| (Some(l), Some(c)));
                 (func.name.clone(), line, column)
             },
@@ -867,48 +941,235 @@ impl Vm<'_, '_> {
         }
     }
 
-    fn make_frame(&self, function: usize, args: Vec<Value>) -> Result<Frame, RuntimeError> {
+    /// A frame for `function` expecting `argc` arguments, with
+    /// locals reset to `Unit` (slot 0 is the reserved return place,
+    /// arguments follow). Reuses a pooled frame when available: its
+    /// locals/stack allocations and any uniquely-owned local cells
+    /// are recycled instead of allocating per call. A cell that is
+    /// still referenced from outside the frame (an escaped
+    /// reference or closure capture) is never reused, so pooling
+    /// cannot create aliasing the unfused interpreter would not.
+    fn blank_frame(&mut self, function: usize, argc: usize) -> Result<Frame, RuntimeError> {
         let func = self
             .module
             .functions
             .get(function)
             .ok_or_else(|| self.error(format!("call to unknown function index {function}")))?;
-        if args.len() != usize::from(func.arity) {
+        if argc != usize::from(func.arity) {
             return Err(self.error(format!(
                 "function `{}` takes {} argument(s), got {}",
-                func.name,
-                func.arity,
-                args.len()
+                func.name, func.arity, argc
             )));
         }
-        // Build locals directly: slot 0 is reserved, args follow, the
-        // rest start as Unit. (Previously every slot was allocated as
-        // Unit first and arg slots were then replaced, wasting an
-        // allocation per argument on every call.)
-        let mut locals: Vec<Cell> = Vec::with_capacity(usize::from(func.locals));
-        locals.push(cell(Value::Unit));
-        locals.extend(args.into_iter().map(cell));
-        while locals.len() < usize::from(func.locals) {
-            locals.push(cell(Value::Unit));
-        }
-        Ok(Frame {
+        let locals_count = usize::from(func.locals);
+        let stack_want = usize::from(func.max_stack).min(16);
+        let mut frame = self.frame_pool.pop().unwrap_or(Frame {
             function,
             pc: 0,
-            locals,
-            stack: Vec::with_capacity(16),
-        })
+            locals: Vec::new(),
+            stack: Vec::new(),
+            pending_return: None,
+        });
+        frame.function = function;
+        frame.pc = 0;
+        frame.pending_return = None;
+        frame.stack.clear();
+        if frame.stack.capacity() < stack_want {
+            frame.stack.reserve(stack_want - frame.stack.capacity());
+        }
+        frame.locals.truncate(locals_count);
+        for slot in &mut frame.locals {
+            let reusable = Rc::strong_count(slot) == 1
+                && slot.try_borrow_mut().is_ok_and(|mut value| {
+                    *value = Value::Unit;
+                    true
+                });
+            if !reusable {
+                *slot = cell(Value::Unit);
+            }
+        }
+        while frame.locals.len() < locals_count {
+            frame.locals.push(cell(Value::Unit));
+        }
+        Ok(frame)
     }
 
-    fn push_frame(&mut self, function: usize, args: Vec<Value>) -> Result<(), RuntimeError> {
+    /// Return a finished frame to the pool (bounded, so a deep or
+    /// wide program cannot retain unbounded memory). Values left in
+    /// uniquely-owned locals and on the operand stack are dropped
+    /// here, as they were when the frame itself was dropped.
+    fn recycle_frame(&mut self, mut frame: Frame) {
+        const MAX_POOLED_FRAMES: usize = 1024;
+        if self.frame_pool.len() >= MAX_POOLED_FRAMES
+            || frame.stack.capacity() > 8192
+            || frame.locals.capacity() > 8192
+        {
+            return;
+        }
+        frame.stack.clear();
+        frame.pending_return = None;
+        for slot in &frame.locals {
+            if Rc::strong_count(slot) == 1 {
+                if let Ok(mut value) = slot.try_borrow_mut() {
+                    *value = Value::Unit;
+                }
+            }
+        }
+        self.frame_pool.push(frame);
+    }
+
+    fn make_frame(&mut self, function: usize, args: Vec<Value>) -> Result<Frame, RuntimeError> {
+        let mut frame = self.blank_frame(function, args.len())?;
+        for (slot, arg) in frame.locals.iter_mut().skip(1).zip(args) {
+            *slot.borrow_mut() = arg;
+        }
+        Ok(frame)
+    }
+
+    fn check_call_depth(&self) -> Result<(), RuntimeError> {
         if self.frames().len() >= self.config.max_call_depth {
             return Err(self.error(format!(
                 "stack overflow: call depth limit {} exceeded",
                 self.config.max_call_depth
             )));
         }
+        Ok(())
+    }
+
+    fn push_frame(&mut self, function: usize, args: Vec<Value>) -> Result<(), RuntimeError> {
+        self.check_call_depth()?;
         let frame = self.make_frame(function, args)?;
         self.frames_mut().push(frame);
         Ok(())
+    }
+
+    /// Direct `Call`: arguments are the top `argc` values of the
+    /// caller's operand stack, moved into the callee's locals
+    /// without an intermediate argument vector.
+    fn push_call_frame(&mut self, function: usize, argc: usize) -> Result<(), RuntimeError> {
+        let available = self.frames().last().map_or(0, |frame| frame.stack.len());
+        if available < argc {
+            return Err(self.error("operand stack underflow"));
+        }
+        self.check_call_depth()?;
+        let mut frame = self.blank_frame(function, argc)?;
+        if let Some(caller) = self.frames_mut().last_mut() {
+            let split = caller.stack.len() - argc;
+            for (slot, arg) in frame
+                .locals
+                .iter_mut()
+                .skip(1)
+                .zip(caller.stack.drain(split..))
+            {
+                *slot.borrow_mut() = arg;
+            }
+        }
+        self.frames_mut().push(frame);
+        Ok(())
+    }
+
+    /// Clone a local's value without cloning its cell.
+    fn load_local_value(&self, local: u16) -> Result<Value, RuntimeError> {
+        self.frames()
+            .last()
+            .and_then(|frame| frame.locals.get(usize::from(local)))
+            .map(|slot| slot.borrow().clone())
+            .ok_or_else(|| self.error(format!("local index {local} is out of range")))
+    }
+
+    /// Store into a local through its cell, so existing references
+    /// to the local observe the write, as `StoreLocal` requires.
+    fn store_local_value(&mut self, local: u16, value: Value) -> Result<(), RuntimeError> {
+        let slot = self
+            .frames()
+            .last()
+            .and_then(|frame| frame.locals.get(usize::from(local)).cloned())
+            .ok_or_else(|| self.error(format!("local index {local} is out of range")))?;
+        *slot.borrow_mut() = value;
+        Ok(())
+    }
+
+    /// Return `value` from the current frame, honoring fused-call
+    /// pending returns in caller frames (store-and-continue, or
+    /// return again). Returns `Some(outcome)` when the task or
+    /// program finished, `None` when execution continues in a
+    /// caller.
+    fn do_return(&mut self, value: Value) -> Option<SliceOutcome> {
+        loop {
+            let frame = self.frames_mut().pop()?;
+            self.recycle_frame(frame);
+            if self.frames().is_empty() {
+                if self.current == 0 {
+                    return Some(SliceOutcome::MainDone(match value {
+                        Value::Int(v) => i32::try_from(v).unwrap_or(0),
+                        Value::UInt(v) => i32::try_from(v).unwrap_or(0),
+                        _ => 0,
+                    }));
+                }
+                let current = self.current;
+                self.finish_task(current, TaskState::Done(value));
+                return Some(SliceOutcome::Suspended);
+            }
+            match self
+                .frames_mut()
+                .last_mut()
+                .and_then(|caller| caller.pending_return.take())
+            {
+                Some(prepared::PendingReturn::Store { dst, jump }) => {
+                    // The destination was verified in range; if it
+                    // somehow is not, push instead of losing the
+                    // value.
+                    let in_range = self
+                        .frames()
+                        .last()
+                        .is_some_and(|caller| usize::from(dst) < caller.locals.len());
+                    if !in_range {
+                        self.push(value);
+                        return None;
+                    }
+                    let _ = self.store_local_value(dst, value);
+                    if let Some(target) = jump {
+                        if let Some(caller) = self.frames_mut().last_mut() {
+                            caller.pc = target as usize;
+                        }
+                    }
+                    return None;
+                }
+                Some(prepared::PendingReturn::Return { dst, return_place }) => {
+                    // Store into the caller's destination and
+                    // return-place locals before returning again,
+                    // as the unfused tail would.
+                    if let Some(dst) = dst {
+                        let _ = self.store_local_value(dst, value.clone());
+                    }
+                    if let Some(return_place) = return_place {
+                        let _ = self.store_local_value(return_place, value.clone());
+                    }
+                }
+                None => {
+                    self.push(value);
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Return `value`, first storing it into the fused group's
+    /// destination and return-place locals (when present) so
+    /// references to them observe the same writes as unfused code.
+    fn return_storing(
+        &mut self,
+        value: Value,
+        dst: Option<u16>,
+        return_place: Option<u16>,
+    ) -> Option<SliceOutcome> {
+        if let Some(dst) = dst {
+            let _ = self.store_local_value(dst, value.clone());
+        }
+        if let Some(return_place) = return_place {
+            let _ = self.store_local_value(return_place, value.clone());
+        }
+        self.do_return(value)
     }
 
     fn pop(&mut self) -> Result<Value, RuntimeError> {
@@ -1015,7 +1276,10 @@ impl Vm<'_, '_> {
 
     fn finish_task(&mut self, index: usize, state: TaskState) {
         self.tasks[index].state = state;
-        self.tasks[index].frames.clear();
+        let frames = std::mem::take(&mut self.tasks[index].frames);
+        for frame in frames {
+            self.recycle_frame(frame);
+        }
         self.wake_where(|reason| {
             reason == BlockReason::Await(index)
                 || matches!(reason, BlockReason::AwaitTimeout(id, _) if id == index)
@@ -1127,11 +1391,30 @@ impl Vm<'_, '_> {
 
     #[allow(clippy::too_many_lines)]
     fn run_slice(&mut self) -> Result<SliceOutcome, RuntimeError> {
+        // Clone the Rc so prepared operations can be borrowed while
+        // handlers mutate the VM.
+        let prepared = self.prepared.clone();
         let mut slice_instructions = 0u64;
         loop {
-            self.executed += 1;
-            slice_instructions += 1;
-            self.tasks[self.current].instructions += 1;
+            let (function_index, pc) = {
+                let frame = self
+                    .frames()
+                    .last()
+                    .ok_or_else(|| self.error("no call frame"))?;
+                (frame.function, frame.pc)
+            };
+            let decoded = prepared
+                .functions
+                .get(function_index)
+                .and_then(|func| func.code.get(pc));
+            // Charge the original instructions this operation
+            // replaces (1 when unfused, which is always the case
+            // under a debugger hook or a cpu instruction budget).
+            let count = decoded.map_or(1, |decoded| u64::from(decoded.count));
+            let previous_executed = self.executed;
+            self.executed += count;
+            slice_instructions += count;
+            self.tasks[self.current].instructions += count;
             if let Some(budget) = self.module.resources.cpu_instructions {
                 let used = self.tasks[self.current].instructions;
                 if used > budget {
@@ -1150,7 +1433,7 @@ impl Vm<'_, '_> {
                     self.config.max_instructions
                 )));
             }
-            if self.executed % 1024 == 0 {
+            if previous_executed / 1024 != self.executed / 1024 {
                 self.check_timeout()?;
             }
             if slice_instructions >= TASK_QUANTUM && !self.ready.is_empty() {
@@ -1164,16 +1447,12 @@ impl Vm<'_, '_> {
                 }
                 return Ok(SliceOutcome::Suspended);
             }
-            let (function_index, pc) = {
-                let frame = self
-                    .frames()
-                    .last()
-                    .ok_or_else(|| self.error("no call frame"))?;
-                (frame.function, frame.pc)
+            let Some(decoded) = decoded else {
+                return Err(self.error("program counter out of bounds"));
             };
             if self.debug_hook.is_some() {
                 let (line, column) = self.module.functions[function_index]
-                    .line_at(u32::try_from(pc).unwrap_or(u32::MAX))
+                    .line_at(decoded.byte_pc)
                     .map_or((None, None), |(l, c)| (Some(l), Some(c)));
                 let location = DebugLocation {
                     task: self.current,
@@ -1192,13 +1471,19 @@ impl Vm<'_, '_> {
                     }
                 }
             }
-            let code = &self.module.functions[function_index].code;
-            let (instr, len) = Instruction::decode(code, pc)
-                .map_err(|diag| self.error(format!("invalid instruction: {}", diag.message)))?;
             if let Some(frame) = self.frames_mut().last_mut() {
-                frame.pc = pc + len;
+                frame.pc = pc + 1;
             }
-            match instr {
+            if let prepared::Op::Super(super_op) = &decoded.op {
+                if let Some(outcome) = self.execute_super(super_op)? {
+                    return Ok(outcome);
+                }
+                continue;
+            }
+            let prepared::Op::Instr(instr) = &decoded.op else {
+                continue;
+            };
+            match *instr {
                 Instruction::Const(index) => {
                     let value = self.constant_value(index)?;
                     if let Value::Str(text) = &value {
@@ -1209,7 +1494,7 @@ impl Vm<'_, '_> {
                     self.push(value);
                 }
                 Instruction::LoadLocal(local) => {
-                    let value = self.local_cell(local)?.borrow().clone();
+                    let value = self.load_local_value(local)?;
                     self.push(value);
                 }
                 Instruction::MoveLocal(local) => {
@@ -1219,7 +1504,7 @@ impl Vm<'_, '_> {
                 }
                 Instruction::StoreLocal(local) => {
                     let value = self.pop()?;
-                    *self.local_cell(local)?.borrow_mut() = value;
+                    self.store_local_value(local, value)?;
                 }
                 Instruction::Pop => {
                     self.pop()?;
@@ -1321,10 +1606,7 @@ impl Vm<'_, '_> {
                 Instruction::Binary(op, tag) => {
                     let rhs = self.pop()?;
                     let lhs = self.pop()?;
-                    let value = self.binary(op, tag, &lhs, &rhs)?;
-                    if let Value::Str(text) = &value {
-                        self.account_heap(32 + text.len() as u64)?;
-                    }
+                    let value = self.binary_accounted(op, tag, &lhs, &rhs)?;
                     self.push(value);
                 }
                 Instruction::Unary(op, tag) => {
@@ -1349,8 +1631,7 @@ impl Vm<'_, '_> {
                     }
                 }
                 Instruction::Call(function, arg_count) => {
-                    let args = self.pop_args(arg_count)?;
-                    self.push_frame(usize::from(function), args)?;
+                    self.push_call_frame(usize::from(function), usize::from(arg_count))?;
                 }
                 Instruction::CallIndirect(arg_count) => {
                     let args = self.pop_args(arg_count)?;
@@ -1370,20 +1651,9 @@ impl Vm<'_, '_> {
                 }
                 Instruction::Return => {
                     let value = self.pop()?;
-                    self.frames_mut().pop();
-                    if self.frames().is_empty() {
-                        if self.current == 0 {
-                            return Ok(SliceOutcome::MainDone(match value {
-                                Value::Int(v) => i32::try_from(v).unwrap_or(0),
-                                Value::UInt(v) => i32::try_from(v).unwrap_or(0),
-                                _ => 0,
-                            }));
-                        }
-                        let current = self.current;
-                        self.finish_task(current, TaskState::Done(value));
-                        return Ok(SliceOutcome::Suspended);
+                    if let Some(outcome) = self.do_return(value) {
+                        return Ok(outcome);
                     }
-                    self.push(value);
                 }
                 Instruction::MakeAggregate {
                     kind,
@@ -1436,20 +1706,7 @@ impl Vm<'_, '_> {
                 }
                 Instruction::Spawn(function, arg_count) => {
                     let args = self.pop_args(arg_count)?;
-                    let frame = self.make_frame(usize::from(function), args)?;
-                    self.account_heap(1024)?;
-                    let name = self.module.functions[usize::from(function)].name.clone();
-                    let id = self.tasks.len();
-                    self.tasks.push(Task {
-                        frames: vec![frame],
-                        state: TaskState::Ready,
-                        cancel_requested: false,
-                        resume_push: None,
-                        pending_deadline: None,
-                        name,
-                        instructions: 0,
-                    });
-                    self.ready.push_back(id);
+                    let id = self.start_task(usize::from(function), args)?;
                     self.push(Value::Task(u32::try_from(id).unwrap_or(u32::MAX)));
                     // Spawn is a yield point: the child runs before the
                     // spawner continues (deterministic FIFO order).
@@ -1457,6 +1714,22 @@ impl Vm<'_, '_> {
                     return Ok(SliceOutcome::Suspended);
                 }
                 Instruction::Await => {
+                    // Awaiting a lazy future starts it now: replace
+                    // it with the task handle and re-execute this
+                    // await, blocking on the new task.
+                    if let Value::Future { .. } = self.deref_value(&self.peek()?)? {
+                        let future = self.pop()?;
+                        let Value::Future { func, args } = self.deref_value(&future)? else {
+                            return Err(self.error("await of a non-future value"));
+                        };
+                        let id = self.start_task(func as usize, args)?;
+                        self.push(Value::Task(u32::try_from(id).unwrap_or(u32::MAX)));
+                        if let Some(frame) = self.frames_mut().last_mut() {
+                            frame.pc = pc;
+                        }
+                        self.tasks[self.current].state = TaskState::Blocked(BlockReason::Await(id));
+                        return Ok(SliceOutcome::Suspended);
+                    }
                     let handle = self.peek()?;
                     let id = self.task_id_of(&handle)?;
                     match &self.tasks[id].state {
@@ -1510,7 +1783,7 @@ impl Vm<'_, '_> {
                     return Ok(SliceOutcome::Suspended);
                 }
                 Instruction::ChannelNew | Instruction::ChannelBounded => {
-                    let capacity = if instr == Instruction::ChannelBounded {
+                    let capacity = if *instr == Instruction::ChannelBounded {
                         let value = self.pop()?;
                         let cap = match value {
                             Value::Int(v) => usize::try_from(v.max(1)).unwrap_or(1),
@@ -1818,6 +2091,40 @@ impl Vm<'_, '_> {
                         vtable: Rc::new(entries),
                     });
                 }
+                Instruction::MakeBoxDyn { vtable_const } => {
+                    let value = self.pop()?;
+                    let Some(Constant::VTable(entries)) =
+                        self.module.constants.get(vtable_const as usize)
+                    else {
+                        return Err(self.error("MakeBoxDyn constant is not a vtable"));
+                    };
+                    let entries = entries.clone();
+                    self.account_heap(64)?;
+                    self.push(Value::Dyn {
+                        data: cell(value),
+                        vtable: Rc::new(entries),
+                    });
+                }
+                Instruction::MakeFuture(function, arg_count) => {
+                    // Capture arguments only; no task is created and
+                    // the body does not run until await/spawn.
+                    let args = self.pop_args(arg_count)?;
+                    self.account_heap(64)?;
+                    self.push(Value::Future {
+                        func: u32::from(function),
+                        args,
+                    });
+                }
+                Instruction::FutureSpawn => {
+                    let future = self.pop()?;
+                    let Value::Future { func, args } = self.deref_value(&future)? else {
+                        return Err(self.error("spawn() on a non-future value"));
+                    };
+                    let id = self.start_task(func as usize, args)?;
+                    self.push(Value::Task(u32::try_from(id).unwrap_or(u32::MAX)));
+                    self.tasks[self.current].state = TaskState::Ready;
+                    return Ok(SliceOutcome::Suspended);
+                }
                 Instruction::CallVirtual { slot, argc } => {
                     let args = self.pop_args(argc)?;
                     let receiver = self.pop()?;
@@ -1865,6 +2172,392 @@ impl Vm<'_, '_> {
                     self.push(value);
                 }
             }
+        }
+    }
+
+    /// Execute one fused superinstruction (see `prepared`).
+    /// Returns `Some(outcome)` when the task/program finished
+    /// through a fused return, `None` to keep dispatching.
+    #[allow(clippy::too_many_lines)]
+    fn execute_super(
+        &mut self,
+        super_op: &prepared::Super,
+    ) -> Result<Option<SliceOutcome>, RuntimeError> {
+        use prepared::{PendingReturn, Super};
+        // After a store-form group, apply its optional trailing jump.
+        macro_rules! finish_store {
+            ($jump:expr) => {
+                if let Some(target) = $jump {
+                    self.set_pc(*target)?;
+                }
+            };
+        }
+        match super_op {
+            Super::CopyLocal { src, dst, jump } => {
+                let value = self.load_local_value(*src)?;
+                self.store_local_value(*dst, value)?;
+                finish_store!(jump);
+            }
+            Super::ConstStore { value, dst, jump } => {
+                self.store_local_value(*dst, value.clone())?;
+                finish_store!(jump);
+            }
+            Super::LocalConstBinaryStore {
+                src,
+                constant,
+                op,
+                tag,
+                dst,
+                jump,
+            } => {
+                let lhs = self.load_local_value(*src)?;
+                let value = self.binary_accounted(*op, *tag, &lhs, constant)?;
+                self.store_local_value(*dst, value)?;
+                finish_store!(jump);
+            }
+            Super::LocalLocalBinaryStore {
+                lhs,
+                rhs,
+                op,
+                tag,
+                dst,
+                jump,
+            } => {
+                let lhs = self.load_local_value(*lhs)?;
+                let rhs = self.load_local_value(*rhs)?;
+                let value = self.binary_accounted(*op, *tag, &lhs, &rhs)?;
+                self.store_local_value(*dst, value)?;
+                finish_store!(jump);
+            }
+            Super::LocalConstBinary {
+                src,
+                constant,
+                op,
+                tag,
+            } => {
+                let lhs = self.load_local_value(*src)?;
+                let value = self.binary_accounted(*op, *tag, &lhs, constant)?;
+                self.push(value);
+            }
+            Super::LocalLocalBinary { lhs, rhs, op, tag } => {
+                let lhs = self.load_local_value(*lhs)?;
+                let rhs = self.load_local_value(*rhs)?;
+                let value = self.binary_accounted(*op, *tag, &lhs, &rhs)?;
+                self.push(value);
+            }
+            Super::BinaryStore { op, tag, dst, jump } => {
+                let rhs = self.pop()?;
+                let lhs = self.pop()?;
+                let value = self.binary_accounted(*op, *tag, &lhs, &rhs)?;
+                self.store_local_value(*dst, value)?;
+                finish_store!(jump);
+            }
+            Super::CallStore {
+                function,
+                argc,
+                dst,
+                jump,
+            } => {
+                self.set_pending_return(PendingReturn::Store {
+                    dst: *dst,
+                    jump: *jump,
+                })?;
+                self.push_call_frame(usize::from(*function), usize::from(*argc))?;
+            }
+            Super::LoadCallStore {
+                src,
+                function,
+                dst,
+                jump,
+            } => {
+                let arg = self.load_local_value(*src)?;
+                self.set_pending_return(PendingReturn::Store {
+                    dst: *dst,
+                    jump: *jump,
+                })?;
+                self.push(arg);
+                self.push_call_frame(usize::from(*function), 1)?;
+            }
+            Super::ReturnLocal {
+                src,
+                dst,
+                return_place,
+            } => {
+                let value = self.load_local_value(*src)?;
+                return Ok(self.return_storing(value, *dst, *return_place));
+            }
+            Super::ReturnConst {
+                value,
+                dst,
+                return_place,
+            } => {
+                return Ok(self.return_storing(value.clone(), *dst, *return_place));
+            }
+            Super::LocalLocalBinaryReturn {
+                lhs,
+                rhs,
+                op,
+                tag,
+                dst,
+                return_place,
+            } => {
+                let lhs = self.load_local_value(*lhs)?;
+                let rhs = self.load_local_value(*rhs)?;
+                let value = self.binary_accounted(*op, *tag, &lhs, &rhs)?;
+                return Ok(self.return_storing(value, *dst, *return_place));
+            }
+            Super::LocalConstBinaryReturn {
+                src,
+                constant,
+                op,
+                tag,
+                dst,
+                return_place,
+            } => {
+                let lhs = self.load_local_value(*src)?;
+                let value = self.binary_accounted(*op, *tag, &lhs, constant)?;
+                return Ok(self.return_storing(value, *dst, *return_place));
+            }
+            Super::BinaryReturn {
+                op,
+                tag,
+                dst,
+                return_place,
+            } => {
+                let rhs = self.pop()?;
+                let lhs = self.pop()?;
+                let value = self.binary_accounted(*op, *tag, &lhs, &rhs)?;
+                return Ok(self.return_storing(value, *dst, *return_place));
+            }
+            Super::CallReturn {
+                function,
+                argc,
+                dst,
+                return_place,
+            } => {
+                self.set_pending_return(PendingReturn::Return {
+                    dst: *dst,
+                    return_place: *return_place,
+                })?;
+                self.push_call_frame(usize::from(*function), usize::from(*argc))?;
+            }
+            Super::LoadCallReturn {
+                src,
+                function,
+                dst,
+                return_place,
+            } => {
+                let arg = self.load_local_value(*src)?;
+                self.set_pending_return(PendingReturn::Return {
+                    dst: *dst,
+                    return_place: *return_place,
+                })?;
+                self.push(arg);
+                self.push_call_frame(usize::from(*function), 1)?;
+            }
+            Super::BranchLocalEqConst {
+                src,
+                constant,
+                eq_target,
+                ne_target,
+            } => {
+                let value = self.load_local_value(*src)?;
+                let equal = match (&value, constant) {
+                    (Value::Bool(a), Value::Bool(b)) => a == b,
+                    _ => return Err(self.error("boolean operation on non-boolean values")),
+                };
+                self.set_pc(if equal { *eq_target } else { *ne_target })?;
+            }
+            Super::BranchLocalConst {
+                src,
+                constant,
+                op,
+                tag,
+                target,
+                jump_if_true,
+            } => {
+                let lhs = self.load_local_value(*src)?;
+                let value = self.binary_accounted(*op, *tag, &lhs, constant)?;
+                let condition = match value {
+                    Value::Bool(value) => value,
+                    Value::Int(value) => value != 0,
+                    Value::UInt(value) => value != 0,
+                    _ => return Err(self.error("branch condition is not a boolean")),
+                };
+                if condition == *jump_if_true {
+                    self.set_pc(*target)?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Record how the current frame wants a fused call's result
+    /// delivered. The frame's pc already points past the fused
+    /// group, so the store/jump/return tail runs exactly once, when
+    /// the callee returns.
+    fn set_pending_return(&mut self, pending: prepared::PendingReturn) -> Result<(), RuntimeError> {
+        if self.frames().is_empty() {
+            return Err(self.error("no call frame"));
+        }
+        if let Some(frame) = self.frames_mut().last_mut() {
+            frame.pending_return = Some(pending);
+        }
+        Ok(())
+    }
+
+    /// `binary` plus the string-result heap accounting the plain
+    /// `Binary` instruction performs.
+    fn binary_accounted(
+        &mut self,
+        op: BinOp,
+        tag: TypeTag,
+        lhs: &Value,
+        rhs: &Value,
+    ) -> Result<Value, RuntimeError> {
+        let value = match self.binary_fast(op, tag, lhs, rhs) {
+            Some(result) => result?,
+            None => self.binary(op, tag, lhs, rhs)?,
+        };
+        if let Value::Str(text) = &value {
+            self.account_heap(32 + text.len() as u64)?;
+        }
+        Ok(value)
+    }
+
+    /// Fast path for integer binary operations whose operands fit
+    /// in 64 bits: computed in `i64`/`u64` instead of `i128`/`u128`,
+    /// with the same checked-overflow, division-by-zero, shift and
+    /// result-range semantics as `binary_int`. Returns `None` when
+    /// the generic path must decide (wider types, operands outside
+    /// 64 bits, or non-integer values).
+    #[allow(clippy::too_many_lines)]
+    fn binary_fast(
+        &self,
+        op: BinOp,
+        tag: TypeTag,
+        lhs: &Value,
+        rhs: &Value,
+    ) -> Option<Result<Value, RuntimeError>> {
+        let TypeTag::Int(int) = tag else {
+            return None;
+        };
+        if int.bits() > 64 {
+            return None;
+        }
+        if int.is_signed() {
+            let (Value::Int(a), Value::Int(b)) = (lhs, rhs) else {
+                return None;
+            };
+            let (Ok(a), Ok(b)) = (i64::try_from(*a), i64::try_from(*b)) else {
+                return None;
+            };
+            let result = match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                BinOp::Div => {
+                    if b == 0 {
+                        return Some(Err(self.error("division by zero")));
+                    }
+                    a.checked_div(b)
+                }
+                BinOp::Rem => {
+                    if b == 0 {
+                        return Some(Err(self.error("division by zero")));
+                    }
+                    a.checked_rem(b)
+                }
+                BinOp::Eq => return Some(Ok(Value::Bool(a == b))),
+                BinOp::NotEq => return Some(Ok(Value::Bool(a != b))),
+                BinOp::Lt => return Some(Ok(Value::Bool(a < b))),
+                BinOp::LtEq => return Some(Ok(Value::Bool(a <= b))),
+                BinOp::Gt => return Some(Ok(Value::Bool(a > b))),
+                BinOp::GtEq => return Some(Ok(Value::Bool(a >= b))),
+                BinOp::BitAnd => Some(a & b),
+                BinOp::BitOr => Some(a | b),
+                BinOp::BitXor => Some(a ^ b),
+                BinOp::Shl | BinOp::Shr => {
+                    let Ok(shift) = u32::try_from(b) else {
+                        return Some(Err(self.error("shift overflow")));
+                    };
+                    if shift >= int.bits() {
+                        return Some(Err(self.error("shift overflow")));
+                    }
+                    if op == BinOp::Shl {
+                        // Wide shift then range-check, matching the
+                        // generic path: an i64 shift would wrap bits
+                        // the generic path reports as overflow.
+                        return Some(
+                            check_signed_range(int, i128::from(a) << shift)
+                                .map(Value::Int)
+                                .ok_or_else(|| self.error("integer overflow")),
+                        );
+                    }
+                    Some(a >> shift)
+                }
+            };
+            Some(match result {
+                Some(value) => check_signed_range(int, i128::from(value))
+                    .map(Value::Int)
+                    .ok_or_else(|| self.error("integer overflow")),
+                None => Err(self.error("integer overflow")),
+            })
+        } else {
+            let (Value::UInt(a), Value::UInt(b)) = (lhs, rhs) else {
+                return None;
+            };
+            let (Ok(a), Ok(b)) = (u64::try_from(*a), u64::try_from(*b)) else {
+                return None;
+            };
+            let result = match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                BinOp::Div => {
+                    if b == 0 {
+                        return Some(Err(self.error("division by zero")));
+                    }
+                    a.checked_div(b)
+                }
+                BinOp::Rem => {
+                    if b == 0 {
+                        return Some(Err(self.error("division by zero")));
+                    }
+                    a.checked_rem(b)
+                }
+                BinOp::Eq => return Some(Ok(Value::Bool(a == b))),
+                BinOp::NotEq => return Some(Ok(Value::Bool(a != b))),
+                BinOp::Lt => return Some(Ok(Value::Bool(a < b))),
+                BinOp::LtEq => return Some(Ok(Value::Bool(a <= b))),
+                BinOp::Gt => return Some(Ok(Value::Bool(a > b))),
+                BinOp::GtEq => return Some(Ok(Value::Bool(a >= b))),
+                BinOp::BitAnd => Some(a & b),
+                BinOp::BitOr => Some(a | b),
+                BinOp::BitXor => Some(a ^ b),
+                BinOp::Shl | BinOp::Shr => {
+                    let Ok(shift) = u32::try_from(b) else {
+                        return Some(Err(self.error("shift overflow")));
+                    };
+                    if shift >= int.bits() {
+                        return Some(Err(self.error("shift overflow")));
+                    }
+                    if op == BinOp::Shl {
+                        return Some(
+                            check_unsigned_range(int, u128::from(a) << shift)
+                                .map(Value::UInt)
+                                .ok_or_else(|| self.error("integer overflow")),
+                        );
+                    }
+                    Some(a >> shift)
+                }
+            };
+            Some(match result {
+                Some(value) => check_unsigned_range(int, u128::from(value))
+                    .map(Value::UInt)
+                    .ok_or_else(|| self.error("integer overflow")),
+                None => Err(self.error("integer overflow")),
+            })
         }
     }
 
@@ -1941,6 +2634,27 @@ impl Vm<'_, '_> {
         }
     }
 
+    /// Create a scheduler task for `function` with `args`, queue it
+    /// ready, and return its id. Shared by `Spawn`, `FutureSpawn`
+    /// and awaiting a lazy future.
+    fn start_task(&mut self, function: usize, args: Vec<Value>) -> Result<usize, RuntimeError> {
+        let frame = self.make_frame(function, args)?;
+        self.account_heap(1024)?;
+        let name = self.module.functions[function].name.clone();
+        let id = self.tasks.len();
+        self.tasks.push(Task {
+            frames: vec![frame],
+            state: TaskState::Ready,
+            cancel_requested: false,
+            resume_push: None,
+            pending_deadline: None,
+            name,
+            instructions: 0,
+        });
+        self.ready.push_back(id);
+        Ok(id)
+    }
+
     fn task_id_of(&self, value: &Value) -> Result<usize, RuntimeError> {
         match self.deref_value(value)? {
             Value::Task(id) => {
@@ -1989,38 +2703,11 @@ impl Vm<'_, '_> {
     }
 
     fn constant_value(&self, index: u32) -> Result<Value, RuntimeError> {
-        match self.module.constants.get(index as usize) {
-            Some(Constant::Int {
-                magnitude,
-                negative,
-                tag,
-            }) => Ok(match tag {
-                TypeTag::Bool => Value::Bool(*magnitude != 0),
-                TypeTag::Char => Value::Char(
-                    u32::try_from(*magnitude)
-                        .ok()
-                        .and_then(char::from_u32)
-                        .unwrap_or('\0'),
-                ),
-                TypeTag::Int(int) if !int.is_signed() => Value::UInt(*magnitude),
-                _ => {
-                    let value = i128::try_from(*magnitude).unwrap_or(i128::MAX);
-                    Value::Int(if *negative {
-                        value.checked_neg().unwrap_or(i128::MIN)
-                    } else {
-                        value
-                    })
-                }
-            }),
-            Some(Constant::Float(value)) => Ok(Value::Float(*value)),
-            Some(Constant::Str(value)) => Ok(Value::Str(Rc::from(value.as_str()))),
-            Some(Constant::Char(c)) => Ok(Value::Char(*c)),
-            Some(Constant::Bool(value)) => Ok(Value::Bool(*value)),
-            Some(Constant::Unit) => Ok(Value::Unit),
-            Some(Constant::Function(function)) => Ok(Value::Fn(*function)),
-            Some(Constant::VTable(_)) => {
-                Err(self.error("vtable constant cannot be loaded as a value"))
-            }
+        // Constants were materialized once when the module was
+        // prepared; executing `Const` clones the prepared value.
+        match self.prepared.constants.get(index as usize) {
+            Some(Some(value)) => Ok(value.clone()),
+            Some(None) => Err(self.error("vtable constant cannot be loaded as a value")),
             None => Err(self.error(format!("constant index {index} is out of range"))),
         }
     }
