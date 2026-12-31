@@ -1,0 +1,50 @@
+module main;
+
+// Standard library WAV audio (std::audio): synthesize a 1 second
+// 440 Hz sine tone at 44100 Hz, write it to the file named by the
+// first argument (default "nexa-audio-example.wav"), read it back
+// and report its shape. The file is a standard 16-bit PCM WAV
+// that Python's wave module and any player open; std::audio also
+// decodes 8/24/32-bit PCM and 32/64-bit float WAV files.
+
+use std::audio;
+use std::env;
+use std::io;
+
+fn main() -> i32 {
+    var path: String = env::arg(0);
+    if path == "" {
+        path = "nexa-audio-example.wav";
+    }
+    let tone = match audio::tone(440.0, 1.0, 44100, 0.5) {
+        Ok(value) => value,
+        Err(message) => {
+            io::eprintln(&message);
+            return 1;
+        }
+    };
+    match audio::write_wav(&tone, &path) {
+        Ok(_) => io::println(&"wav written"),
+        Err(message) => {
+            io::eprintln(&message);
+            return 1;
+        }
+    }
+    match audio::read_wav(&path) {
+        Ok(loaded) => {
+            io::print(&"loaded ");
+            io::print(&__nexa_int_to_string(audio::frame_count(&loaded)));
+            io::print(&" frames, ");
+            io::print(&__nexa_int_to_string(loaded.channels));
+            io::print(&" channel(s), ");
+            io::print(&__nexa_int_to_string(loaded.sample_rate));
+            io::print(&" Hz, peak ");
+            io::println(&__nexa_int_to_string(audio::peak(&loaded)));
+        }
+        Err(message) => {
+            io::eprintln(&message);
+            return 1;
+        }
+    }
+    return 0;
+}

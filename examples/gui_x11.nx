@@ -1,0 +1,249 @@
+module main;
+
+// Native GUI window via X11 FFI — a real OS window, no browser.
+//
+//   nexac build --target native examples/gui_x11.nx -o gui_x11
+//   ./gui_x11            interactive: click the button, q/Esc or the
+//                        window close button quits
+//   ./gui_x11 auto       map the window, draw, report, exit (CI/Xvfb)
+//   xvfb-run ./gui_x11 auto
+//
+// Needs libX11 at link and run time (`#[link(name = "X11")]` below)
+// and a reachable X display ($DISPLAY); without one it prints an
+// error and exits 1 instead of crashing. This is raw Xlib drawing:
+// one window, one clickable button rectangle, a counter rendered
+// digit by digit (only string literals cross the FFI boundary as C
+// strings, so dynamic text is drawn per digit), Expose/KeyPress/
+// ButtonPress/ClientMessage(WM_DELETE_WINDOW) handling. Colors are
+// TrueColor pixel values, as on typical Xvfb/desktop visuals; there
+// is no font selection, layout engine, or Wayland support — for a
+// widget toolkit use std::gui (examples/gui_widgets.nx).
+
+use std::io;
+use std::time;
+
+#[repr(C)]
+struct XEvent {
+    kind: i32,
+    pad0: i32,
+    serial: u64,
+    send_event: i32,
+    pad1: i32,
+    display: u64,
+    window: u64,
+    // ClientMessage: message_type atom. Button/Key: root window.
+    root: u64,
+    subwindow: u64,
+    time_ms: u64,
+    x: i32,
+    y: i32,
+    x_root: i32,
+    y_root: i32,
+    state: u32,
+    // ButtonPress: button number. KeyPress: keycode.
+    button: u32,
+    same_screen: i32,
+    pad2: i32,
+    // XEvent is a 192-byte union; pad to full size.
+    tail0: u64,
+    tail1: u64,
+    tail2: u64,
+    tail3: u64,
+    tail4: u64,
+    tail5: u64,
+    tail6: u64,
+    tail7: u64,
+    tail8: u64,
+    tail9: u64,
+    tail10: u64,
+    tail11: u64,
+}
+
+#[link(name = "X11")]
+extern "C" {
+    struct Display;
+    struct Gc;
+    fn XOpenDisplay(name: *const u8) -> *mut Display;
+    fn XCloseDisplay(display: *mut Display) -> i32;
+    fn XDefaultScreen(display: *mut Display) -> i32;
+    fn XDefaultRootWindow(display: *mut Display) -> u64;
+    fn XBlackPixel(display: *mut Display, screen: i32) -> u64;
+    fn XWhitePixel(display: *mut Display, screen: i32) -> u64;
+    fn XCreateSimpleWindow(display: *mut Display, parent: u64, x: i32, y: i32, width: u32, height: u32, border_width: u32, border: u64, background: u64) -> u64;
+    fn XDestroyWindow(display: *mut Display, window: u64) -> i32;
+    fn XSelectInput(display: *mut Display, window: u64, mask: i64) -> i32;
+    fn XMapWindow(display: *mut Display, window: u64) -> i32;
+    fn XStoreName(display: *mut Display, window: u64, name: *const u8) -> i32;
+    fn XCreateGC(display: *mut Display, drawable: u64, mask: u64, values: *mut u8) -> *mut Gc;
+    fn XFreeGC(display: *mut Display, gc: *mut Gc) -> i32;
+    fn XSetForeground(display: *mut Display, gc: *mut Gc, pixel: u64) -> i32;
+    fn XFillRectangle(display: *mut Display, drawable: u64, gc: *mut Gc, x: i32, y: i32, width: u32, height: u32) -> i32;
+    fn XDrawRectangle(display: *mut Display, drawable: u64, gc: *mut Gc, x: i32, y: i32, width: u32, height: u32) -> i32;
+    fn XDrawString(display: *mut Display, drawable: u64, gc: *mut Gc, x: i32, y: i32, text: *const u8, length: i32) -> i32;
+    fn XInternAtom(display: *mut Display, name: *const u8, only_if_exists: i32) -> u64;
+    fn XSetWMProtocols(display: *mut Display, window: u64, protocols: *mut u64, count: i32) -> i32;
+    fn XNextEvent(display: *mut Display, event: *mut XEvent) -> i32;
+    fn XPending(display: *mut Display) -> i32;
+    fn XLookupKeysym(event: *mut XEvent, index: i32) -> u64;
+    fn XFlush(display: *mut Display) -> i32;
+}
+
+// Returns i32 (the XDrawString status) because a Unit function
+// ending in an i32 expression is rejected and `nexac fmt` strips
+// the trailing semicolon that would discard it.
+fn draw_digit(display: *mut Display, window: u64, gc: *mut Gc, x: i32, y: i32, digit: i64) -> i32 {
+    if digit == 0 {
+        unsafe { XDrawString(display, window, gc, x, y, "0", 1) }
+    } else if digit == 1 {
+        unsafe { XDrawString(display, window, gc, x, y, "1", 1) }
+    } else if digit == 2 {
+        unsafe { XDrawString(display, window, gc, x, y, "2", 1) }
+    } else if digit == 3 {
+        unsafe { XDrawString(display, window, gc, x, y, "3", 1) }
+    } else if digit == 4 {
+        unsafe { XDrawString(display, window, gc, x, y, "4", 1) }
+    } else if digit == 5 {
+        unsafe { XDrawString(display, window, gc, x, y, "5", 1) }
+    } else if digit == 6 {
+        unsafe { XDrawString(display, window, gc, x, y, "6", 1) }
+    } else if digit == 7 {
+        unsafe { XDrawString(display, window, gc, x, y, "7", 1) }
+    } else if digit == 8 {
+        unsafe { XDrawString(display, window, gc, x, y, "8", 1) }
+    } else {
+        unsafe { XDrawString(display, window, gc, x, y, "9", 1) }
+    }
+}
+
+fn draw_number(display: *mut Display, window: u64, gc: *mut Gc, x: i32, y: i32, value: i64) {
+    // Collect digits least-significant first, then draw in order.
+    var digits: Vector<i64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    var count: i64 = 0;
+    var rest = value;
+    if rest == 0 {
+        count = 1;
+    }
+    while rest > 0 && count < 10 {
+        digits[count] = rest % 10;
+        rest = rest / 10;
+        count += 1;
+    }
+    var i: i64 = 0;
+    while i < count {
+        draw_digit(display, window, gc, x + i as i32 * 8, y, digits[count - 1 - i]);
+        i += 1;
+    }
+}
+
+// Button rectangle, shared by drawing and click hit-testing.
+fn button_x() -> i32 {
+    return 40;
+}
+
+fn button_y() -> i32 {
+    return 150;
+}
+
+fn button_w() -> i32 {
+    return 180;
+}
+
+fn button_h() -> i32 {
+    return 44;
+}
+
+fn draw(display: *mut Display, window: u64, gc: *mut Gc, count: i64, black: u64, white: u64) -> i32 {
+    // Background, title, counter, button.
+    unsafe { XSetForeground(display, gc, 0x0B0E1A) }
+    unsafe { XFillRectangle(display, window, gc, 0, 0, 520, 320) }
+    unsafe { XSetForeground(display, gc, white) }
+    unsafe { XDrawString(display, window, gc, 40, 56, "NEXA native GUI (X11)", 21) }
+    unsafe { XDrawString(display, window, gc, 40, 92, "Clicks:", 7) }
+    draw_number(display, window, gc, 104, 92, count);
+    unsafe { XSetForeground(display, gc, 0x2B6CB0) }
+    unsafe { XFillRectangle(display, window, gc, button_x(), button_y(), button_w() as u32, button_h() as u32) }
+    unsafe { XSetForeground(display, gc, white) }
+    unsafe { XDrawRectangle(display, window, gc, button_x(), button_y(), button_w() as u32, button_h() as u32) }
+    unsafe { XDrawString(display, window, gc, 88, 178, "Click me", 8) }
+    unsafe { XSetForeground(display, gc, black) }
+    unsafe { XFlush(display) }
+}
+
+fn main() -> i32 {
+    var auto = false;
+    if io::arg_count() > 0 && io::arg(0) == "auto" {
+        auto = true;
+    }
+    let display = unsafe { XOpenDisplay(null) };
+    if is_null(display) {
+        print("gui_x11: cannot open X display (is $DISPLAY set? try xvfb-run)");
+        return 1;
+    }
+    let screen = unsafe { XDefaultScreen(display) };
+    let root = unsafe { XDefaultRootWindow(display) };
+    let black = unsafe { XBlackPixel(display, screen) };
+    let white = unsafe { XWhitePixel(display, screen) };
+    let window = unsafe { XCreateSimpleWindow(display, root, 100, 100, 520, 320, 1, black, 0x0B0E1A) };
+    unsafe { XStoreName(display, window, "NEXA GUI (X11)") }
+    // Exposure | KeyPress | ButtonPress | StructureNotify.
+    unsafe { XSelectInput(display, window, 32768 + 1 + 4 + 131072) }
+    var wm_delete = unsafe { XInternAtom(display, "WM_DELETE_WINDOW", 0) };
+    unsafe { XSetWMProtocols(display, window, &mut wm_delete as *mut u64, 1) }
+    let gc = unsafe { XCreateGC(display, window, 0, null) };
+    unsafe { XMapWindow(display, window) }
+    unsafe { XFlush(display) }
+    print(f"gui_x11: window {window} mapped (520x320)");
+
+    var count: i64 = 0;
+    var events: i64 = 0;
+    var running = true;
+    if auto {
+        // Poll briefly so Expose/MapNotify arrive, draw, then exit.
+        var ticks: i64 = 0;
+        while ticks < 50 {
+            while (unsafe { XPending(display) }) > 0 {
+                var event = XEvent { kind: 0, pad0: 0, serial: 0, send_event: 0, pad1: 0, display: 0, window: 0, root: 0, subwindow: 0, time_ms: 0, x: 0, y: 0, x_root: 0, y_root: 0, state: 0, button: 0, same_screen: 0, pad2: 0, tail0: 0, tail1: 0, tail2: 0, tail3: 0, tail4: 0, tail5: 0, tail6: 0, tail7: 0, tail8: 0, tail9: 0, tail10: 0, tail11: 0 };
+                unsafe { XNextEvent(display, &mut event as *mut XEvent) }
+                events += 1;
+            }
+            draw(display, window, gc, count, black, white);
+            time::sleep_ms(10);
+            ticks += 1;
+        }
+        print(f"gui_x11: auto mode drew window, saw {events} X event(s), closing");
+    } else {
+        draw(display, window, gc, count, black, white);
+        while running {
+            var event = XEvent { kind: 0, pad0: 0, serial: 0, send_event: 0, pad1: 0, display: 0, window: 0, root: 0, subwindow: 0, time_ms: 0, x: 0, y: 0, x_root: 0, y_root: 0, state: 0, button: 0, same_screen: 0, pad2: 0, tail0: 0, tail1: 0, tail2: 0, tail3: 0, tail4: 0, tail5: 0, tail6: 0, tail7: 0, tail8: 0, tail9: 0, tail10: 0, tail11: 0 };
+            unsafe { XNextEvent(display, &mut event as *mut XEvent) }
+            events += 1;
+            if event.kind == 12 || event.kind == 22 {
+                // Expose / ConfigureNotify: redraw.
+                draw(display, window, gc, count, black, white);
+            } else if event.kind == 4 {
+                // ButtonPress inside the button rectangle.
+                if event.x >= button_x() && event.x < button_x() + button_w() && event.y >= button_y() && event.y < button_y() + button_h() {
+                    count += 1;
+                    print(f"gui_x11: click {count}");
+                    draw(display, window, gc, count, black, white);
+                }
+            } else if event.kind == 2 {
+                // KeyPress: q or Escape quits.
+                let keysym = unsafe { XLookupKeysym(&mut event as *mut XEvent, 0) };
+                if keysym == 0x71 || keysym == 0xFF1B {
+                    running = false;
+                }
+            } else if event.kind == 33 {
+                // ClientMessage: WM_DELETE_WINDOW (message_type in root).
+                if event.root == wm_delete {
+                    running = false;
+                }
+            }
+        }
+        print(f"gui_x11: closed after {count} click(s), {events} X event(s)");
+    }
+    unsafe { XFreeGC(display, gc) }
+    unsafe { XDestroyWindow(display, window) }
+    unsafe { XCloseDisplay(display) }
+    return 0;
+}

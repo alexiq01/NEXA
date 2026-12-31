@@ -1,0 +1,48 @@
+module main;
+
+// Standard library SMTP mail (std::mail). With no arguments this
+// only builds and prints the message (nothing is sent). With a
+// host and port it sends through that server without
+// authentication, e.g. a local test server:
+//
+//   nexac run examples/stdlib/mail.nx -- 127.0.0.1 2525
+//
+// For a real provider use mail::send_tls_auth with the
+// implicit-TLS port (usually 465) and your credentials; see the
+// std::mail module header for the STARTTLS limitation.
+
+use std::env;
+use std::io;
+use std::mail;
+
+fn main() -> i32 {
+    var message = mail::new_message(&"sender@example.com", &"friend@example.com", &"Hello from NEXA", &"This mail was sent by std::mail.\n");
+    mail::add_cc(&mut message, &"copy@example.com");
+    let host: String = env::arg(0);
+    if host == "" {
+        match mail::build_message(&message) {
+            Ok(text) => io::print(&text),
+            Err(problem) => {
+                io::eprintln(&problem);
+                return 1;
+            }
+        }
+        io::println(&"(not sent: pass a host and port to send)");
+        return 0;
+    }
+    var port: i64 = 25;
+    match __nexa_str_parse_int(&env::arg(1)) {
+        Some(value) => {
+            port = value;
+        }
+        None => {}
+    }
+    match mail::send(&host, port, &message) {
+        Ok(_) => io::println(&"mail sent"),
+        Err(problem) => {
+            io::eprintln(&problem);
+            return 1;
+        }
+    }
+    return 0;
+}

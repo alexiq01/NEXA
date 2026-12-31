@@ -1,0 +1,86 @@
+module main;
+
+// std::gui widget tour: heading, separator, checkbox, slider,
+// select, textarea, progress bar, counter, list — all served by
+// NEXA itself over HTTP (see the honest limits in std/gui.nx).
+//
+//   nexac run examples/gui_widgets.nx            (port 8080)
+//   nexac run examples/gui_widgets.nx -- 9090    (choose the port)
+//   nexac run examples/gui_widgets.nx -- 9090 5  (exit after 5 events)
+//
+// Every widget change posts an event; the handler reads the synced
+// values (checked/number/value) and refreshes the status label and
+// progress bar. "Apply" copies the slider into the progress bar and
+// appends a summary line to the list.
+
+use std::gui;
+use std::io;
+use std::strings;
+
+fn refresh(app: &mut gui::App) {
+    let enabled = gui::checked(app, &"enabled");
+    let volume = gui::number(app, &"volume");
+    let color = gui::value(app, &"color");
+    let notes = strings::len(&strings::trim(&gui::value(app, &"notes")));
+    gui::set_text(app, &"status", &f"enabled={enabled} volume={volume} color={color} notes={notes} chars");
+    gui::set_progress(app, &"level", volume);
+}
+
+fn main() -> i32 {
+    var port: i64 = 8080;
+    var max_events: i64 = 0;
+    if io::arg_count() > 0 {
+        match strings::parse_int(&io::arg(0)) {
+            Some(value) => {
+                port = value;
+            }
+            None => {
+                print("usage: gui_widgets [port] [max_events]");
+                return 2;
+            }
+        }
+    }
+    if io::arg_count() > 1 {
+        match strings::parse_int(&io::arg(1)) {
+            Some(value) => {
+                max_events = value;
+            }
+            None => {
+                print("usage: gui_widgets [port] [max_events]");
+                return 2;
+            }
+        }
+    }
+
+    var app = gui::new(&"NEXA GUI widgets");
+    gui::heading(&mut app, &"title", &"Widget tour");
+    gui::label(&mut app, &"status", &"Change something below.");
+    gui::separator(&mut app, &"rule1");
+    gui::checkbox(&mut app, &"enabled", &"Enabled", true);
+    gui::slider(&mut app, &"volume", &"Volume", 0, 100, 40);
+    var colors: Vector<String> = ["red", "green", "blue"];
+    gui::select(&mut app, &"color", &"Color", &colors, &"green");
+    gui::textarea(&mut app, &"notes", &"Notes", &"");
+    gui::counter(&mut app, &"count", &"Count", 0);
+    gui::progress(&mut app, &"level", &"Level", 40);
+    gui::button(&mut app, &"apply", &"Apply");
+    gui::list(&mut app, &"log", &"Log");
+    refresh(&mut app);
+
+    var code: i32 = 0;
+    match gui::serve_n(&mut app, port, max_events, |app, event| {
+        if event.id == "apply" {
+            let volume = gui::number(app, &"volume");
+            let color = gui::value(app, &"color");
+            gui::add_item(app, &"log", &f"applied volume={volume} color={color}");
+        }
+        refresh(app);
+    }) {
+        Ok(_) => {}
+        Err(message) => {
+            print(message);
+            code = 1;
+        }
+    }
+    return code;
+}

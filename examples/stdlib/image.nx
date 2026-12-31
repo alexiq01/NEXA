@@ -1,0 +1,78 @@
+module main;
+
+// Standard library PNG images (std::image): draw a 64x48 gradient
+// with a blue square, save it to the file named by the first
+// argument (default "nexa-image-example.png"), load it back and
+// check a pixel. The file is a standard RGBA PNG that Pillow, a
+// browser or any image viewer opens; std::image also decodes
+// grayscale, palette, RGB, gray+alpha and RGBA PNGs at every
+// spec bit depth, interlaced or not.
+
+use std::env;
+use std::image;
+use std::io;
+
+fn main() -> i32 {
+    var path: String = env::arg(0);
+    if path == "" {
+        path = "nexa-image-example.png";
+    }
+    var img = match image::new(64, 48, 0, 0, 0, 255) {
+        Ok(value) => value,
+        Err(message) => {
+            io::eprintln(&message);
+            return 1;
+        }
+    };
+    var y: i64 = 0;
+    while y < 48 {
+        var x: i64 = 0;
+        while x < 64 {
+            image::set_pixel(&mut img, x, y, x * 255 / 63, y * 255 / 47, 128, 255);
+            x += 1;
+        }
+        y += 1;
+    }
+    y = 10;
+    while y < 22 {
+        var x: i64 = 10;
+        while x < 22 {
+            image::set_pixel(&mut img, x, y, 0, 0, 255, 255);
+            x += 1;
+        }
+        y += 1;
+    }
+    match image::save_png(&img, &path) {
+        Ok(_) => io::println(&"png written"),
+        Err(message) => {
+            io::eprintln(&message);
+            return 1;
+        }
+    }
+    match image::load_png(&path) {
+        Ok(loaded) => {
+            io::print(&"loaded ");
+            io::print(&__nexa_int_to_string(loaded.width));
+            io::print(&"x");
+            io::println(&__nexa_int_to_string(loaded.height));
+            match image::get_pixel(&loaded, 15, 15) {
+                Some(pixel) => {
+                    io::print(&"pixel(15,15) = ");
+                    io::print(&__nexa_int_to_string(pixel.r));
+                    io::print(&",");
+                    io::print(&__nexa_int_to_string(pixel.g));
+                    io::print(&",");
+                    io::print(&__nexa_int_to_string(pixel.b));
+                    io::print(&",");
+                    io::println(&__nexa_int_to_string(pixel.a));
+                }
+                None => io::eprintln(&"pixel outside image"),
+            }
+        }
+        Err(message) => {
+            io::eprintln(&message);
+            return 1;
+        }
+    }
+    return 0;
+}

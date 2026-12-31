@@ -1,0 +1,752 @@
+module main;
+
+// The hosted NPMX registry server, written in NEXA on std::web.
+//
+//   nexac run examples/registry_server/main.nx -- 8734 ./registry-data
+//   nexac build --target native -o registry_server examples/registry_server/main.nx
+//   NPMX_REGISTRY_TOKEN=<secret> ./registry_server 8734 ./registry-data
+//
+// Arguments: [port] [data-dir] [cert.pem] [key.pem]. The port
+// defaults to $PORT or 8734, the data directory to
+// $NPMX_REGISTRY_DATA or ./registry-data (it must already exist:
+// std::filesystem has no mkdir, so the operator/Dockerfile
+// creates it). With a certificate and key (arguments, or
+// $NPMX_REGISTRY_CERT/$NPMX_REGISTRY_KEY) the same registry is
+// served over HTTPS.
+//
+// Publishing requires `Authorization: Bearer <token>` where the
+// token is $NPMX_REGISTRY_TOKEN; when that variable is unset,
+// publishing is disabled (503) rather than open. Search and
+// download are public reads. Clients: `nexac publish/search/
+// install --registry <url>` (token from $NEXA_REGISTRY_TOKEN on
+// the client). Deployment: docs/registry-deploy.md.
+//
+// Endpoints:
+//   GET  /                                     service info (JSON)
+//   GET  /health                               {"status":"ok"}
+//   GET  /api/v1/search?q=<text>               package list (JSON)
+//   GET  /api/v1/packages/<name>               version list (JSON)
+//   GET  /api/v1/packages/<name>/<v>/download  bundle text
+//   POST /api/v1/publish[?force=1]             publish a bundle
+//
+// Storage is deliberately boring: one `<name>-<version>.bundle`
+// file per package version plus an `index.txt` (tab-separated:
+// name, version, checksum, `;`-joined dependencies) in the data
+// directory. The server is sequential (std::web::serve), so the
+// index read-modify-write on publish cannot race another request
+// in this process; do not run two server processes on one data
+// directory. A bundle is verified before it is stored: header
+// fields, file paths/order, the manifest's declared name/version,
+// and the SHA-256 package checksum recomputed over the decoded
+// files — the same checksum `nexa.lock` pins.
+
+use std::base64;
+use std::collections;
+use std::core;
+use std::crypto;
+use std::env;
+use std::filesystem;
+use std::io;
+use std::json;
+use std::strings;
+use std::web;
+
+// ------------------------------------------------------------------
+// Configuration and storage paths (read per request, so handlers
+// are plain named functions with no captured state).
+
+fn data_dir() -> String {
+    var dir = env::get_or(&"NPMX_REGISTRY_DATA", &"registry-data");
+    while strings::len(&dir) > 1 && strings::ends_with(&dir, &"/") {
+        dir = strings::substr(&dir, 0, strings::len(&dir) - 1);
+    }
+    return dir;
+}
+
+fn index_path() -> String {
+    return f"{data_dir()}/index.txt";
+}
+
+fn bundle_path(name: &String, version: &String) -> String {
+    return f"{data_dir()}/{name}-{version}.bundle";
+}
+
+fn read_index() -> String {
+    match filesystem::read_file(&index_path()) {
+        Ok(text) => text,
+        Err(_) => "",
+    }
+}
+
+fn clone(text: &String) -> String {
+    return strings::concat(text, &"");
+}
+
+fn vec_get(values: &Vector<String>, index: i64) -> String {
+    return core::unwrap_or_str(collections::get_str(values, index), "");
+}
+
+// ------------------------------------------------------------------
+// Validation helpers. Package names and versions become file
+// names, so they are validated before any path is built.
+
+fn is_digit(code: i64) -> bool {
+    return code >= 48 && code <= 57;
+}
+
+fn is_alpha(code: i64) -> bool {
+    return code >= 65 && code <= 90 || code >= 97 && code <= 122;
+}
+
+fn valid_name(name: &String) -> bool {
+    let count = strings::len(name);
+    if count == 0 || count > 64 {
+        return false;
+    }
+    if !is_alpha(__nexa_str_char_at(name, 0)) {
+        return false;
+    }
+    var i: i64 = 1;
+    while i < count {
+        let code = __nexa_str_char_at(name, i);
+        if !is_alpha(code) && !is_digit(code) && code != 45 && code != 95 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Full semver major.minor.patch, no leading zeros, no
+// pre-release/build metadata (NPMX rejects those everywhere).
+fn valid_version(version: &String) -> bool {
+    let parts = strings::split(version, &".");
+    if collections::len_str(&parts) != 3 {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < 3 {
+        let part = vec_get(&parts, i);
+        let count = strings::len(&part);
+        if count == 0 || count > 10 {
+            return false;
+        }
+        if count > 1 && __nexa_str_char_at(&part, 0) == 48 {
+            return false;
+        }
+        var j: i64 = 0;
+        while j < count {
+            if !is_digit(__nexa_str_char_at(&part, j)) {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn valid_checksum(checksum: &String) -> bool {
+    if !strings::starts_with(checksum, &"sha256:") {
+        return false;
+    }
+    if strings::len(checksum) != 71 {
+        return false;
+    }
+    var i: i64 = 7;
+    while i < 71 {
+        let code = __nexa_str_char_at(checksum, i);
+        if !is_digit(code) && !(code >= 97 && code <= 102) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// A dependency line is `name constraint`; the constraint is
+// stored `;`-joined in the index, so separators and controls are
+// refused, and the charset is the constraint grammar's.
+fn valid_dependency(text: &String, own_name: &String) -> bool {
+    let space = index_of(text, &" ");
+    if space <= 0 {
+        return false;
+    }
+    let name = strings::substr(text, 0, space);
+    if !valid_name(&name) || name == *own_name {
+        return false;
+    }
+    let constraint = strings::trim(
+        &strings::substr(text, space + 1, strings::len(text) - space - 1),
+    );
+    if constraint == "" || strings::len(&constraint) > 128 {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < strings::len(&constraint) {
+        let code = __nexa_str_char_at(&constraint, i);
+        let allowed = is_alpha(code) || is_digit(code) || code == 32 || code == 94
+            || code == 126 || code == 60 || code == 62 || code == 61 || code == 44
+            || code == 46 || code == 42 || code == 45 || code == 124;
+        if !allowed {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn index_of(text: &String, needle: &String) -> i64 {
+    let text_len = strings::len(text);
+    let needle_len = strings::len(needle);
+    var i: i64 = 0;
+    while i + needle_len <= text_len {
+        if strings::substr(text, i, needle_len) == *needle {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Bundle file paths: nexa.toml, or src/**/*.nx with a
+// conservative charset — nothing that escapes the data directory.
+fn valid_bundle_path(path: &String) -> bool {
+    if *path == "nexa.toml" {
+        return true;
+    }
+    if !strings::starts_with(path, &"src/") || !strings::ends_with(path, &".nx") {
+        return false;
+    }
+    if strings::len(path) <= 7 {
+        return false;
+    }
+    if strings::contains(path, &"..") || strings::contains(path, &"//")
+        || strings::contains(path, &"\\") {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < strings::len(path) {
+        let code = __nexa_str_char_at(path, i);
+        if !is_alpha(code) && !is_digit(code) && code != 47 && code != 46
+            && code != 45 && code != 95 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------
+// The index file: one line per package version,
+// `name<TAB>version<TAB>checksum<TAB>dep1;dep2` (deps may be empty).
+
+fn index_entries() -> Vector<String> {
+    var entries = collections::new_str();
+    let lines = strings::split(&read_index(), &"\n");
+    var i: i64 = 0;
+    while i < collections::len_str(&lines) {
+        let line = strings::trim(&vec_get(&lines, i));
+        if line != "" {
+            collections::push_str(&mut entries, line);
+        }
+        i += 1;
+    }
+    return entries;
+}
+
+fn entry_field(entry: &String, index: i64) -> String {
+    let fields = strings::split(entry, &"\t");
+    return vec_get(&fields, index);
+}
+
+fn dependencies_json(deps_field: &String) -> String {
+    if *deps_field == "" {
+        return "[]";
+    }
+    let deps = strings::split(deps_field, &";");
+    var out: String = "[";
+    var i: i64 = 0;
+    while i < collections::len_str(&deps) {
+        if i > 0 {
+            out = f"{out},";
+        }
+        out = f"{out}{json::quote(&vec_get(&deps, i))}";
+        i += 1;
+    }
+    return f"{out}]";
+}
+
+fn entry_json(entry: &String) -> String {
+    let name = entry_field(entry, 0);
+    let version = entry_field(entry, 1);
+    let checksum = entry_field(entry, 2);
+    let deps = dependencies_json(&entry_field(entry, 3));
+    return f"{{\"name\":{json::quote(&name)},\"version\":{json::quote(&version)},\"checksum\":{json::quote(&checksum)},\"dependencies\":{deps}}}";
+}
+
+// ------------------------------------------------------------------
+// Handlers.
+
+fn home(request: &web::Request) -> web::Response {
+    let body = "{\"service\":\"npmx-registry\",\"version\":1,\"endpoints\":[\"GET /health\",\"GET /api/v1/search?q=\",\"GET /api/v1/packages/<name>\",\"GET /api/v1/packages/<name>/<version>/download\",\"POST /api/v1/publish\"]}";
+    return web::json(&body);
+}
+
+fn health(request: &web::Request) -> web::Response {
+    return web::json(&"{\"status\":\"ok\"}");
+}
+
+fn search(request: &web::Request) -> web::Response {
+    let query = strings::to_lower(&web::query_param(request, &"q"));
+    let entries = index_entries();
+    var out: String = "{\"packages\":[";
+    var first = true;
+    var i: i64 = 0;
+    while i < collections::len_str(&entries) {
+        let entry = vec_get(&entries, i);
+        let name = entry_field(&entry, 0);
+        if query == "" || strings::contains(&strings::to_lower(&name), &query) {
+            if !first {
+                out = f"{out},";
+            }
+            first = false;
+            out = f"{out}{entry_json(&entry)}";
+        }
+        i += 1;
+    }
+    out = f"{out}]}}";
+    return web::json(&out);
+}
+
+fn package_versions(request: &web::Request) -> web::Response {
+    let name = web::param(request, &"name");
+    if !valid_name(&name) {
+        return web::error_json(400, &f"invalid package name `{name}`");
+    }
+    let entries = index_entries();
+    var versions: String = "";
+    var found = false;
+    var i: i64 = 0;
+    while i < collections::len_str(&entries) {
+        let entry = vec_get(&entries, i);
+        if entry_field(&entry, 0) == name {
+            if found {
+                versions = f"{versions},";
+            }
+            found = true;
+            let version = entry_field(&entry, 1);
+            let checksum = entry_field(&entry, 2);
+            let deps = dependencies_json(&entry_field(&entry, 3));
+            versions = f"{versions}{{\"version\":{json::quote(&version)},\"checksum\":{json::quote(&checksum)},\"dependencies\":{deps}}}";
+        }
+        i += 1;
+    }
+    if !found {
+        return web::error_json(404, &f"package `{name}` is not listed in this registry");
+    }
+    return web::json(&f"{{\"name\":{json::quote(&name)},\"versions\":[{versions}]}}");
+}
+
+fn download(request: &web::Request) -> web::Response {
+    let name = web::param(request, &"name");
+    let version = web::param(request, &"version");
+    if !valid_name(&name) || !valid_version(&version) {
+        return web::error_json(400, &"invalid package name or version");
+    }
+    // The index is the truth: an orphan bundle file (a publish
+    // that failed after writing the bundle) is not downloadable.
+    let entries = index_entries();
+    var checksum: String = "";
+    var i: i64 = 0;
+    while i < collections::len_str(&entries) {
+        let entry = vec_get(&entries, i);
+        if entry_field(&entry, 0) == name && entry_field(&entry, 1) == version {
+            checksum = entry_field(&entry, 2);
+        }
+        i += 1;
+    }
+    if checksum == "" {
+        return web::error_json(
+            404,
+            &f"package `{name}` {version} is not listed in this registry",
+        );
+    }
+    match filesystem::read_file(&bundle_path(&name, &version)) {
+        Ok(bundle) => {
+            let resp = web::response(200, &"application/vnd.nexa.bundle; charset=utf-8", &bundle);
+            return web::with_header(resp, &"X-NPMX-Checksum", &checksum);
+        }
+        Err(_) => {
+            return web::error_json(
+                500,
+                &f"registry storage is missing the bundle for `{name}` {version}",
+            );
+        }
+    }
+}
+
+// Extract `key = "value"` from the [package] section of a
+// manifest; "" when absent. Enough to check that the bundle's
+// manifest declares the header's name/version — the client does
+// the full manifest parse.
+fn manifest_package_value(manifest: &String, key: &String) -> String {
+    let lines = strings::split(manifest, &"\n");
+    var section: String = "";
+    var i: i64 = 0;
+    while i < collections::len_str(&lines) {
+        let line = strings::trim(&vec_get(&lines, i));
+        if strings::starts_with(&line, &"[") && strings::ends_with(&line, &"]") {
+            section = clone(&line);
+        } else if section == "[package]" {
+            let eq = index_of(&line, &"=");
+            if eq > 0 {
+                let found_key = strings::trim(&strings::substr(&line, 0, eq));
+                if found_key == *key {
+                    let raw = strings::trim(
+                        &strings::substr(&line, eq + 1, strings::len(&line) - eq - 1),
+                    );
+                    // Strip a trailing comment outside the string is
+                    // overkill here: take the first quoted span.
+                    let first_quote = index_of(&raw, &"\"");
+                    if first_quote >= 0 {
+                        let rest = strings::substr(
+                            &raw,
+                            first_quote + 1,
+                            strings::len(&raw) - first_quote - 1,
+                        );
+                        let second_quote = index_of(&rest, &"\"");
+                        if second_quote >= 0 {
+                            return strings::substr(&rest, 0, second_quote);
+                        }
+                    }
+                    return "";
+                }
+            }
+        }
+        i += 1;
+    }
+    return "";
+}
+
+// The package checksum over bundle files, exactly as NPMX
+// computes it: for each file, path bytes, NUL, CRLF-normalized
+// content bytes, NUL, all into one SHA-256.
+fn bundle_checksum(paths: &Vector<String>, contents: &Vector<String>) -> String {
+    var bytes = collections::new_i64();
+    var i: i64 = 0;
+    while i < collections::len_str(paths) {
+        let path_bytes = base64::bytes_of(&vec_get(paths, i));
+        var j: i64 = 0;
+        while j < collections::len_i64(&path_bytes) {
+            collections::push_i64(
+                &mut bytes,
+                core::unwrap_or_i64(collections::get_i64(&path_bytes, j), 0),
+            );
+            j += 1;
+        }
+        collections::push_i64(&mut bytes, 0);
+        let normalized = strings::replace(&vec_get(contents, i), &"\r\n", &"\n");
+        let content_bytes = base64::bytes_of(&normalized);
+        j = 0;
+        while j < collections::len_i64(&content_bytes) {
+            collections::push_i64(
+                &mut bytes,
+                core::unwrap_or_i64(collections::get_i64(&content_bytes, j), 0),
+            );
+            j += 1;
+        }
+        collections::push_i64(&mut bytes, 0);
+        i += 1;
+    }
+    let digest = crypto::sha256_bytes(&bytes);
+    return f"sha256:{base64::hex_encode_bytes(&digest)}";
+}
+
+fn publish(request: &web::Request) -> web::Response {
+    // Token auth first: no token configured, no publishing.
+    let expected = env::get_or(&"NPMX_REGISTRY_TOKEN", &"");
+    if expected == "" {
+        return web::error_json(
+            503,
+            &"publishing is disabled: NPMX_REGISTRY_TOKEN is not set on the server",
+        );
+    }
+    let authorization = web::header(request, &"Authorization");
+    if !crypto::secure_equals(&authorization, &f"Bearer {expected}") {
+        return web::error_json(
+            401,
+            &"publishing needs a valid bearer token (Authorization: Bearer <token>)",
+        );
+    }
+    let force = web::query_param(request, &"force") == "1";
+
+    // Parse and verify the bundle.
+    let lines = strings::split(&request.body, &"\n");
+    if collections::len_str(&lines) == 0
+        || strings::trim(&vec_get(&lines, 0)) != "NPMX-BUNDLE 1" {
+        return web::error_json(400, &"invalid bundle: expected `NPMX-BUNDLE 1` header");
+    }
+    var name: String = "";
+    var version: String = "";
+    var checksum: String = "";
+    var deps = collections::new_str();
+    var paths = collections::new_str();
+    var contents = collections::new_str();
+    var i: i64 = 1;
+    while i < collections::len_str(&lines) {
+        let line = strings::trim(&vec_get(&lines, i));
+        i += 1;
+        if line == "" {
+            continue;
+        }
+        if strings::starts_with(&line, &"name: ") {
+            if name != "" {
+                return web::error_json(400, &"invalid bundle: duplicate `name:` line");
+            }
+            name = strings::trim(&strings::substr(&line, 6, strings::len(&line) - 6));
+        } else if strings::starts_with(&line, &"version: ") {
+            if version != "" {
+                return web::error_json(400, &"invalid bundle: duplicate `version:` line");
+            }
+            version = strings::trim(&strings::substr(&line, 9, strings::len(&line) - 9));
+        } else if strings::starts_with(&line, &"checksum: ") {
+            if checksum != "" {
+                return web::error_json(400, &"invalid bundle: duplicate `checksum:` line");
+            }
+            checksum = strings::trim(&strings::substr(&line, 10, strings::len(&line) - 10));
+        } else if strings::starts_with(&line, &"dep: ") {
+            collections::push_str(
+                &mut deps,
+                strings::trim(&strings::substr(&line, 5, strings::len(&line) - 5)),
+            );
+        } else if strings::starts_with(&line, &"file: ") {
+            let rest = strings::substr(&line, 6, strings::len(&line) - 6);
+            let space = index_of(&rest, &" ");
+            if space <= 0 {
+                return web::error_json(400, &"invalid bundle: malformed `file:` line");
+            }
+            let path = strings::substr(&rest, 0, space);
+            let encoded = strings::trim(
+                &strings::substr(&rest, space + 1, strings::len(&rest) - space - 1),
+            );
+            if !valid_bundle_path(&path) {
+                return web::error_json(
+                    400,
+                    &f"invalid bundle file path `{path}` (only nexa.toml and src/**/*.nx)",
+                );
+            }
+            let decoded = match base64::decode(&encoded) {
+                Some(text) => text,
+                None => {
+                    return web::error_json(
+                        400,
+                        &f"invalid bundle: file `{path}` is not valid base64 UTF-8",
+                    );
+                }
+            };
+            collections::push_str(&mut paths, path);
+            collections::push_str(&mut contents, decoded);
+        } else {
+            return web::error_json(400, &"invalid bundle: unknown line");
+        }
+    }
+    if !valid_name(&name) {
+        return web::error_json(400, &f"invalid bundle: bad package name `{name}`");
+    }
+    if !valid_version(&version) {
+        return web::error_json(400, &f"invalid bundle: bad version `{version}`");
+    }
+    if !valid_checksum(&checksum) {
+        return web::error_json(
+            400,
+            &"invalid bundle: checksum must be `sha256:` plus 64 lowercase hex digits",
+        );
+    }
+    var d: i64 = 0;
+    while d < collections::len_str(&deps) {
+        let dep = vec_get(&deps, d);
+        if !valid_dependency(&dep, &name) {
+            return web::error_json(400, &f"invalid bundle dependency `{dep}`");
+        }
+        d += 1;
+    }
+    if collections::len_str(&paths) == 0 || vec_get(&paths, 0) != "nexa.toml" {
+        return web::error_json(400, &"invalid bundle: first file must be `nexa.toml`");
+    }
+    var has_lib = false;
+    var f: i64 = 0;
+    while f < collections::len_str(&paths) {
+        if vec_get(&paths, f) == "src/lib.nx" {
+            has_lib = true;
+        }
+        if f >= 2 && vec_get(&paths, f - 1) >= vec_get(&paths, f) {
+            return web::error_json(
+                400,
+                &"invalid bundle: files out of order or duplicated",
+            );
+        }
+        f += 1;
+    }
+    if !has_lib {
+        return web::error_json(400, &f"invalid bundle: `{name}` has no src/lib.nx");
+    }
+    let manifest = vec_get(&contents, 0);
+    if manifest_package_value(&manifest, &"name") != name
+        || manifest_package_value(&manifest, &"version") != version {
+        return web::error_json(
+            400,
+            &f"invalid bundle: header says `{name}` {version} but nexa.toml declares a different name/version",
+        );
+    }
+    let computed = bundle_checksum(&paths, &contents);
+    if computed != checksum {
+        return web::error_json(
+            400,
+            &f"checksum mismatch for `{name}` {version}: bundle declares {checksum} but its files hash to {computed}",
+        );
+    }
+
+    // Duplicate version: refuse unless forced (replacing a version
+    // other projects locked would break the checksum contract).
+    let entries = index_entries();
+    var existing_at: i64 = -1;
+    var e: i64 = 0;
+    while e < collections::len_str(&entries) {
+        let entry = vec_get(&entries, e);
+        if entry_field(&entry, 0) == name && entry_field(&entry, 1) == version {
+            existing_at = e;
+        }
+        e += 1;
+    }
+    if existing_at >= 0 && !force {
+        return web::error_json(
+            409,
+            &f"`{name}` {version} is already published; bump the version or republish with --force",
+        );
+    }
+
+    // Store the bundle, then the index entry.
+    match filesystem::write_file(&bundle_path(&name, &version), &request.body) {
+        Ok(_) => {}
+        Err(message) => {
+            return web::error_json(
+                500,
+                &f"cannot store bundle in {data_dir()} ({message}); does the data directory exist and is it writable?",
+            );
+        }
+    }
+    var deps_field: String = "";
+    d = 0;
+    while d < collections::len_str(&deps) {
+        if d > 0 {
+            deps_field = f"{deps_field};";
+        }
+        deps_field = f"{deps_field}{vec_get(&deps, d)}";
+        d += 1;
+    }
+    let new_entry = f"{name}\t{version}\t{checksum}\t{deps_field}";
+    var index_text: String = "";
+    e = 0;
+    while e < collections::len_str(&entries) {
+        if e == existing_at {
+            index_text = f"{index_text}{new_entry}\n";
+        } else {
+            index_text = f"{index_text}{vec_get(&entries, e)}\n";
+        }
+        e += 1;
+    }
+    if existing_at < 0 {
+        index_text = f"{index_text}{new_entry}\n";
+    }
+    match filesystem::write_file(&index_path(), &index_text) {
+        Ok(_) => {}
+        Err(message) => {
+            return web::error_json(
+                500,
+                &f"bundle stored but the index could not be written ({message}); the package is not listed",
+            );
+        }
+    }
+    let status = if existing_at >= 0 { 200 } else { 201 };
+    let body = f"{{\"name\":{json::quote(&name)},\"version\":{json::quote(&version)},\"checksum\":{json::quote(&checksum)}}}";
+    return web::response(status, &"application/json", &body);
+}
+
+fn build_router() -> web::Router {
+    var router = web::router();
+    web::get(&mut router, &"/", home);
+    web::get(&mut router, &"/health", health);
+    web::get(&mut router, &"/api/v1/search", search);
+    web::get(&mut router, &"/api/v1/packages/:name", package_versions);
+    web::get(&mut router, &"/api/v1/packages/:name/:version/download", download);
+    web::post(&mut router, &"/api/v1/publish", publish);
+    return router;
+}
+
+fn main() -> i32 {
+    var port: i64 = 8734;
+    match strings::parse_int(&env::get_or(&"PORT", &"")) {
+        Some(value) => {
+            port = value;
+        }
+        None => {}
+    }
+    match strings::parse_int(&io::arg(0)) {
+        Some(value) => {
+            port = value;
+        }
+        None => {}
+    }
+    if io::arg(1) != "" {
+        env::set(&"NPMX_REGISTRY_DATA", &io::arg(1));
+    }
+    var cert_path = env::get_or(&"NPMX_REGISTRY_CERT", &"");
+    var key_path = env::get_or(&"NPMX_REGISTRY_KEY", &"");
+    if io::arg(2) != "" {
+        cert_path = io::arg(2);
+    }
+    if io::arg(3) != "" {
+        key_path = io::arg(3);
+    }
+    // Startup probe: create the index file when the data directory
+    // is usable, warn plainly when it is not (publish would 500).
+    if !filesystem::exists(&index_path()) {
+        match filesystem::write_file(&index_path(), &"") {
+            Ok(_) => {}
+            Err(message) => {
+                io::eprintln(
+                    &f"warning: cannot write {index_path()} ({message}); create the data directory first — publishing will fail until then",
+                );
+            }
+        }
+    }
+    let publish_state = if env::get_or(&"NPMX_REGISTRY_TOKEN", &"") == "" {
+        "publishing DISABLED (NPMX_REGISTRY_TOKEN unset)"
+    } else {
+        "publishing requires the bearer token"
+    };
+    if cert_path != "" && key_path != "" {
+        io::println(
+            &f"npmx-registry listening on https://0.0.0.0:{port}/ (data: {data_dir()}, {publish_state})",
+        );
+        match web::serve_tls(port, build_router(), &cert_path, &key_path) {
+            Ok(_) => 0,
+            Err(message) => {
+                io::eprintln(&message);
+                1
+            }
+        }
+    } else {
+        io::println(
+            &f"npmx-registry listening on http://0.0.0.0:{port}/ (data: {data_dir()}, {publish_state})",
+        );
+        match web::serve(port, build_router()) {
+            Ok(_) => 0,
+            Err(message) => {
+                io::eprintln(&message);
+                1
+            }
+        }
+    }
+}
