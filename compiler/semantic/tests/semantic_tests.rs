@@ -741,3 +741,147 @@ fn generic_bounds_ord_and_eq() {
          fn forward<U: Ord>(a: U, b: U) -> U { return smaller(a, b); }",
     );
 }
+
+// -- v1.1: Box<dyn Trait>, lazy futures, or/struct/tuple patterns ---------
+
+#[test]
+fn box_dyn_coercion_and_methods_check_clean() {
+    clean(
+        "module m;
+         trait Shape { fn area(self: &Self) -> i64; }
+         struct Sq { side: i64 }
+         impl Shape for Sq {
+             fn area(self: &Self) -> i64 { return self.side * self.side; }
+         }
+         fn make() -> Box<dyn Shape> { return Sq { side: 2 }; }
+         fn main() -> i32 {
+             let shapes: Vector<Box<dyn Shape>> = [Sq { side: 3 }, make()];
+             var total: i64 = 0;
+             for shape in shapes { total += shape.area(); }
+             print(total);
+             return 0;
+         }",
+    );
+}
+
+#[test]
+fn box_dyn_rejects_non_implementor_and_borrowed_value() {
+    // Concrete type does not implement the trait.
+    has(
+        "module m;
+         trait Shape { fn area(self: &Self) -> i64; }
+         struct Rock { weight: i64 }
+         fn main() -> i32 {
+             let boxed: Box<dyn Shape> = Rock { weight: 1 };
+             return 0;
+         }",
+        "NX0229",
+    );
+    // Boxing a reference instead of the owned value.
+    assert_ne!(
+        codes(
+            "module m;
+             trait Shape { fn area(self: &Self) -> i64; }
+             struct Sq { side: i64 }
+             impl Shape for Sq {
+                 fn area(self: &Self) -> i64 { return self.side; }
+             }
+             fn main() -> i32 {
+                 let sq = Sq { side: 2 };
+                 let boxed: Box<dyn Shape> = &sq;
+                 return 0;
+             }"
+        ),
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
+fn user_generic_box_struct_still_works() {
+    // `Box<T>` for non-dyn T is an ordinary user struct (v1.0 code).
+    clean(
+        "module m;
+         struct Box<T> { value: T }
+         fn main() -> i32 {
+             let boxed = Box { value: 41 };
+             print(boxed.value + 1);
+             return 0;
+         }",
+    );
+}
+
+#[test]
+fn lazy_future_checks_clean_and_rejects_plain_fn() {
+    clean(
+        "module m;
+         async fn work(x: i64) -> i64 { return x * 2; }
+         fn main() -> i32 {
+             let future: Future<i64> = lazy work(21);
+             print(await future);
+             let other = lazy work(1);
+             let handle = other.spawn();
+             print(await handle);
+             return 0;
+         }",
+    );
+    assert_ne!(
+        codes(
+            "module m;
+             fn plain(x: i64) -> i64 { return x; }
+             fn main() -> i32 {
+                 let future = lazy plain(1);
+                 print(await future);
+                 return 0;
+             }"
+        ),
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
+fn or_pattern_binding_mismatch_is_nx0220() {
+    has(
+        "module m;
+         fn main() -> i32 {
+             let r: Result<i64, i64> = Ok(1);
+             let value = match r { Ok(x) | Err(y) => x };
+             print(value);
+             return 0;
+         }",
+        "NX0220",
+    );
+    clean(
+        "module m;
+         fn main() -> i32 {
+             let r: Result<i64, i64> = Ok(1);
+             let value = match r { Ok(x) | Err(x) => x };
+             print(value);
+             return 0;
+         }",
+    );
+}
+
+#[test]
+fn struct_pattern_must_name_every_field_without_rest() {
+    has(
+        "module m;
+         struct Point { x: i64, y: i64 }
+         fn main() -> i32 {
+             let p = Point { x: 1, y: 2 };
+             let value = match p { Point { x } => x };
+             print(value);
+             return 0;
+         }",
+        "NX0220",
+    );
+    clean(
+        "module m;
+         struct Point { x: i64, y: i64 }
+         fn main() -> i32 {
+             let p = Point { x: 1, y: 2 };
+             let value = match p { Point { x, .. } => x };
+             print(value);
+             return 0;
+         }",
+    );
+}

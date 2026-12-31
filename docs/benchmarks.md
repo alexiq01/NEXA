@@ -292,3 +292,14 @@ noise.
 5. Native task scheduling: thread pool instead of thread-per-task.
 6. Incremental compile / cached std; native string builder;
    bounds-check elision where analysis proves safety.
+
+## v1.1.0 VM interpreter optimization
+
+Interpreter dispatch optimization (predecoded threaded code,
+superinstructions, pooled frames, i64 fast path) — **not a
+JIT**. fib(25) on the VM: ~326 ms median before, ~160 ms after
+in the least-contended interleaved round (median of 15, output
+verified; shared host, parallel workstreams running). Extra
+interleaved rounds gave 2.4-3.4x medians. Method, tables, and
+caveats: `benchmarks/vm-speed-v1.1.md`. Re-measure on a quiet
+machine before quoting a headline ratio.
