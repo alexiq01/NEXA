@@ -28,7 +28,7 @@ pub mod ownership;
 pub use lower::lower;
 pub use nexa_hir::Constant;
 use nexa_parser::ast::{BinaryOp, UnaryOp};
-use nexa_semantic::{Ty, VariantInfo};
+use nexa_semantic::{DynCoercionKind, Ty, VariantInfo};
 use nexa_source::{Diagnostic, SourceFile, Span};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -271,15 +271,18 @@ pub enum Rvalue {
         captures: Vec<Operand>,
         recursive_capture: Option<usize>,
     },
-    /// Build a trait-object fat pointer `{ data, vtable }` from a
-    /// borrowed concrete value. `methods` are vtable entries in
-    /// trait declaration order; empty with a `dyn` concrete type is
-    /// a `&mut dyn` -> `&dyn` reborrow (identity).
+    /// Build a trait-object fat pointer `{ data, vtable }`.
+    /// `methods` are vtable entries in trait declaration order;
+    /// empty for reborrows (`&mut dyn` -> `&dyn`, `&Box<dyn>` ->
+    /// `&dyn`), which copy the fat pointer. `kind` distinguishes
+    /// borrowing in place, moving into a `Box` heap allocation,
+    /// and borrowing through a box.
     DynCoerce {
         operand: Operand,
         trait_name: String,
         concrete_ty: Ty,
         methods: Vec<String>,
+        kind: DynCoercionKind,
     },
 }
 
@@ -317,6 +320,9 @@ pub enum Terminator {
         destination: Place,
         target: BlockId,
         span: Span,
+        /// Build a lazy `Future<T>` (arguments captured, task not
+        /// started) instead of spawning eagerly.
+        lazy: bool,
     },
     Await {
         handle: Operand,
@@ -545,10 +551,12 @@ fn dump_terminator(term: &Terminator) -> String {
             args,
             destination,
             target,
+            lazy,
             ..
         } => format!(
-            "{} = spawn {}({}) -> bb{};",
+            "{} = {} {}({}) -> bb{};",
             dump_place(destination),
+            if *lazy { "lazy" } else { "spawn" },
             function,
             args.iter().map(dump_operand).collect::<Vec<_>>().join(", "),
             target.0
@@ -657,10 +665,15 @@ fn dump_rvalue(rvalue: &Rvalue) -> String {
             operand,
             trait_name,
             methods,
+            kind,
             ..
         } => format!(
-            "{} as &dyn {trait_name} [{}]",
+            "{} as {}dyn {trait_name} [{}]",
             dump_operand(operand),
+            match kind {
+                DynCoercionKind::OwnedBox => "Box<",
+                _ => "&",
+            },
             methods.join(", ")
         ),
     }
