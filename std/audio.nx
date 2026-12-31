@@ -1,0 +1,671 @@
+module audio;
+
+// WAV audio (v1.1.0), implemented in pure NEXA over byte vectors
+// (Vector<i64>, one byte 0..255 per element) on top of the binary
+// filesystem intrinsics. The same code runs on the VM, the native
+// target and in the browser (the *_bytes functions need no
+// filesystem at all). No new runtime intrinsics were needed.
+//
+//   use std::audio;
+//   let tone = audio::tone(440.0, 1.0, 44100, 0.5)?;
+//   audio::write_wav(&tone, &"a440.wav")?;
+//   let loaded = audio::read_wav(&"a440.wav")?;
+//   print(audio::duration_seconds(&loaded));
+//
+// An `Audio` value holds interleaved signed 16-bit samples: frame
+// f of channel c is `samples[f * channels + c]`, each sample in
+// -32768..32767. Whatever the file's sample format, decoding
+// converts to that range; encoding writes it back as 16-bit PCM.
+//
+// Decoding (`decode_wav` / `read_wav`) accepts RIFF/WAVE files
+// with a `fmt ` chunk of PCM (format 1) at 8 (unsigned), 16, 24
+// or 32 bits, IEEE float (format 3) at 32 or 64 bits, and
+// WAVE_FORMAT_EXTENSIBLE (0xFFFE) wrapping either of those.
+// Unknown chunks (LIST, fact, bext, ...) are skipped, odd-sized
+// chunks follow the RIFF pad-byte rule, and the first `data`
+// chunk is the audio. 8-bit samples are unsigned in the file, as
+// WAV requires. Float samples are clamped to -1.0..1.0 (NaN
+// becomes 0) and scaled by 32767; integer samples keep their most
+// significant 16 bits.
+//
+// Encoding (`encode_wav` / `write_wav`) writes the canonical
+// 44-byte-header 16-bit PCM WAV that Python's `wave` module and
+// every player open.
+//
+// Tone generation (`tone`, `square_tone`, `sawtooth_tone`,
+// `triangle_tone`) synthesizes in pure NEXA — sine via range
+// reduction plus a Taylor series, accurate to about 1e-9 — so no
+// math intrinsic beyond floor is needed. Tones start at phase 0
+// with no fade; use `gain`/`normalize` for level changes.
+//
+// Honest limits: WAV only (no MP3/OGG/FLAC); no RF64 or RIFX
+// (big-endian) files; no compressed WAV formats (ADPCM, mu-law,
+// ... are an error naming the format tag); at most 64 channels,
+// sample rates 1..768000, and 67108864 samples in memory; whole
+// files are held in memory; there is no playback — this module
+// reads, writes and synthesizes samples, it does not make sound.
+
+pub struct Audio {
+    pub sample_rate: i64,
+    pub channels: i64,
+    // Interleaved signed 16-bit samples, -32768..32767.
+    pub samples: Vector<i64>,
+}
+
+fn check_format(sample_rate: i64, channels: i64) -> Option<String> {
+    if sample_rate < 1 || sample_rate > 768000 {
+        return Some("sample rate must be in 1..768000");
+    }
+    if channels < 1 || channels > 64 {
+        return Some("channel count must be in 1..64");
+    }
+    return None;
+}
+
+// Number of frames (samples per channel).
+pub fn frame_count(audio: &Audio) -> i64 {
+    if audio.channels < 1 {
+        return 0;
+    }
+    return __nexa_vec_len_i64(&audio.samples) / audio.channels;
+}
+
+pub fn duration_seconds(audio: &Audio) -> f64 {
+    if audio.sample_rate < 1 {
+        return 0.0;
+    }
+    return frame_count(audio) as f64 / audio.sample_rate as f64;
+}
+
+// Largest absolute sample value, 0..32768 (0 for silence/empty).
+pub fn peak(audio: &Audio) -> i64 {
+    var best: i64 = 0;
+    var i: i64 = 0;
+    while i < __nexa_vec_len_i64(&audio.samples) {
+        var value = __nexa_vec_get_i64(&audio.samples, i);
+        if value < 0 {
+            value = -value;
+        }
+        if value > best {
+            best = value;
+        }
+        i += 1;
+    }
+    return best;
+}
+
+fn clamp_sample(value: i64) -> i64 {
+    if value > 32767 {
+        return 32767;
+    }
+    if value < -32768 {
+        return -32768;
+    }
+    return value;
+}
+
+fn copy_samples(audio: &Audio) -> Vector<i64> {
+    var out: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < __nexa_vec_len_i64(&audio.samples) {
+        __nexa_vec_push_i64(&mut out, __nexa_vec_get_i64(&audio.samples, i));
+        i += 1;
+    }
+    return out;
+}
+
+// A copy scaled by `factor` (1.0 = unchanged, 0.5 = half level),
+// hard-clipped to the 16-bit range.
+pub fn gain(audio: &Audio, factor: f64) -> Audio {
+    var samples = copy_samples(audio);
+    var i: i64 = 0;
+    while i < __nexa_vec_len_i64(&samples) {
+        let scaled = __nexa_vec_get_i64(&samples, i) as f64 * factor;
+        var rounded: i64 = 0;
+        if scaled >= 0.0 {
+            rounded = (scaled + 0.5) as i64;
+        } else {
+            rounded = (scaled - 0.5) as i64;
+        }
+        __nexa_vec_set_i64(&mut samples, i, clamp_sample(rounded));
+        i += 1;
+    }
+    return Audio { sample_rate: audio.sample_rate, channels: audio.channels, samples: samples };
+}
+
+// A copy scaled so the peak sample reaches 32767. Silence (or an
+// empty buffer) is returned unchanged.
+pub fn normalize(audio: &Audio) -> Audio {
+    let level = peak(audio);
+    if level == 0 {
+        return Audio { sample_rate: audio.sample_rate, channels: audio.channels, samples: copy_samples(audio) };
+    }
+    return gain(audio, 32767.0 / level as f64);
+}
+
+// ------------------------------------------------------------------
+// Tone generation
+// ------------------------------------------------------------------
+
+// Sine of an angle in radians: fold into [-pi/2, pi/2], then a
+// Taylor series through x^17 (error below 1e-9 there).
+fn sin_rad(angle: f64) -> f64 {
+    let pi: f64 = 3.141592653589793;
+    var x = angle;
+    // Range-reduce modulo 2*pi into [-pi, pi].
+    let turns = __nexa_math_floor(x / (2.0 * pi) + 0.5);
+    x = x - turns * 2.0 * pi;
+    if x > pi / 2.0 {
+        x = pi - x;
+    } else if x < -pi / 2.0 {
+        x = -pi - x;
+    }
+    let x2 = x * x;
+    var term = x;
+    var sum = x;
+    var n: i64 = 1;
+    while n <= 8 {
+        // term *= -x^2 / ((2n)(2n+1))
+        let denominator = (2 * n * (2 * n + 1)) as f64;
+        term = -term * x2 / denominator;
+        sum = sum + term;
+        n += 1;
+    }
+    return sum;
+}
+
+// Waveform value in -1.0..1.0 at `phase` cycles (any real; only
+// the fractional part matters). Kind: 0 sine, 1 square,
+// 2 sawtooth, 3 triangle.
+fn waveform(kind: i64, phase: f64) -> f64 {
+    let frac = phase - __nexa_math_floor(phase);
+    if kind == 0 {
+        return sin_rad(2.0 * 3.141592653589793 * frac);
+    }
+    if kind == 1 {
+        if frac < 0.5 {
+            return 1.0;
+        }
+        return -1.0;
+    }
+    if kind == 2 {
+        return 2.0 * frac - 1.0;
+    }
+    // Triangle: rises -1..1 over the first half, falls back after.
+    if frac < 0.5 {
+        return 4.0 * frac - 1.0;
+    }
+    return 3.0 - 4.0 * frac;
+}
+
+fn make_tone(kind: i64, frequency_hz: f64, seconds: f64, sample_rate: i64, amplitude: f64, channels: i64) -> Result<Audio, String> {
+    match check_format(sample_rate, channels) {
+        Some(message) => {
+            return Err(message);
+        }
+        None => {}
+    }
+    if channels > 8 {
+        return Err("tone channel count must be in 1..8");
+    }
+    if frequency_hz != frequency_hz || frequency_hz <= 0.0 {
+        return Err("tone frequency must be positive");
+    }
+    if frequency_hz * 2.0 >= sample_rate as f64 {
+        return Err("tone frequency must be below half the sample rate (Nyquist)");
+    }
+    if seconds != seconds || seconds <= 0.0 {
+        return Err("tone duration must be positive");
+    }
+    if amplitude != amplitude || amplitude < 0.0 || amplitude > 1.0 {
+        return Err("tone amplitude must be in 0.0..1.0");
+    }
+    let frames_f = seconds * sample_rate as f64;
+    if frames_f > 67108864.0 / channels as f64 {
+        return Err("tone would exceed 67108864 samples");
+    }
+    let frames = (frames_f + 0.5) as i64;
+    var samples: Vector<i64> = [];
+    var frame: i64 = 0;
+    while frame < frames {
+        let phase = frequency_hz * frame as f64 / sample_rate as f64;
+        let value = waveform(kind, phase) * amplitude * 32767.0;
+        var sample: i64 = 0;
+        if value >= 0.0 {
+            sample = (value + 0.5) as i64;
+        } else {
+            sample = (value - 0.5) as i64;
+        }
+        sample = clamp_sample(sample);
+        var channel: i64 = 0;
+        while channel < channels {
+            __nexa_vec_push_i64(&mut samples, sample);
+            channel += 1;
+        }
+        frame += 1;
+    }
+    return Ok(Audio { sample_rate: sample_rate, channels: channels, samples: samples });
+}
+
+// A mono sine tone: `frequency_hz` for `seconds` at `sample_rate`,
+// peak level `amplitude` (0.0..1.0 of full scale), starting at
+// phase 0 with no fade in or out.
+pub fn tone(frequency_hz: f64, seconds: f64, sample_rate: i64, amplitude: f64) -> Result<Audio, String> {
+    return make_tone(0, frequency_hz, seconds, sample_rate, amplitude, 1);
+}
+
+// A sine tone duplicated identically on every channel.
+pub fn tone_channels(frequency_hz: f64, seconds: f64, sample_rate: i64, amplitude: f64, channels: i64) -> Result<Audio, String> {
+    return make_tone(0, frequency_hz, seconds, sample_rate, amplitude, channels);
+}
+
+pub fn square_tone(frequency_hz: f64, seconds: f64, sample_rate: i64, amplitude: f64) -> Result<Audio, String> {
+    return make_tone(1, frequency_hz, seconds, sample_rate, amplitude, 1);
+}
+
+pub fn sawtooth_tone(frequency_hz: f64, seconds: f64, sample_rate: i64, amplitude: f64) -> Result<Audio, String> {
+    return make_tone(2, frequency_hz, seconds, sample_rate, amplitude, 1);
+}
+
+pub fn triangle_tone(frequency_hz: f64, seconds: f64, sample_rate: i64, amplitude: f64) -> Result<Audio, String> {
+    return make_tone(3, frequency_hz, seconds, sample_rate, amplitude, 1);
+}
+
+// Digital silence.
+pub fn silence(seconds: f64, sample_rate: i64, channels: i64) -> Result<Audio, String> {
+    match check_format(sample_rate, channels) {
+        Some(message) => {
+            return Err(message);
+        }
+        None => {}
+    }
+    if seconds != seconds || seconds <= 0.0 {
+        return Err("silence duration must be positive");
+    }
+    let frames_f = seconds * sample_rate as f64;
+    if frames_f > 67108864.0 / channels as f64 {
+        return Err("silence would exceed 67108864 samples");
+    }
+    let frames = (frames_f + 0.5) as i64;
+    var samples: Vector<i64> = [];
+    var i: i64 = 0;
+    while i < frames * channels {
+        __nexa_vec_push_i64(&mut samples, 0);
+        i += 1;
+    }
+    return Ok(Audio { sample_rate: sample_rate, channels: channels, samples: samples });
+}
+
+// ------------------------------------------------------------------
+// Byte helpers (little-endian, as RIFF stores them)
+// ------------------------------------------------------------------
+
+fn byte_at(bytes: &Vector<i64>, index: i64) -> i64 {
+    if index < 0 || index >= __nexa_vec_len_i64(bytes) {
+        return -1;
+    }
+    return __nexa_vec_get_i64(bytes, index);
+}
+
+fn u16le(bytes: &Vector<i64>, index: i64) -> i64 {
+    let low = byte_at(bytes, index);
+    let high = byte_at(bytes, index + 1);
+    if low < 0 || high < 0 {
+        return -1;
+    }
+    return low | high << 8;
+}
+
+fn u32le(bytes: &Vector<i64>, index: i64) -> i64 {
+    let b0 = byte_at(bytes, index);
+    let b1 = byte_at(bytes, index + 1);
+    let b2 = byte_at(bytes, index + 2);
+    let b3 = byte_at(bytes, index + 3);
+    if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 {
+        return -1;
+    }
+    return b0 | b1 << 8 | b2 << 16 | b3 << 24;
+}
+
+fn tag_at(bytes: &Vector<i64>, index: i64) -> String {
+    var tag: String = "";
+    var i: i64 = 0;
+    while i < 4 {
+        let code = byte_at(bytes, index + i);
+        if code < 0 {
+            return "";
+        }
+        tag = __nexa_str_concat(&tag, &__nexa_char_to_string(code as char));
+        i += 1;
+    }
+    return tag;
+}
+
+fn push_tag(out: &mut Vector<i64>, tag: &String) {
+    var i: i64 = 0;
+    while i < 4 {
+        __nexa_vec_push_i64(out, __nexa_str_char_at(tag, i));
+        i += 1;
+    }
+}
+
+fn push_u16le(out: &mut Vector<i64>, value: i64) {
+    __nexa_vec_push_i64(out, value & 255);
+    __nexa_vec_push_i64(out, value >> 8 & 255);
+}
+
+fn push_u32le(out: &mut Vector<i64>, value: i64) {
+    __nexa_vec_push_i64(out, value & 255);
+    __nexa_vec_push_i64(out, value >> 8 & 255);
+    __nexa_vec_push_i64(out, value >> 16 & 255);
+    __nexa_vec_push_i64(out, value >> 24 & 255);
+}
+
+// ------------------------------------------------------------------
+// Encoding: canonical 44-byte header, 16-bit PCM
+// ------------------------------------------------------------------
+
+pub fn encode_wav(audio: &Audio) -> Result<Vector<i64>, String> {
+    match check_format(audio.sample_rate, audio.channels) {
+        Some(message) => {
+            return Err(message);
+        }
+        None => {}
+    }
+    let count = __nexa_vec_len_i64(&audio.samples);
+    if count % audio.channels != 0 {
+        return Err("sample count is not a whole number of frames");
+    }
+    var i: i64 = 0;
+    while i < count {
+        let sample = __nexa_vec_get_i64(&audio.samples, i);
+        if sample < -32768 || sample > 32767 {
+            return Err("samples must be in -32768..32767");
+        }
+        i += 1;
+    }
+    let data_bytes = count * 2;
+    var out: Vector<i64> = [];
+    push_tag(&mut out, &"RIFF");
+    push_u32le(&mut out, 36 + data_bytes);
+    push_tag(&mut out, &"WAVE");
+    push_tag(&mut out, &"fmt ");
+    push_u32le(&mut out, 16);
+    push_u16le(&mut out, 1);
+    // PCM
+    push_u16le(&mut out, audio.channels);
+    push_u32le(&mut out, audio.sample_rate);
+    push_u32le(&mut out, audio.sample_rate * audio.channels * 2);
+    // byte rate
+    push_u16le(&mut out, audio.channels * 2);
+    // block align
+    push_u16le(&mut out, 16);
+    // bits per sample
+    push_tag(&mut out, &"data");
+    push_u32le(&mut out, data_bytes);
+    i = 0;
+    while i < count {
+        push_u16le(&mut out, __nexa_vec_get_i64(&audio.samples, i) & 65535);
+        i += 1;
+    }
+    return Ok(out);
+}
+
+pub fn write_wav(audio: &Audio, path: &String) -> Result<Unit, String> {
+    match encode_wav(audio) {
+        Ok(bytes) => __nexa_fs_write_bytes(path, &bytes),
+        Err(message) => Err(message),
+    }
+}
+
+// ------------------------------------------------------------------
+// Decoding
+// ------------------------------------------------------------------
+
+struct Format {
+    tag: i64,
+    // 1 = PCM integer, 3 = IEEE float (after extensible unwrap).
+    channels: i64,
+    sample_rate: i64,
+    block_align: i64,
+    bits: i64,
+}
+
+// The standard WAVE_FORMAT_EXTENSIBLE SubFormat GUID tail after
+// the 2-byte format tag. The full GUID is the 16 bytes
+// {tag, 00} 00 00 00 00 10 00 80 00 00 AA 00 38 9B 71
+// (KSDATAFORMAT_SUBTYPE_* with the tag in the first field), so
+// 14 bytes follow the tag.
+fn guid_tail_matches(bytes: &Vector<i64>, index: i64) -> bool {
+    let tail: Vector<i64> = [0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
+    var i: i64 = 0;
+    while i < 14 {
+        if byte_at(bytes, index + i) != __nexa_vec_get_i64(&tail, i) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn parse_fmt(bytes: &Vector<i64>, start: i64, size: i64) -> Result<Format, String> {
+    if size < 16 {
+        return Err("corrupt WAV (fmt chunk under 16 bytes)");
+    }
+    var tag = u16le(bytes, start);
+    let channels = u16le(bytes, start + 2);
+    let sample_rate = u32le(bytes, start + 4);
+    let block_align = u16le(bytes, start + 12);
+    let bits = u16le(bytes, start + 14);
+    if tag == 65534 {
+        // WAVE_FORMAT_EXTENSIBLE: cbSize, valid bits, channel
+        // mask, then the SubFormat GUID at offset 24.
+        if size < 40 {
+            return Err("corrupt WAV (extensible fmt chunk under 40 bytes)");
+        }
+        if !guid_tail_matches(bytes, start + 26) {
+            return Err("unsupported WAV (unknown extensible SubFormat GUID)");
+        }
+        tag = u16le(bytes, start + 24);
+    }
+    if tag != 1 && tag != 3 {
+        return Err(__nexa_str_concat(&"unsupported WAV format tag ", &__nexa_str_concat(&__nexa_int_to_string(tag), &" (only PCM and IEEE float are supported)")));
+    }
+    match check_format(sample_rate, channels) {
+        Some(message) => {
+            return Err(message);
+        }
+        None => {}
+    }
+    if tag == 1 && bits != 8 && bits != 16 && bits != 24 && bits != 32 {
+        return Err(__nexa_str_concat(&"unsupported WAV PCM bit depth ", &__nexa_int_to_string(bits)));
+    }
+    if tag == 3 && bits != 32 && bits != 64 {
+        return Err(__nexa_str_concat(&"unsupported WAV float bit depth ", &__nexa_int_to_string(bits)));
+    }
+    let frame_bytes = channels * (bits / 8);
+    if block_align < frame_bytes {
+        return Err("corrupt WAV (block align smaller than one frame)");
+    }
+    return Ok(Format { tag: tag, channels: channels, sample_rate: sample_rate, block_align: block_align, bits: bits });
+}
+
+// IEEE 754 binary32 from its bits, as an f64.
+fn f32_from_bits(bits: i64) -> f64 {
+    let sign = if bits >> 31 & 1 == 1 { -1.0 } else { 1.0 };
+    let exponent = bits >> 23 & 255;
+    let mantissa = bits & 8388607;
+    if exponent == 255 {
+        if mantissa != 0 {
+            return 0.0;
+            // NaN becomes silence (documented).
+        }
+        return sign * 1.0e308 * 10.0;
+        // Infinity; clamped by the caller.
+    }
+    if exponent == 0 {
+        // Subnormal or zero.
+        return sign * (mantissa as f64 / 8388608.0) * __nexa_math_pow(2.0, -126.0);
+    }
+    return sign * (1.0 + mantissa as f64 / 8388608.0) * __nexa_math_pow(2.0, (exponent - 127) as f64);
+}
+
+// IEEE 754 binary64 from its two 32-bit halves.
+fn f64_from_bits(low: i64, high: i64) -> f64 {
+    let sign = if high >> 31 & 1 == 1 { -1.0 } else { 1.0 };
+    let exponent = high >> 20 & 2047;
+    let mantissa_high = high & 1048575;
+    if exponent == 2047 {
+        if mantissa_high != 0 || low != 0 {
+            return 0.0;
+        }
+        return sign * 1.0e308 * 10.0;
+    }
+    let fraction = (mantissa_high as f64 * 4294967296.0 + low as f64) / 4503599627370496.0;
+    if exponent == 0 {
+        return sign * fraction * __nexa_math_pow(2.0, -1022.0);
+    }
+    return sign * (1.0 + fraction) * __nexa_math_pow(2.0, (exponent - 1023) as f64);
+}
+
+fn float_to_sample(value: f64) -> i64 {
+    var clamped = value;
+    if clamped != clamped {
+        clamped = 0.0;
+    }
+    if clamped > 1.0 {
+        clamped = 1.0;
+    }
+    if clamped < -1.0 {
+        clamped = -1.0;
+    }
+    let scaled = clamped * 32767.0;
+    if scaled >= 0.0 {
+        return clamp_sample((scaled + 0.5) as i64);
+    }
+    return clamp_sample((scaled - 0.5) as i64);
+}
+
+// One sample at byte offset `index`, converted to -32768..32767.
+fn sample_at(bytes: &Vector<i64>, index: i64, format: &Format) -> i64 {
+    if format.tag == 3 {
+        if format.bits == 32 {
+            return float_to_sample(f32_from_bits(u32le(bytes, index)));
+        }
+        return float_to_sample(f64_from_bits(u32le(bytes, index), u32le(bytes, index + 4)));
+    }
+    if format.bits == 8 {
+        // 8-bit WAV PCM is unsigned, centered on 128.
+        return __nexa_vec_get_i64(bytes, index) - 128 << 8;
+    }
+    if format.bits == 16 {
+        let value = u16le(bytes, index);
+        if value >= 32768 {
+            return value - 65536;
+        }
+        return value;
+    }
+    if format.bits == 24 {
+        var value = __nexa_vec_get_i64(bytes, index) | __nexa_vec_get_i64(bytes, index + 1) << 8 | __nexa_vec_get_i64(bytes, index + 2) << 16;
+        if value >= 8388608 {
+            value -= 16777216;
+        }
+        return value >> 8;
+    }
+    // 32-bit PCM: keep the most significant 16 bits. `value` is
+    // the unsigned pattern in an i64; convert then shift.
+    var value = u32le(bytes, index);
+    if value >= 2147483648 {
+        value -= 4294967296;
+    }
+    return value >> 16;
+}
+
+// Decode WAV bytes to interleaved 16-bit samples (see the module
+// header for exactly which formats are accepted).
+pub fn decode_wav(bytes: &Vector<i64>) -> Result<Audio, String> {
+    var i: i64 = 0;
+    while i < __nexa_vec_len_i64(bytes) {
+        let byte = __nexa_vec_get_i64(bytes, i);
+        if byte < 0 || byte > 255 {
+            return Err("input bytes must be in 0..255");
+        }
+        i += 1;
+    }
+    let len = __nexa_vec_len_i64(bytes);
+    if len < 12 {
+        return Err("not a WAV file (too small)");
+    }
+    if tag_at(bytes, 0) == "RIFX" {
+        return Err("unsupported WAV (big-endian RIFX)");
+    }
+    if tag_at(bytes, 0) == "RF64" {
+        return Err("unsupported WAV (RF64)");
+    }
+    if tag_at(bytes, 0) != "RIFF" || tag_at(bytes, 8) != "WAVE" {
+        return Err("not a WAV file (missing RIFF/WAVE header)");
+    }
+    var format = Format { tag: 0, channels: 0, sample_rate: 0, block_align: 0, bits: 0 };
+    var seen_fmt = false;
+    var data_start: i64 = -1;
+    var data_size: i64 = 0;
+    // The RIFF size field is ignored: streaming writers leave it
+    // at 0 or 0xFFFFFFFF, and chunk bounds are checked directly.
+    var pos: i64 = 12;
+    while pos + 8 <= len {
+        let kind = tag_at(bytes, pos);
+        let chunk_size = u32le(bytes, pos + 4);
+        let chunk_start = pos + 8;
+        if chunk_start + chunk_size > len {
+            return Err(__nexa_str_concat(&"corrupt WAV (", &__nexa_str_concat(&kind, &" chunk truncated)")));
+        }
+        if kind == "fmt " {
+            if seen_fmt {
+                return Err("corrupt WAV (duplicate fmt chunk)");
+            }
+            format = parse_fmt(bytes, chunk_start, chunk_size)?;
+            seen_fmt = true;
+        } else if kind == "data" {
+            if !seen_fmt {
+                return Err("corrupt WAV (data chunk before fmt chunk)");
+            }
+            if data_start < 0 {
+                data_start = chunk_start;
+                data_size = chunk_size;
+            }
+            // Later data chunks are ignored (documented).
+        }
+        // Chunks are padded to an even byte count.
+        pos = chunk_start + chunk_size + (chunk_size & 1);
+    }
+    if !seen_fmt {
+        return Err("corrupt WAV (no fmt chunk)");
+    }
+    if data_start < 0 {
+        return Err("corrupt WAV (no data chunk)");
+    }
+    let frames = data_size / format.block_align;
+    if frames * format.channels > 67108864 {
+        return Err("WAV over 67108864 samples is not supported");
+    }
+    let bytes_per_sample = format.bits / 8;
+    var samples: Vector<i64> = [];
+    var frame: i64 = 0;
+    while frame < frames {
+        var channel: i64 = 0;
+        while channel < format.channels {
+            let index = data_start + frame * format.block_align + channel * bytes_per_sample;
+            __nexa_vec_push_i64(&mut samples, sample_at(bytes, index, &format));
+            channel += 1;
+        }
+        frame += 1;
+    }
+    return Ok(Audio { sample_rate: format.sample_rate, channels: format.channels, samples: samples });
+}
+
+pub fn read_wav(path: &String) -> Result<Audio, String> {
+    match __nexa_fs_read_bytes(path) {
+        Ok(bytes) => decode_wav(&bytes),
+        Err(message) => Err(message),
+    }
+}
