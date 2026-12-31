@@ -9,7 +9,9 @@
  * observed at yield/sleep/channel/await checkpoints — a compute loop
  * that never reaches a checkpoint cannot be cancelled. A task panic
  * is caught at the thread boundary (setjmp/longjmp) and reported at
- * `await` as NX0702; it never unwinds into other threads.
+ * `await` as NX0702; it never unwinds into other threads. Before
+ * either unwind `longjmp`s, the thread-local cleanup stack (below)
+ * drops the owning locals of every abandoned frame.
  */
 #ifndef NEXA_RUNTIME_H
 #define NEXA_RUNTIME_H
@@ -39,6 +41,23 @@ void nexa_free_owned(void *ptr);
 /* Live registered allocations; backs NEXA_ALLOC_STATS leak checks. */
 int64_t nexa_live_allocations(void);
 
+/* Unwind cleanup stack (v1.1): generated code registers every
+ * owning local (and transient owning spill slot that is live across
+ * a checkpoint) on a thread-local stack, so the cancellation /
+ * panic path can drop them before it `longjmp`s out of the task
+ * instead of leaking them. The node storage is caller-provided
+ * (three pointers, typically a stack slot in the registering frame)
+ * and must outlive the registration; `nexa_cleanup_pop_to` removes
+ * every entry above `mark` (from `nexa_cleanup_mark`) without
+ * dropping, which is how a frame unregisters on normal return.
+ * Entries run newest-first; each entry is unlinked before its drop
+ * function runs, and generated drop glue nulls heap leaves, so a
+ * value is dropped at most once even when a move, an explicit MIR
+ * drop and the cleanup stack all name the same slot. */
+void *nexa_cleanup_mark(void);
+void nexa_cleanup_push(void *node, void (*drop)(void *), void *value);
+void nexa_cleanup_pop_to(void *mark);
+
 /* Task lifecycle. The trampoline receives the argument block and
  * stores its result at result_offset inside it. result_glue drops
  * an un-awaited result value when the handle is released. */
@@ -60,8 +79,9 @@ int nexa_task_is_done(void *task);
 void nexa_yield_now(void);
 void nexa_sleep_ms(int64_t ms);
 
-/* Panic: in a task, unwinds to the task boundary; in main, prints
- * the message and exits 101. */
+/* Panic: in a task, drops registered owning locals (cleanup
+ * stack) and unwinds to the task boundary; in main, prints the
+ * message, drops registered locals and exits 101. */
 void nexa_panic(const char *message);
 
 /* Channels: type-erased elements of `elem_size` bytes, copied by
