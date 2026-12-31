@@ -3389,6 +3389,39 @@ fn differential_async_await() {
 }
 
 #[test]
+fn differential_box_dyn_trait_objects() {
+    let source = include_str!("../../../examples/box_dyn_trait.nx");
+    assert_differential(
+        source,
+        "square\n9\nrect\n10\nlabel\n7\n26\nrect\n18\n25\n11\n12\n",
+    );
+}
+
+#[test]
+fn differential_patterns() {
+    let source = include_str!("../../../examples/patterns.nx");
+    assert_differential(
+        source,
+        "minus one\nzero\nsmall\nbig\nother\n9\nfive\none or two\n7\non x axis\n42\n8\n",
+    );
+}
+
+#[test]
+fn differential_lazy_futures() {
+    let source = include_str!("../../../examples/lazy_future.nx");
+    assert_differential(
+        source,
+        "created\nworker runs\n42\nworker runs\n20\nworker runs\n10\nworker runs\n2\nworker runs\n4\ndropping\ndropped\n",
+    );
+}
+
+#[test]
+fn differential_macros() {
+    let source = include_str!("../../../examples/macros.nx");
+    assert_differential(source, "42\n30\n10\n0\n0\n42\n100\n200\n6\n");
+}
+
+#[test]
 fn differential_recursive_closure() {
     assert_differential(
         r#"
