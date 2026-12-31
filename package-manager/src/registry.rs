@@ -1,7 +1,9 @@
 //! The NPMX registry: a **local index file** plus git dependencies.
 //!
-//! There is no hosted NEXA registry and NPMX does not pretend
-//! otherwise. What exists is an index file — a TOML file you keep
+//! This is the local half of the registry story; the hosted
+//! half (HTTP publish/search/download) lives in [`crate::hosted`]
+//! and is used only when no local index is configured. The index
+//! file is a TOML file you keep
 //! wherever you like (in your repo, on a shared drive, synced by
 //! git) listing packages, the git repository each version lives in,
 //! and the SHA-256 checksum its sources must have:
@@ -41,10 +43,10 @@
 //! (`nexac add --index <path|file://…>`), the `NEXA_INDEX`
 //! environment variable, `[registry] index` in the root project's
 //! `nexa.toml`, or a `nexa-index.toml` file in the project root.
-//! Only local paths and `file://` URLs are read — fetching an index
-//! over HTTP would need an HTTP client this zero-dependency
-//! workspace deliberately does not have, so `http(s)://` index
-//! locations fail with `NX0909` instead of being faked. (Git
+//! Only local paths and `file://` URLs are read as index files;
+//! an `http(s)://` index location fails with `NX0909` pointing at
+//! `--registry`/`[registry] url` for the hosted registry instead.
+//! (Git
 //! repository URLs themselves may of course be `https://`, `ssh://`
 //! etc.; cloning is delegated to the system `git`.)
 //!
@@ -78,6 +80,12 @@ pub struct ResolveOptions {
     /// Index location as written by the user: a path (relative to
     /// the root project) or a `file://` URL.
     pub index: Option<String>,
+    /// Base URL of a hosted NPMX registry. Registry dependencies
+    /// resolve through it when no local index is configured (the
+    /// local index keeps priority, for backward compatibility).
+    /// `None` falls back to `NEXA_REGISTRY`, then `[registry] url`
+    /// in the root manifest.
+    pub registry_url: Option<String>,
 }
 
 /// One registry dependency declared by an index entry, mirroring
@@ -113,6 +121,10 @@ pub struct Index {
     /// Directory containing the index file; relative local-path
     /// `git` entries resolve against it. Empty when parsed from text.
     pub dir: PathBuf,
+    /// Base URL when this index was fetched from a hosted registry
+    /// ([`crate::hosted`]); entries then download as bundles
+    /// instead of cloning `git`. `None` for a local index file.
+    pub hosted_url: Option<String>,
 }
 
 impl Index {
@@ -169,6 +181,7 @@ pub fn parse_index(text: &str, source: &str) -> Result<Index, PackageError> {
         entries: Vec::new(),
         source: source.to_owned(),
         dir: PathBuf::new(),
+        hosted_url: None,
     };
     let mut current: Option<PartialEntry> = None;
     for (offset, raw_line) in text.lines().enumerate() {
@@ -350,7 +363,7 @@ impl PartialEntry {
 
 /// Parse one `dependencies` array element: `"name constraint"` or
 /// a bare `"name"` (any version).
-fn parse_index_dependency(text: &str) -> Result<IndexDependency, String> {
+pub(crate) fn parse_index_dependency(text: &str) -> Result<IndexDependency, String> {
     let text = text.trim();
     let (name, constraint_text) = match text.split_once(char::is_whitespace) {
         Some((name, rest)) => (name, rest.trim()),
@@ -421,9 +434,9 @@ pub fn index_location(
 /// absolute path, or a `file://` URL).
 ///
 /// # Errors
-/// `NX0909` when the location is an `http(s)://` URL (no hosted
-/// registry / no HTTP client), the file cannot be read, or its
-/// contents do not parse.
+/// `NX0909` when the location is an `http(s)://` URL (that is a
+/// hosted registry, not an index file), the file cannot be read,
+/// or its contents do not parse.
 pub fn load_index(location: &str, root_dir: &Path) -> Result<Index, PackageError> {
     let path = index_path(location, root_dir)?;
     let text = std::fs::read_to_string(&path).map_err(|e| {
@@ -488,10 +501,10 @@ pub(crate) fn index_path(location: &str, root_dir: &Path) -> Result<PathBuf, Pac
         return Err(PackageError::new(
             "NX0909",
             format!(
-                "registry index `{location}` is a URL, but NPMX has no hosted \
-                 registry and does not fetch indexes over the network; \
-                 point it at a local index file (path or file:// URL), \
-                 e.g. [registry] index = \"nexa-index.toml\" in nexa.toml"
+                "registry index `{location}` is a URL, but --index/[registry] index \
+                 names a local index file (path or file:// URL); for a hosted \
+                 registry use --registry <url> or [registry] url = \"{location}\" \
+                 in nexa.toml (see docs/registry-deploy.md)"
             ),
         ));
     }
@@ -1025,6 +1038,66 @@ pub fn upsert_dependency(manifest_text: &str, name: &str, entry_line: &str) -> (
     (join_lines(&lines, newline, manifest_text), false)
 }
 
+/// Insert or replace `[registry] url` in manifest text, preserving
+/// everything else. Used by `nexac install` so later commands find
+/// the hosted registry without flags. Returns the new text and
+/// whether an existing `url` entry was replaced.
+#[must_use]
+pub fn upsert_registry_url(manifest_text: &str, url: &str) -> (String, bool) {
+    let newline = if manifest_text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let entry_line = format!("url = {}", quote(url));
+    let mut lines: Vec<String> = manifest_text.lines().map(str::to_owned).collect();
+    let mut section = String::new();
+    let mut registry_end: Option<usize> = None;
+    let mut saw_registry = false;
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = strip_comment(line).trim();
+        if let Some(header) = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            if section == "registry" && registry_end.is_none() {
+                registry_end = Some(index);
+            }
+            header.trim().clone_into(&mut section);
+            if section == "registry" {
+                saw_registry = true;
+            }
+            continue;
+        }
+        if section == "registry" && !trimmed.is_empty() {
+            if let Some((key, _)) = trimmed.split_once('=') {
+                if key.trim().trim_matches('"') == "url" {
+                    entry_line.clone_into(&mut lines[index]);
+                    return (join_lines(&lines, newline, manifest_text), true);
+                }
+            }
+            registry_end = Some(index + 1);
+        }
+    }
+    if registry_end.is_none() && saw_registry {
+        let mut at = lines.len();
+        while at > 0 && lines[at - 1].trim().is_empty() {
+            at -= 1;
+        }
+        registry_end = Some(at);
+    }
+    if let Some(at) = registry_end {
+        lines.insert(at, entry_line);
+    } else {
+        if !lines.is_empty() && !lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("[registry]".to_owned());
+        lines.push(entry_line);
+    }
+    (join_lines(&lines, newline, manifest_text), false)
+}
+
 fn join_lines(lines: &[String], newline: &str, original: &str) -> String {
     let mut out = lines.join(newline);
     if original.ends_with('\n') || !out.is_empty() {
@@ -1186,7 +1259,7 @@ mod tests {
         let error =
             index_path("https://example.invalid/idx.toml", root).expect_err("hosted index refused");
         assert_eq!(error.code, "NX0909");
-        assert!(error.message.contains("no hosted"), "{error}");
+        assert!(error.message.contains("--registry"), "{error}");
     }
 
     #[test]
