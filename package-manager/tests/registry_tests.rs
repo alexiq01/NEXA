@@ -136,6 +136,7 @@ fn options(root: &Path, index: Option<&Path>) -> ResolveOptions {
     ResolveOptions {
         cache_dir: Some(root.join("cache")),
         index: index.map(file_url),
+        ..ResolveOptions::default()
     }
 }
 

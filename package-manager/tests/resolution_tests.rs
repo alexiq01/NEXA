@@ -214,7 +214,7 @@ fn registry_dependency_is_a_clear_diagnostic() {
     let error = resolve_project(&app).expect_err("no index configured");
     assert_eq!(error.code, "NX0905");
     assert!(
-        error.message.contains("no registry index is configured"),
+        error.message.contains("no registry is configured"),
         "{error}"
     );
     assert!(error.message.contains("[registry] index"), "{error}");
