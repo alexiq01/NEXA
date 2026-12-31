@@ -15,15 +15,17 @@
 //! - `NX0106` expected a pattern
 //! - `NX0107` expected a statement / missing semicolon
 //! - `NX0108` nesting too deep
+//! - `NX0109` macro definition / invocation problem (see `macros`)
 
 pub mod ast;
+mod macros;
 
 use ast::{
     AssignOp, AttrArg, Attribute, BinaryOp, Block, Closure, ClosureBody, ClosureParam, ConstDecl,
-    EnumDecl, Expr, ExprKind, ExternBlock, ExternFn, Field, FnDecl, FnSignature, GenericKind,
-    GenericParam, Ident, ImplDecl, InterpPart, Item, ItemKind, MatchArm, MatchBody, Param, Path,
-    Pattern, PatternKind, Program, ResourceDecl, ResourceEntry, Stmt, StmtKind, StructDecl,
-    TraitDecl, Type, TypeKind, UnaryOp, UseDecl, Variant, VariantKind,
+    EnumDecl, Expr, ExprKind, ExternBlock, ExternFn, Field, FieldPattern, FnDecl, FnSignature,
+    GenericKind, GenericParam, Ident, ImplDecl, InterpPart, Item, ItemKind, MatchArm, MatchBody,
+    Param, Path, Pattern, PatternKind, Program, ResourceDecl, ResourceEntry, Stmt, StmtKind,
+    StructDecl, TraitDecl, Type, TypeKind, UnaryOp, UseDecl, Variant, VariantKind,
 };
 use nexa_lexer::{lex, Token, TokenKind};
 use nexa_source::{Diagnostic, SourceFile, Span};
@@ -70,6 +72,13 @@ struct Parser {
     /// Suppress struct literals in `if`/`while`/`for`/`match` heads, where
     /// `{` starts the body (same rule as the grammar notes).
     no_struct_literal: bool,
+    /// Declarative macros defined so far in this file (define-before-use).
+    macros: macros::MacroMap,
+    /// Current macro expansion nesting depth (recursion guard).
+    macro_depth: usize,
+    /// Total expansions in this file (runaway-expansion guard for
+    /// expansions that consume input as they recurse).
+    macro_expansions: usize,
 }
 
 impl Parser {
@@ -80,6 +89,9 @@ impl Parser {
             diagnostics: Vec::new(),
             depth: 0,
             no_struct_literal: false,
+            macros: macros::MacroMap::new(),
+            macro_depth: 0,
+            macro_expansions: 0,
         }
     }
 
@@ -216,6 +228,175 @@ impl Parser {
         }
     }
 
+    // -- declarative macros (see `macros` module) ---------------------------
+
+    fn ident_at(&self, offset: usize) -> Option<&str> {
+        match self.tokens.get(self.pos + offset).map(|t| &t.kind) {
+            Some(TokenKind::Ident(name)) => Some(name),
+            _ => None,
+        }
+    }
+
+    fn kind_at(&self, offset: usize) -> Option<&TokenKind> {
+        self.tokens.get(self.pos + offset).map(|t| &t.kind)
+    }
+
+    /// `macro_rules! name { ... }` at the cursor.
+    fn at_macro_definition(&self) -> bool {
+        self.ident_at(0) == Some("macro_rules")
+            && matches!(self.kind_at(1), Some(TokenKind::Bang))
+            && self.ident_at(2).is_some()
+            && matches!(self.kind_at(3), Some(TokenKind::LBrace))
+    }
+
+    /// `name! (...)` / `name! [...]` / `name! { ... }` at the cursor.
+    /// Any identifier qualifies: `name!` was not valid syntax before
+    /// macros, so this cannot change the meaning of existing code;
+    /// an undefined name is reported as an unknown macro.
+    fn at_macro_invocation(&self) -> bool {
+        self.ident_at(0).is_some()
+            && self.ident_at(0) != Some("macro_rules")
+            && matches!(self.kind_at(1), Some(TokenKind::Bang))
+            && matches!(
+                self.kind_at(2),
+                Some(TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace)
+            )
+    }
+
+    /// Capture the balanced group at the cursor (which must be an
+    /// opener), returning its inner tokens and consuming the group.
+    fn capture_group(&mut self) -> PResult<Vec<Token>> {
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        loop {
+            let Some(tok) = self.tokens.get(i) else {
+                let span = self.current().span;
+                self.error(
+                    "NX0109",
+                    "unbalanced delimiters in macro invocation".to_owned(),
+                    span,
+                );
+                return Err(());
+            };
+            match tok.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let inner = self.tokens[self.pos + 1..i].to_vec();
+                        self.pos = i + 1;
+                        return Ok(inner);
+                    }
+                }
+                TokenKind::Eof => {
+                    let span = tok.span;
+                    self.error(
+                        "NX0109",
+                        "unbalanced delimiters in macro invocation".to_owned(),
+                        span,
+                    );
+                    return Err(());
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn parse_macro_definition(&mut self) -> PResult<()> {
+        self.advance(); // macro_rules
+        self.advance(); // !
+        let name = self.parse_ident()?;
+        let body = self.capture_group()?;
+        match macros::parse_definition(&body) {
+            Ok(definition) => {
+                // Redefinition replaces the earlier definition.
+                self.macros.insert(name.name, definition);
+                Ok(())
+            }
+            Err(message) => {
+                self.error("NX0109", message, name.span);
+                Err(())
+            }
+        }
+    }
+
+    /// Expand the macro invocation at the cursor in place: the
+    /// invocation tokens are replaced by the expansion tokens and
+    /// parsing continues over them. Callers that recurse into the
+    /// expansion decrement `macro_depth` afterwards.
+    fn expand_macro_here(&mut self) -> PResult<()> {
+        let name_tok = self.current().clone();
+        let name = self.ident_at(0).unwrap_or_default().to_owned();
+        self.macro_depth += 1;
+        self.macro_expansions += 1;
+        if self.macro_depth > 64 || self.macro_expansions > 10_000 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "NX0109",
+                    format!("macro expansion is too deep while expanding `{name}!`"),
+                    name_tok.span,
+                )
+                .with_help("this usually means a macro expands to itself"),
+            );
+            // Consume the invocation so recovery can proceed.
+            self.advance();
+            self.advance();
+            let _ = self.capture_group();
+            return Err(());
+        }
+        self.advance(); // name
+        self.advance(); // !
+        let input = self.capture_group()?;
+        let Some(definition) = self.macros.get(&name).cloned() else {
+            self.diagnostics.push(
+                Diagnostic::error("NX0109", format!("unknown macro `{name}!`"), name_tok.span)
+                    .with_help(
+                        "macros must be defined with `macro_rules!` before use, in the same file",
+                    ),
+            );
+            return Err(());
+        };
+        // Fragment validation parses captures with a sub-parser that
+        // knows the same macros, so `expr` captures may themselves
+        // contain macro invocations.
+        let known_macros = self.macros.clone();
+        let validate = |frag: macros::FragKind, tokens: &[Token]| -> bool {
+            let mut stream = tokens.to_vec();
+            let span = tokens.last().map_or(name_tok.span, |t| t.span);
+            stream.push(Token::new(TokenKind::Eof, span));
+            let mut sub = Parser::new(stream);
+            sub.macros.clone_from(&known_macros);
+            let parsed = match frag {
+                macros::FragKind::Expr => sub.parse_expr().is_ok(),
+                macros::FragKind::Ty => sub.parse_type().is_ok(),
+                macros::FragKind::Block => sub.parse_block().is_ok(),
+                _ => true,
+            };
+            parsed && sub.diagnostics.is_empty() && sub.at_eof()
+        };
+        for rule in &definition.rules {
+            if let Some(expanded) = macros::try_match(rule, &input, &validate) {
+                let at = self.pos;
+                self.tokens.splice(at..at, expanded);
+                return Ok(());
+            }
+        }
+        self.diagnostics.push(
+            Diagnostic::error(
+                "NX0109",
+                format!(
+                    "no rule of macro `{name}!` matches this invocation ({} rule{} defined)",
+                    definition.rules.len(),
+                    if definition.rules.len() == 1 { "" } else { "s" }
+                ),
+                name_tok.span,
+            )
+            .with_help("check the argument kinds and separators against the macro definition"),
+        );
+        Err(())
+    }
+
     // -- program and items --------------------------------------------------
 
     fn parse_program(&mut self) -> Program {
@@ -232,8 +413,32 @@ impl Parser {
         };
         let mut items = Vec::new();
         while !self.at_eof() {
+            if self.eat(&TokenKind::Semicolon) {
+                // Empty item; also allows `item_macro!(...);`.
+                continue;
+            }
+            if self.at_macro_definition() {
+                if self.parse_macro_definition().is_err() {
+                    self.synchronize_item();
+                }
+                continue;
+            }
+            if self.at_macro_invocation() {
+                // Expand in place; the expansion may produce zero,
+                // one or several items, parsed by later iterations.
+                if self.expand_macro_here().is_err() {
+                    self.synchronize_item();
+                }
+                continue;
+            }
             match self.parse_item() {
-                Ok(item) => items.push(item),
+                Ok(item) => {
+                    items.push(item);
+                    // Consecutive item expansions without an item
+                    // between them are recursion; a parsed item
+                    // resets that count.
+                    self.macro_depth = 0;
+                }
                 Err(()) => self.synchronize_item(),
             }
         }
@@ -891,14 +1096,7 @@ impl Parser {
                 };
                 let mutable = self.eat(&TokenKind::Mut);
                 let inner = if matches!(self.kind(), TokenKind::Ident(name) if name == "dyn") {
-                    let dyn_start = self.current().span.start;
-                    self.advance();
-                    let trait_path = self.parse_path()?;
-                    let dyn_end = trait_path.span.end;
-                    Box::new(Type {
-                        kind: TypeKind::Dyn { trait_path },
-                        span: Span::new(dyn_start, dyn_end),
-                    })
+                    Box::new(self.parse_dyn_type()?)
                 } else {
                     Box::new(self.parse_type()?)
                 };
@@ -1025,9 +1223,10 @@ impl Parser {
     }
 
     fn parse_named_type(&mut self) -> PResult<TypeKind> {
-        // Bare `dyn Trait` is unsized and NEXA has no owning box type
-        // yet, so trait objects must be borrowed: `&dyn Trait` /
-        // `&mut dyn Trait` (parsed in the reference arm above).
+        // Bare `dyn Trait` is unsized, so a trait object must be
+        // borrowed (`&dyn Trait` / `&mut dyn Trait`, parsed in the
+        // reference arm above) or owned (`Box<dyn Trait>`, parsed
+        // below).
         if matches!(self.kind(), TokenKind::Ident(name) if name == "dyn") {
             let span = self.current().span;
             self.advance();
@@ -1040,7 +1239,7 @@ impl Parser {
                     span,
                 )
                 .with_help(
-                    "borrow the trait object: `&dyn Trait` or `&mut dyn Trait`; owned trait objects need a future box type",
+                    "borrow the trait object (`&dyn Trait` / `&mut dyn Trait`) or own it with `Box<dyn Trait>`",
                 ),
             );
             return Err(());
@@ -1052,7 +1251,18 @@ impl Parser {
         let mut args = Vec::new();
         if self.eat(&TokenKind::Lt) {
             loop {
-                args.push(self.parse_type_arg()?);
+                // `Box<dyn Trait>` is the one generic argument that
+                // may be a bare `dyn Trait`: the box owns the
+                // unsized value on the heap.
+                if path.segments.len() == 1
+                    && path.last() == "Box"
+                    && args.is_empty()
+                    && matches!(self.kind(), TokenKind::Ident(name) if name == "dyn")
+                {
+                    args.push(self.parse_dyn_type()?);
+                } else {
+                    args.push(self.parse_type_arg()?);
+                }
                 if self.eat(&TokenKind::Comma) {
                     continue;
                 }
@@ -1061,6 +1271,18 @@ impl Parser {
             self.expect_gt()?;
         }
         Ok(TypeKind::Named { path, args })
+    }
+
+    /// `dyn Trait` (the caller has checked the `dyn` identifier).
+    fn parse_dyn_type(&mut self) -> PResult<Type> {
+        let dyn_start = self.current().span.start;
+        self.advance();
+        let trait_path = self.parse_path()?;
+        let dyn_end = trait_path.span.end;
+        Ok(Type {
+            kind: TypeKind::Dyn { trait_path },
+            span: Span::new(dyn_start, dyn_end),
+        })
     }
 
     fn parse_type_arg(&mut self) -> PResult<Type> {
@@ -1132,6 +1354,28 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> PResult<StmtOrTail> {
+        if self.at_macro_definition() {
+            // Registered from this point to the end of the file
+            // (macros are file-scoped; see `macros` module docs).
+            self.parse_macro_definition()?;
+            // A definition is not a statement; parse what follows.
+            // At block end that is the tail position with no value:
+            // report it like a missing statement via the normal path.
+            if self.at(&TokenKind::RBrace) {
+                let span = self.current().span;
+                return Ok(StmtOrTail::Tail(Expr {
+                    kind: ExprKind::UnitLiteral,
+                    span,
+                }));
+            }
+            return self.parse_statement();
+        }
+        if self.at_macro_invocation() {
+            self.expand_macro_here()?;
+            let result = self.parse_statement();
+            self.macro_depth = self.macro_depth.saturating_sub(1);
+            return result;
+        }
         let start = self.current().span.start;
         let stmt = |kind: StmtKind, end: u32| {
             StmtOrTail::Stmt(Stmt {
@@ -1140,6 +1384,19 @@ impl Parser {
             })
         };
         match self.kind() {
+            // Empty statement (also lets a statement macro that
+            // expands to complete statements be invoked with a
+            // trailing `;`).
+            TokenKind::Semicolon => {
+                let span = self.advance().span;
+                Ok(stmt(
+                    StmtKind::Expr(Expr {
+                        kind: ExprKind::UnitLiteral,
+                        span,
+                    }),
+                    span.end,
+                ))
+            }
             TokenKind::Let | TokenKind::Var => {
                 let mutable = self.at(&TokenKind::Var);
                 self.advance();
@@ -1445,6 +1702,21 @@ impl Parser {
                 let end = operand.span.end;
                 Ok(wrap(ExprKind::Await(Box::new(operand)), end))
             }
+            // `lazy worker(args)` (contextual keyword): a lazy
+            // future. Only taken when another identifier follows, so
+            // a variable named `lazy` still parses normally.
+            TokenKind::Ident(name)
+                if name == "lazy"
+                    && matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::Ident(_))
+                    ) =>
+            {
+                self.advance();
+                let operand = self.parse_unary()?;
+                let end = operand.span.end;
+                Ok(wrap(ExprKind::Lazy(Box::new(operand)), end))
+            }
             _ => self.parse_postfix(),
         }
     }
@@ -1508,7 +1780,22 @@ impl Parser {
                 }
                 TokenKind::Dot => {
                     self.advance();
-                    let name = self.parse_ident()?;
+                    // `spawn`/`await` are keywords but also method
+                    // names (`future.spawn()`).
+                    let name = match self.kind() {
+                        TokenKind::Spawn | TokenKind::Await => {
+                            let tok = self.advance();
+                            Ident {
+                                name: if matches!(tok.kind, TokenKind::Spawn) {
+                                    "spawn".to_owned()
+                                } else {
+                                    "await".to_owned()
+                                },
+                                span: tok.span,
+                            }
+                        }
+                        _ => self.parse_ident()?,
+                    };
                     let span = Span::new(expr.span.start, name.span.end);
                     expr = Expr {
                         kind: ExprKind::Field {
@@ -1569,6 +1856,12 @@ impl Parser {
 
     #[allow(clippy::too_many_lines)]
     fn parse_primary(&mut self) -> PResult<Expr> {
+        if self.at_macro_invocation() {
+            self.expand_macro_here()?;
+            let result = self.parse_primary();
+            self.macro_depth = self.macro_depth.saturating_sub(1);
+            return result;
+        }
         let start = self.current().span.start;
         let mk = |kind: ExprKind, end: u32| Expr {
             kind,
@@ -1615,8 +1908,35 @@ impl Parser {
                 let inner = self.parse_expr();
                 self.no_struct_literal = saved;
                 let inner = inner?;
+                if self.eat(&TokenKind::Comma) {
+                    // Tuple literal `(a, b, ...)`.
+                    let mut elems = vec![inner];
+                    if !self.at(&TokenKind::RParen) {
+                        loop {
+                            let saved = self.no_struct_literal;
+                            self.no_struct_literal = false;
+                            let elem = self.parse_expr();
+                            self.no_struct_literal = saved;
+                            elems.push(elem?);
+                            if self.eat(&TokenKind::Comma) {
+                                if self.at(&TokenKind::RParen) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    let end = self.expect(&TokenKind::RParen)?.span.end;
+                    return Ok(mk(ExprKind::Tuple(elems), end));
+                }
                 self.expect(&TokenKind::RParen)?;
                 Ok(inner)
+            }
+            TokenKind::LBrace => {
+                let block = self.parse_block()?;
+                let end = block.span.end;
+                Ok(mk(ExprKind::Block(block), end))
             }
             TokenKind::LBracket => self.parse_array_literal(start),
             TokenKind::Pipe | TokenKind::OrOr => self.parse_closure(start),
@@ -1918,7 +2238,28 @@ impl Parser {
         result
     }
 
+    /// Or-patterns bind loosest: `p | q | r`. A leading `|` is
+    /// accepted too (`| 1 | 2 => ...`), as in Rust.
     fn parse_pattern_inner(&mut self) -> PResult<Pattern> {
+        let start = self.current().span.start;
+        self.eat(&TokenKind::Pipe);
+        let first = self.parse_pattern_primary()?;
+        if !self.at(&TokenKind::Pipe) {
+            return Ok(first);
+        }
+        let mut alternatives = vec![first];
+        while self.eat(&TokenKind::Pipe) {
+            alternatives.push(self.parse_pattern_primary()?);
+        }
+        let end = alternatives.last().map_or(start, |p| p.span.end);
+        Ok(Pattern {
+            kind: PatternKind::Or(alternatives),
+            span: Span::new(start, end),
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn parse_pattern_primary(&mut self) -> PResult<Pattern> {
         let start = self.current().span.start;
         let mk = |kind: PatternKind, end: u32| Pattern {
             kind,
@@ -1931,7 +2272,35 @@ impl Parser {
             }
             TokenKind::IntLiteral(v) => {
                 let end = self.advance().span.end;
-                Ok(mk(PatternKind::IntLiteral(v), end))
+                Ok(mk(
+                    PatternKind::IntLiteral {
+                        raw: v,
+                        negative: false,
+                    },
+                    end,
+                ))
+            }
+            // Negative integer literal pattern: `-1`.
+            TokenKind::Minus => {
+                self.advance();
+                if let TokenKind::IntLiteral(v) = self.kind().clone() {
+                    let end = self.advance().span.end;
+                    Ok(mk(
+                        PatternKind::IntLiteral {
+                            raw: v,
+                            negative: true,
+                        },
+                        end,
+                    ))
+                } else {
+                    let span = self.current().span;
+                    self.error(
+                        "NX0106",
+                        "expected an integer literal after `-` in a pattern".to_owned(),
+                        span,
+                    );
+                    Err(())
+                }
             }
             TokenKind::StringLiteral(v) => {
                 let end = self.advance().span.end;
@@ -1944,6 +2313,31 @@ impl Parser {
             TokenKind::BoolLiteral(b) => {
                 let end = self.advance().span.end;
                 Ok(mk(PatternKind::BoolLiteral(b), end))
+            }
+            // Tuple destructuring `(p, q)`; `(p)` is grouping.
+            TokenKind::LParen => {
+                self.advance();
+                let mut fields = Vec::new();
+                let mut trailing_comma = false;
+                if !self.at(&TokenKind::RParen) {
+                    loop {
+                        fields.push(self.parse_pattern()?);
+                        if self.eat(&TokenKind::Comma) {
+                            trailing_comma = true;
+                            if self.at(&TokenKind::RParen) {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                let end = self.expect(&TokenKind::RParen)?.span.end;
+                if fields.len() == 1 && !trailing_comma {
+                    Ok(fields.into_iter().next().unwrap())
+                } else {
+                    Ok(mk(PatternKind::TupleValue(fields), end))
+                }
             }
             TokenKind::Ident(_) => {
                 let path = self.parse_path()?;
@@ -1963,6 +2357,40 @@ impl Parser {
                     }
                     let end = self.expect(&TokenKind::RParen)?.span.end;
                     Ok(mk(PatternKind::Tuple { path, fields }, end))
+                } else if self.at(&TokenKind::LBrace) {
+                    // Struct / struct-variant destructuring:
+                    // `Point { x, y: 0, .. }`.
+                    self.advance();
+                    let mut fields = Vec::new();
+                    let mut rest = false;
+                    if !self.at(&TokenKind::RBrace) {
+                        loop {
+                            if self.eat(&TokenKind::DotDot) {
+                                rest = true;
+                                self.eat(&TokenKind::Comma);
+                                break;
+                            }
+                            let name = self.parse_ident()?;
+                            let pattern = if self.eat(&TokenKind::Colon) {
+                                self.parse_pattern()?
+                            } else {
+                                Pattern {
+                                    span: name.span,
+                                    kind: PatternKind::Name(name.clone()),
+                                }
+                            };
+                            fields.push(FieldPattern { name, pattern });
+                            if self.eat(&TokenKind::Comma) {
+                                if self.at(&TokenKind::RBrace) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    let end = self.expect(&TokenKind::RBrace)?.span.end;
+                    Ok(mk(PatternKind::Struct { path, fields, rest }, end))
                 } else if path.segments.len() == 1 {
                     let ident = path.segments.into_iter().next().unwrap();
                     let end = ident.span.end;
