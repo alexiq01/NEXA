@@ -11,7 +11,7 @@
 import { EXAMPLES } from "./examples.js";
 import { TEMPLATES } from "./templates.js";
 
-const STUDIO_VERSION = "1.0.0";
+const STUDIO_VERSION = "1.1.0";
 const MONACO_VERSION = "0.52.2";
 const MONACO_BASE = `https://cdn.jsdelivr.net/npm/monaco-editor@${MONACO_VERSION}/min/vs`;
 const LS_PROJECT = "nexa-studio:project:v1";
