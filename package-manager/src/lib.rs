@@ -35,10 +35,11 @@
 //! - **Registry dependencies** (`mathlib = "^1.2"`) resolved
 //!   through a *local index file* (`[registry] index`, `NEXA_INDEX`
 //!   or `nexac add --index`) listing each package version's git
-//!   repository and checksum. There is no hosted registry; the
-//!   index is a file you control, and `nexac add` pins the chosen
-//!   package into `nexa.toml` as a git dependency with exact commit
-//!   and checksum.
+//!   repository and checksum — `nexac add` pins the chosen package
+//!   into `nexa.toml` as a git dependency with exact commit and
+//!   checksum — or through a *hosted registry* (`[registry] url`,
+//!   `NEXA_REGISTRY` or `--registry`, see [`hosted`]) when no local
+//!   index is configured.
 //! - **A version solver** ([`solver`]): before anything is cloned,
 //!   registry requirements from the root project, readable path
 //!   dependencies and index `dependencies` metadata are solved
@@ -47,15 +48,18 @@
 //!   instead of failing on whichever requirement was visited
 //!   second. Unsatisfiable sets fail with every conflicting
 //!   requirement listed.
-//! - **Publishing** ([`publish`]): `nexac publish` copies a library
-//!   package next to the index file as a small git repository and
-//!   appends its index entry (checksum + solver metadata);
-//!   `nexac search` lists/searches the index.
+//! - **Publishing** ([`publish`], [`hosted`]): `nexac publish`
+//!   copies a library package next to the local index file as a
+//!   small git repository and appends its index entry (checksum +
+//!   solver metadata), or uploads a checksum-verified bundle to a
+//!   hosted registry with a bearer token; `nexac search` lists
+//!   either, and `nexac install` vendors hosted packages into
+//!   `vendor/` so builds work offline.
 //!
-//! What does not exist yet, and says so instead of faking it: a
-//! hosted registry or network-fetched index (`NX0909`), workspaces
-//! and dev-dependencies. One version per package name per project
-//! remains the rule — the solver's job is finding that version.
+//! What does not exist yet, and says so instead of faking it:
+//! workspaces and dev-dependencies. One version per package name
+//! per project remains the rule — the solver's job is finding
+//! that version.
 //!
 //! Diagnostics use the `NX09xx` range: `NX0901` dependency not
 //! found, `NX0902` invalid manifest, `NX0903` version conflict or
@@ -66,13 +70,15 @@
 //! invalid/unreadable registry index, `NX0910` git clone/checkout
 //! failure, `NX0911` checksum mismatch against an index/manifest
 //! pin, `NX0912` publish refusal (duplicate version, path
-//! dependency, not a library).
+//! dependency, not a library), `NX0913` hosted-registry failure
+//! (transport, auth, malformed response, vendor conflict).
 //!
 //! Zero external dependencies, like the rest of the workspace:
 //! the TOML-subset parser, semver and SHA-256 are implemented here.
 
 #![forbid(unsafe_code)]
 
+pub mod hosted;
 pub mod lock;
 pub mod manifest;
 pub mod publish;
@@ -85,6 +91,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
+pub use hosted::{
+    download_bundle, fetch_index as fetch_hosted_index, install_hosted, publish_hosted,
+    registry_token, registry_url, search_hosted, Bundle, HostedEntry, HostedPublished, Installed,
+    InstalledPackage,
+};
 pub use lock::{ensure_lock, update_lock, LockOutcome, LockedPackage, Lockfile};
 pub use manifest::{Dependency, Manifest};
 pub use publish::{publish_package, PublishOptions, Published};
@@ -332,6 +343,7 @@ pub fn resolve_with_manifest_options(
         warnings: Vec::new(),
         options: options.clone(),
         manifest_index: root_manifest.registry_index.clone(),
+        manifest_registry_url: root_manifest.registry_url.clone(),
         index: None,
         index_tried: false,
         solved: None,
@@ -394,6 +406,7 @@ struct Resolver {
     warnings: Vec<String>,
     options: ResolveOptions,
     manifest_index: Option<String>,
+    manifest_registry_url: Option<String>,
     index: Option<Index>,
     index_tried: bool,
     /// Solver-chosen registry versions (see [`solver`]), computed
@@ -453,7 +466,11 @@ impl Resolver {
         Ok(())
     }
 
-    /// Load the registry index once, when one is configured.
+    /// Load the registry index once, when one is configured: the
+    /// local index file when one is configured (backward
+    /// compatible — it keeps priority), else the hosted registry
+    /// URL (`--registry`-equivalent option, `NEXA_REGISTRY`, or
+    /// `[registry] url`), fetched over HTTP(S).
     fn load_index_once(&mut self) -> Result<Option<&Index>, PackageError> {
         if !self.index_tried {
             self.index_tried = true;
@@ -463,6 +480,11 @@ impl Resolver {
                 &self.options,
             ) {
                 self.index = Some(registry::load_index(&location, &self.root_dir)?);
+            } else if let Some(url) = hosted::registry_url(
+                self.options.registry_url.as_deref(),
+                self.manifest_registry_url.as_deref(),
+            ) {
+                self.index = Some(hosted::fetch_index(&url)?);
             }
         }
         Ok(self.index.as_ref())
@@ -630,6 +652,15 @@ impl Resolver {
             _ => Some(entry.checksum.clone()),
         };
         let cache = registry::cache_dir(&self.root_dir, &self.options);
+        // Hosted registry: download the bundle into the cache
+        // (checksum-verified) instead of cloning a git repository.
+        if let Some(url) = self
+            .index
+            .as_ref()
+            .and_then(|index| index.hosted_url.clone())
+        {
+            return Self::locate_hosted(&url, &entry, &cache, expected_checksum);
+        }
         let clone_url = registry::resolve_local_git_url(&entry.git, &index_dir);
         let checkout = registry::ensure_git_checkout(
             &dependency.name,
@@ -649,6 +680,25 @@ impl Resolver {
         })
     }
 
+    /// Locate a hosted-registry package: download its bundle into
+    /// the cache (checksum-verified) and pin
+    /// `registry+<url>#<name>@<version>` as the lockfile source.
+    fn locate_hosted(
+        url: &str,
+        entry: &IndexEntry,
+        cache: &Path,
+        expected_checksum: Option<String>,
+    ) -> Result<Located, PackageError> {
+        let dir = hosted::ensure_hosted_package(url, entry, cache)?;
+        Ok(Located {
+            dir: canonical(&dir)?,
+            source: Some(format!("registry+{url}#{}@{}", entry.name, entry.version)),
+            git: None,
+            expected_checksum,
+            expected_version: Some(entry.version),
+        })
+    }
+
     /// Load the registry index (once) and select the entry for a
     /// registry dependency.
     fn select_from_index(
@@ -663,9 +713,10 @@ impl Resolver {
                 "NX0905",
                 format!(
                     "dependency `{}` of `{requirer}` is a registry dependency ({}), \
-                     but no registry index is configured; NPMX has no hosted registry — \
-                     point it at a local index file with [registry] index = \"nexa-index.toml\" \
-                     in nexa.toml (or the NEXA_INDEX environment variable), \
+                     but no registry is configured; point NPMX at a hosted registry \
+                     with [registry] url = \"https://registry.example.com\" in nexa.toml \
+                     (or the NEXA_REGISTRY environment variable), or at a local index \
+                     file with [registry] index = \"nexa-index.toml\" (or NEXA_INDEX), \
                      or use a path or git dependency",
                     dependency.name,
                     dependency
