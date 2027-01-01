@@ -310,7 +310,7 @@ use std::core;
 use std::json;
 
 fn main() -> i32 {
-    let doc = "{\\"name\\": \\"Daj\\", \\"age\\": 30, \\"admin\\": true}";
+    let doc = "{\\"name\\": \\"Yassin\\", \\"age\\": 30, \\"admin\\": true}";
     print(json::is_valid(&doc));
     print(core::unwrap_or_str(json::get_string(&doc, &"name"), "?"));
     print(core::unwrap_or_i64(json::get_int(&doc, &"age"), -1));

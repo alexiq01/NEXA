@@ -16,14 +16,14 @@ OUT=build/manual
 rm -rf "$OUT" && mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
 
 "$BT/aapt2" compile --dir app/src/main/res -o "$OUT/compiled.zip"
-sed 's|<manifest |<manifest package="iq.daj.nexastudio" |' \
+sed 's|<manifest |<manifest package="iq.yassin.nexastudio" |' \
   app/src/main/AndroidManifest.xml > "$OUT/AndroidManifest.xml"
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" \
   --manifest "$OUT/AndroidManifest.xml" \
   --java "$OUT/gen" \
   -A app/src/main/assets \
   --min-sdk-version 26 --target-sdk-version 35 \
-  --version-code 7 --version-name 1.6.0 \
+  --version-code 8 --version-name 1.6.1 \
   "$OUT/compiled.zip"
 
 "$JAVA_HOME/bin/javac" -source 17 -target 17 -cp "$ANDROID_JAR" -d "$OUT/classes" \
@@ -33,7 +33,7 @@ sed 's|<manifest |<manifest package="iq.daj.nexastudio" |' \
   org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
   -cp "$ANDROID_JAR:$OUT/classes:$KOTLIN_LIB/kotlin-stdlib-2.3.0.jar" \
   -jvm-target 17 -d "$OUT/classes" \
-  app/src/main/java/iq/daj/nexastudio/MainActivity.kt
+  app/src/main/java/iq/yassin/nexastudio/MainActivity.kt
 
 "$BT/d8" --release --min-api 26 --lib "$ANDROID_JAR" --output "$OUT/dex" \
   $(find "$OUT/classes" -name '*.class') "$KOTLIN_LIB/kotlin-stdlib-2.3.0.jar"

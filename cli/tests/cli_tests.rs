@@ -144,10 +144,10 @@ fn build_native_and_run() {
         exe.to_str().expect("utf8 path"),
         &dir,
         &["one", "two"],
-        "Daj\n",
+        "Yassin\n",
     );
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
-    assert_eq!(out.stdout, "2\none\nhello, Daj\n");
+    assert_eq!(out.stdout, "2\none\nhello, Yassin\n");
 
     // `nexac run --target native` builds and forwards args/stdin too.
     let out = nexac_stdin(
@@ -191,19 +191,19 @@ fn native_target_on_windows_builds_and_runs() {
         exe.to_str().expect("utf8 path"),
         &dir,
         &["one", "two"],
-        "Daj\n",
+        "Yassin\n",
     );
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
-    assert_eq!(out.stdout, "2\none\nhello, Daj\n");
+    assert_eq!(out.stdout, "2\none\nhello, Yassin\n");
 }
 
 #[test]
 fn run_vm_forwards_args_and_stdin() {
     let dir = temp_dir("run-args");
     write(&dir.join("io_main.nx"), IO_PROGRAM);
-    let out = nexac_stdin(&dir, &["run", "io_main.nx", "--", "one", "two"], "Daj\n");
+    let out = nexac_stdin(&dir, &["run", "io_main.nx", "--", "one", "two"], "Yassin\n");
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
-    assert_eq!(out.stdout, "2\none\nhello, Daj\n");
+    assert_eq!(out.stdout, "2\none\nhello, Yassin\n");
 }
 
 #[test]

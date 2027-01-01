@@ -1933,7 +1933,7 @@ use std::json;
 use std::strings;
 
 fn main() -> i32 {
-    let doc = "{\"name\": \"Daj\", \"age\": 30, \"score\": 9.5, \"admin\": true, \"nested\": {\"x\": [1, null]}}";
+    let doc = "{\"name\": \"Yassin\", \"age\": 30, \"score\": 9.5, \"admin\": true, \"nested\": {\"x\": [1, null]}}";
     print(json::is_valid(&doc));
     print(core::unwrap_or_str(json::get_string(&doc, &"name"), "?"));
     print(core::unwrap_or_i64(json::get_int(&doc, &"age"), -1));
@@ -1965,11 +1965,11 @@ fn main() -> i32 {
 "#;
     assert_differential(
         source,
-        "true\nDaj\n30\n9.5\ntrue\nfalse\n\"a\\\"b\\nc\"\nA\nfalse\nfalse\nfalse\n-250\nnone\n18446744073709551615\n",
+        "true\nYassin\n30\n9.5\ntrue\nfalse\n\"a\\\"b\\nc\"\nA\nfalse\nfalse\nfalse\n-250\nnone\n18446744073709551615\n",
     );
     assert_differential(
         include_str!("../../../examples/stdlib/json.nx"),
-        "true\nDaj\n30\ntrue\n{\"lang\":\"NEXA\",\"version\":\"0.3.0\"}\n6\ninvalid JSON at character 11: expected a JSON value\n",
+        "true\nYassin\n30\ntrue\n{\"lang\":\"NEXA\",\"version\":\"0.3.0\"}\n6\ninvalid JSON at character 11: expected a JSON value\n",
     );
 }
 
