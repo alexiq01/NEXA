@@ -99,7 +99,7 @@ fn double(n: i64) -> i64 {
 }
 
 fn main() -> i32 {
-    let name: String = "Daj";
+    let name: String = "Yassin";
     var score: i64 = 21;
     score += 1;
     print(name);

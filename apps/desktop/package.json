@@ -1,7 +1,7 @@
 {
-    "author": "Yassin (Daj)",
+    "author": "Yassin",
     "build": {
-        "appId": "iq.daj.nexa.studio",
+        "appId": "iq.yassin.nexa.studio",
         "asar": true,
         "directories": {
             "output": "dist"

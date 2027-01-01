@@ -209,7 +209,7 @@ computed from your birth year.
 ```nexa
 module main;
 fn main() -> i32 {
-    let name = "Daj";
+    let name = "Yassin";
     print(f"hello {name}");
     print(2026 - 2006);
     return 0;
@@ -217,7 +217,7 @@ fn main() -> i32 {
 ```
 
 ```text
-hello Daj
+hello Yassin
 20
 ```
 
@@ -236,7 +236,7 @@ hello Daj
 module main;
 const LIMIT: i64 = 100;
 fn main() -> i32 {
-    let name: String = "Daj";
+    let name: String = "Yassin";
     var score: i64 = 90;
     score += 5;
     let pi: f64 = 3.14;
@@ -253,7 +253,7 @@ fn main() -> i32 {
 النتيجة / Output:
 
 ```text
-Daj
+Yassin
 95
 3.14
 true
@@ -410,7 +410,7 @@ fn greet(name: &String) -> String {
 }
 fn main() -> i32 {
     print(square(9));
-    print(greet(&"Daj"));
+    print(greet(&"Yassin"));
     return 0;
 }
 ```
@@ -419,7 +419,7 @@ fn main() -> i32 {
 
 ```text
 81
-hello Daj
+hello Yassin
 ```
 
 ملاحظة الملكية: الأرقام تنسخ عند التمرير، أما النصوص والمتجهات
@@ -473,7 +473,7 @@ false
 module main;
 use std::strings;
 fn main() -> i32 {
-    let name = "Daj";
+    let name = "Yassin";
     let age: i64 = 20;
     print(f"hello {name}, age {age}");
     let text = "  NEXA lang  ";
@@ -489,7 +489,7 @@ fn main() -> i32 {
 النتيجة / Output:
 
 ```text
-hello Daj, age 20
+hello Yassin, age 20
 NEXA lang
 NEXA
 true
@@ -620,7 +620,7 @@ impl Student {
     }
 }
 fn main() -> i32 {
-    let s = Student { name: "Daj", grade: 85 };
+    let s = Student { name: "Yassin", grade: 85 };
     print(&s.name);
     print(s.grade);
     print(s.passed());
@@ -631,7 +631,7 @@ fn main() -> i32 {
 النتيجة / Output:
 
 ```text
-Daj
+Yassin
 85
 true
 ```
@@ -1011,7 +1011,7 @@ hello from NEXA
 module main;
 use std::json;
 fn main() -> i32 {
-    let doc = "{\"name\": \"Daj\", \"age\": 20}";
+    let doc = "{\"name\": \"Yassin\", \"age\": 20}";
     print(json::is_valid(&doc));
     match json::get_string(&doc, &"name") {
         Some(name) => print(name),
@@ -1029,7 +1029,7 @@ fn main() -> i32 {
 
 ```text
 true
-Daj
+Yassin
 20
 ```
 

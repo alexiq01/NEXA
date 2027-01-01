@@ -9,15 +9,15 @@ val keystoreProps = Properties().apply {
 }
 val hasReleaseSigning = keystorePropsFile.exists()
 android {
-    namespace = "iq.daj.nexastudio"
+    namespace = "iq.yassin.nexastudio"
     compileSdk = 35
     buildToolsVersion = "36.0.0"
     defaultConfig {
-        applicationId = "iq.daj.nexastudio"
+        applicationId = "iq.yassin.nexastudio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.6.0"
+        versionCode = 8
+        versionName = "1.6.1"
     }
     signingConfigs {
         if (hasReleaseSigning) create("release") {

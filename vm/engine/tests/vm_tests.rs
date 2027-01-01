@@ -310,7 +310,7 @@ fn interpolated_strings_guards_and_stored_ranges() {
              return Ok(a + b);\n\
          }\n\
          fn main() -> i32 {\n\
-             let name = \"Daj\";\n\
+             let name = \"Yassin\";\n\
              print(f\"hi {name} {1 + 2} {true} {2.5} {'x'} {{}}\");\n\
              print(name);\n\
              let r = 1..=4;\n\
@@ -330,7 +330,7 @@ fn interpolated_strings_guards_and_stored_ranges() {
          }");
     assert_eq!(
         stdout,
-        "hi Daj 3 true 2.5 x {}\nDaj\ntotal=10\ncompute=15\nerr=odd\n"
+        "hi Yassin 3 true 2.5 x {}\nYassin\ntotal=10\ncompute=15\nerr=odd\n"
     );
 }
 

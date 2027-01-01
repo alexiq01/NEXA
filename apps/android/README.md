@@ -1,6 +1,6 @@
 # NEXA Studio — Android
 
-Kotlin WebView app (`iq.daj.nexastudio`) bundling the full NEXA Studio IDE
+Kotlin WebView app (`iq.yassin.nexastudio`) bundling the full NEXA Studio IDE
 offline: Monaco 0.52.2 + the real NEXA VM compiled to WebAssembly, served
 from APK assets under `https://nexastudio.local/` via
 `shouldInterceptRequest` with correct MIME types (`application/wasm` etc.).
